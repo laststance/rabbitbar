@@ -48,6 +48,10 @@ const fixtures = {
   foreignPage: { url: "https://example.org/dashboard/review-capacity" },
   signin: { url: "https://app.coderabbit.ai/login", html: "<h1>Sign in</h1>" },
   verifiedZero: { html: markup.replace("Current rate: 10", "Current rate: 0").replace("58% used", "0% used").replace("29 out of", "0 out of") },
+  changedBand: { html: markup
+    .replace("Current rate: 10 reviews/hour", "Current rate: 7.5 reviews/hour")
+    .replace("29 out of 50 reviews used", "411 out of 1,250 reviews used")
+    .replace("58% used", "32.9% used") },
   noRate: { html: markup.replace("Current rate: 10 reviews/hour", "Current rate unavailable") },
   negativePercent: { html: markup.replace("58% used", "-5% used") },
   badComma: { html: markup.replace("29 out of", "2,,9 out of") },
@@ -110,6 +114,13 @@ test("verified personal figures expose the reported rate, daily bounds and three
 test("a legitimate zero rate or empty final day remains visible", () => {
   assert.deepEqual(results.verifiedZero.rate, { hourly: 0, used: 0, threshold: 50, percent: 0 });
   assert.equal(results.verifiedZero.activity.days.at(-1).within, 0);
+});
+
+test("a new refill band uses the hourly rate, denominator and rounded percentage displayed by CodeRabbit", () => {
+  // Assert the two real DOM reads from the headless fixture above.
+  assert.deepEqual(results.own.rate, { hourly: 10, used: 29, threshold: 50, percent: 58 });
+  assert.equal(results.changedBand.state, "ready");
+  assert.deepEqual(results.changedBand.rate, { hourly: 7.5, used: 411, threshold: 1250, percent: 32.9 });
 });
 
 test("every verified full, partial and identity-only reading carries the actual document origin time", () => {

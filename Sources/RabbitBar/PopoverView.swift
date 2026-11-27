@@ -1,10 +1,40 @@
 import SwiftUI
 
+/// Only one explanation can receive Escape inside the menu bar popover.
+private enum UsageDetail { case refill, period }
+
+/// AppKit delivers Escape to transient popovers before SwiftUI's focused chart receives it.
+/// Install this local handler only while an explanation is visible in the active window.
+private struct DisclosureEscape: NSViewRepresentable {
+    let dismiss: () -> Void
+
+    final class Coordinator { var monitor: Any? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        context.coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak view] event in
+            guard event.keyCode == 53, let window = view?.window, window.isKeyWindow,
+                  event.window == nil || event.window === window,
+                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return event }
+            dismiss()
+            return nil
+        }
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {}
+    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
+        if let monitor = coordinator.monitor { NSEvent.removeMonitor(monitor) }
+    }
+}
+
 /// Presents the verified Personal Usage panels when the owner opens the menu bar rabbit.
 struct PopoverView: View {
     @ObservedObject var model: UsageModel
-    @State private var showsHelp = false
+    @State private var detail: UsageDetail?
     @FocusState private var helpFocused: Bool
+    @AccessibilityFocusState private var helpAccessibilityFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -82,7 +112,9 @@ struct PopoverView: View {
                     ratePanel
                     Divider()
                     if let activity = model.activity, !activity.days.isEmpty {
-                        DailyActivityView(activity: activity)
+                        DailyActivityView(activity: activity, showsPeriod: Binding(
+                            get: { detail == .period }, set: { detail = $0 ? .period : nil }
+                        ))
                             .id(model.visitID)
                             .padding(.horizontal, 17).padding(.vertical, 10)
                     } else {
@@ -95,8 +127,8 @@ struct PopoverView: View {
         }
         .frame(width: 350, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .onChange(of: model.visitID) { showsHelp = false }
-        .onChange(of: model.account) { showsHelp = false }
+        .onChange(of: model.visitID) { detail = nil }
+        .onChange(of: model.account) { detail = nil }
     }
 
     @ViewBuilder private var ratePanel: some View {
@@ -123,15 +155,16 @@ struct PopoverView: View {
                     Text("\(rate.used) out of \(rate.threshold) reviews used")
                         .accessibilityIdentifier("RabbitBar.count")
                     Button {
-                        showsHelp.toggle()
+                        detail = detail == .refill ? nil : .refill
                         helpFocused = true
                     } label: {
                         Image(systemName: "info.circle")
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("About the usage bar")
-                    .accessibilityValue(showsHelp ? "Expanded" : "Collapsed")
-                    .focused($helpFocused)
+                    .accessibilityValue(detail == .refill ? "Expanded" : "Collapsed")
+                    .focusable().focused($helpFocused)
+                    .accessibilityFocused($helpAccessibilityFocused)
                     Spacer()
                     Text("\(number(rate.percent))% used").fontWeight(.semibold)
                         .accessibilityIdentifier("RabbitBar.percent")
@@ -139,9 +172,14 @@ struct PopoverView: View {
                 .font(.system(size: 11.5))
                 ProgressView(value: rate.percent, total: 100)
                     .tint(.secondary).controlSize(.small).accessibilityHidden(true)
-                if showsHelp {
+                if detail == .refill {
                     Text("\(rate.used) included reviews count toward the current refill-rate band’s threshold of \(rate.threshold).")
                         .font(.caption).foregroundStyle(.secondary)
+                        .background(DisclosureEscape {
+                            detail = nil
+                            helpFocused = true
+                            helpAccessibilityFocused = true
+                        })
                 }
                 if let observed = rate.observed, !observed.isEmpty {
                     Text("Observed \(observed)").font(.caption).foregroundStyle(.secondary)
@@ -151,12 +189,6 @@ struct PopoverView: View {
             .onAppear { model.notePresentedRate(rate) }
             .onChange(of: model.rateRetrieved) { model.notePresentedRate(rate) }
             .onChange(of: model.account) { model.notePresentedRate(rate) }
-            .onKeyPress(.escape) {
-                guard showsHelp else { return .ignored }
-                showsHelp = false
-                helpFocused = true
-                return .handled
-            }
         } else {
             unavailable("Refill rate")
         }
@@ -212,9 +244,11 @@ struct PopoverView: View {
 struct DailyActivityView: View {
     let activity: ActivityReading
     @State private var selectedDate: String?
-    @State private var showsPeriod = false
+    @State private var lastHoverLocation = NSEvent.mouseLocation
+    @Binding var showsPeriod: Bool
     @FocusState private var graphFocused: Bool
     @FocusState private var periodFocused: Bool
+    @AccessibilityFocusState private var periodAccessibilityFocused: Bool
 
     private var days: [UsageDay] { activity.days }
     private var selection: UsageDay? { activity.selectedDay(for: selectedDate) }
@@ -241,13 +275,19 @@ struct DailyActivityView: View {
                     Image(systemName: showsPeriod ? "chevron.up" : "chevron.down").imageScale(.small)
                 }
             }
-            .buttonStyle(.plain).focused($periodFocused)
+            .buttonStyle(.plain).focusable().focused($periodFocused)
+            .accessibilityFocused($periodAccessibilityFocused)
             .font(.system(size: 12)).foregroundStyle(.secondary)
             .accessibilityLabel("Activity period, \(shortPeriod)")
             .accessibilityValue(showsPeriod ? "Expanded" : "Collapsed")
             if showsPeriod {
                 Text("\(activity.period)\nThe first and last dates include only events within this interval.")
                     .font(.caption).foregroundStyle(.secondary)
+                    .background(DisclosureEscape {
+                        showsPeriod = false
+                        periodFocused = true
+                        periodAccessibilityFocused = true
+                    })
             }
             chart
             HStack(spacing: 9) {
@@ -267,12 +307,6 @@ struct DailyActivityView: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("RabbitBar.selectedDay")
             }
-        }
-        .onKeyPress(.escape) {
-            guard showsPeriod else { return .ignored }
-            showsPeriod = false
-            periodFocused = true
-            return .handled
         }
     }
 
@@ -362,7 +396,13 @@ struct DailyActivityView: View {
                 .lineLimit(1).fixedSize().frame(height: 13)
         }
         .frame(width: width).contentShape(Rectangle())
-        .onHover { inside in if inside { selectedDate = day.date } }
+        .onContinuousHover { phase in
+            let location = NSEvent.mouseLocation
+            // A popover opening beneath a stationary pointer must still select the busiest day.
+            guard case .active = phase, location != lastHoverLocation else { return }
+            lastHoverLocation = location
+            selectedDate = day.date
+        }
         .onTapGesture { selectedDate = day.date; graphFocused = true }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(dateName(day.date, includeYear: true)), \(eventLabel), \(day.within) within limit, \(day.limited) rate limited, \(day.credits) continued with credits")

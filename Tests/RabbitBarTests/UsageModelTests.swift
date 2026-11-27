@@ -15,14 +15,15 @@ import XCTest
     }
 }
 
-private final class PendingLoginItem: LoginItemService {
+private final class ControlledLoginItem: LoginItemService {
     var status: SMAppService.Status = .notRegistered
+    var registration: Result<SMAppService.Status, Error> = .success(.requiresApproval)
     var registrations = 0
     var cancellations = 0
 
     func register() throws {
         registrations += 1
-        status = .requiresApproval
+        status = try registration.get()
     }
 
     func unregister() throws {
@@ -574,7 +575,7 @@ private final class PendingLoginItem: LoginItemService {
 
     func testLaunchAtLoginCanBeCancelledWhileMacOSApprovalIsPending() {
         // Arrange
-        let item = PendingLoginItem()
+        let item = ControlledLoginItem()
         let model = UsageModel(source: source, defaults: defaults, loginItem: item)
         model.toggleLogin(true)
         XCTAssertTrue(model.loginEnabled)
@@ -588,5 +589,102 @@ private final class PendingLoginItem: LoginItemService {
         XCTAssertEqual(item.cancellations, 1)
         XCTAssertFalse(model.loginEnabled)
         XCTAssertEqual(model.loginMessage, "")
+    }
+
+    func testAChartOnlyVisitKeepsItsOwnDateAndTheLastDisplayedRateWhenTheRabbitReopens() async throws {
+        // Arrange
+        var now = Date(timeIntervalSince1970: 100)
+        let model = UsageModel(source: ControlledDashboard(), chromeSource: source, defaults: defaults, now: { now })
+        model.willOpen()
+        model.didShow()
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(returning: reading(10, tabID: 42, origin: 99_000))
+        try await waitUntil { !model.busy }
+        model.notePresentedRate(try XCTUnwrap(model.rate))
+        model.willClose()
+        model.didClose()
+        let day = UsageDay(date: "2026-11-28", within: 2, limited: 1, credits: 3)
+        let chart = ActivityReading(period: "Nov 28", timezone: "Asia/Tokyo", days: [day])
+        let chartOnly = PageResult(state: "ready", account: "fixture-A", organization: "laststance",
+                                   rate: nil, activity: chart, message: nil, tabID: 42, documentTimeOrigin: 149_000)
+
+        // Act
+        now = Date(timeIntervalSince1970: 150)
+        model.willOpen()
+        model.didShow()
+        XCTAssertNil(model.rate)
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(returning: chartOnly)
+        try await waitUntil { !model.busy }
+
+        // Assert
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.rateRetrieved)
+        XCTAssertEqual(model.activity, chart)
+        XCTAssertEqual(model.activityRetrieved, Date(timeIntervalSince1970: 150))
+        XCTAssertTrue(model.status.contains("Refill rate unavailable"))
+
+        // Reopen after the chart-only result and compare the next verified rate with the displayed 10.
+        model.willClose()
+        model.didClose()
+        model.willOpen()
+        model.didShow()
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(returning: reading(8, tabID: 42, origin: 150_000))
+        try await waitUntil { !model.busy }
+        XCTAssertEqual(model.rate?.hourly, 8)
+        XCTAssertEqual(model.previousRate, 10)
+    }
+
+    func testFailedLaunchAtLoginRegistrationLeavesTheSwitchOffAndShowsTheSystemSettingsRecovery() {
+        // Arrange
+        let item = ControlledLoginItem()
+        item.registration = .failure(CocoaError(.fileWriteNoPermission))
+        let model = UsageModel(source: source, defaults: defaults, loginItem: item)
+
+        // Act
+        model.toggleLogin(true)
+
+        // Assert
+        XCTAssertEqual(item.registrations, 1)
+        XCTAssertEqual(item.cancellations, 0)
+        XCTAssertFalse(model.loginEnabled)
+        XCTAssertEqual(model.loginMessage, "Check this app in System Settings → General → Login Items & Extensions.")
+    }
+
+    func testLaunchAtLoginReflectsEnabledRegistrationAndExternalChangesWhenTheRabbitReopens() async throws {
+        // Arrange
+        let item = ControlledLoginItem()
+        item.registration = .success(.enabled)
+        let model = UsageModel(source: source, defaults: defaults, loginItem: item)
+        model.willOpen()
+        model.didShow()
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(returning: reading(10))
+        try await waitUntil { !model.busy }
+        XCTAssertFalse(model.loginEnabled)
+        XCTAssertEqual(item.registrations, 0)
+
+        // Act
+        model.toggleLogin(true)
+        XCTAssertTrue(model.loginEnabled)
+        XCTAssertEqual(model.loginMessage, "")
+        model.willClose()
+        model.didClose()
+        item.status = .requiresApproval
+        model.willOpen()
+        model.didShow()
+        XCTAssertTrue(model.loginEnabled)
+        XCTAssertEqual(model.loginMessage, "Allow this app in System Settings → General → Login Items & Extensions.")
+        model.willClose()
+        model.didClose()
+        item.status = .notRegistered
+        model.willOpen()
+
+        // Assert
+        XCTAssertFalse(model.loginEnabled)
+        XCTAssertEqual(model.loginMessage, "")
+        XCTAssertEqual(item.registrations, 1)
+        XCTAssertEqual(item.cancellations, 0)
     }
 }
