@@ -205,10 +205,15 @@ import XCTest
         XCTAssertNil(UsageCache(defaults: defaults, failureDirectory: markers).snapshot(for: .app))
     }
 
-    func testTeamRedirectRevokesOfflinePersonalUsageEvenWhenWebKitRestoresTheOldAddress() async throws {
-        let team = try XCTUnwrap(URL(string: "?view=team", relativeTo: dashboard)?.absoluteURL)
-        for signal in ["provisional URL", "redirect header", "failing URL"] {
+    func testLeavingPersonalUsageRevokesOfflineDataEvenWhenWebKitRestoresTheOldAddress() async throws {
+        let departures = [
+            ("?view=team", "provisional URL", false), ("?view=team", "redirect header", false), ("?view=team", "failing URL", false),
+            ("/login", "provisional URL", true), ("/login", "redirect header", true), ("/login", "failing URL", true),
+            ("https://github.com/login", "redirect header", true), ("/dashboard/team", "redirect header", false)
+        ]
+        for (location, signal, needsSignIn) in departures {
             // Arrange
+            let destination = try XCTUnwrap(URL(string: location, relativeTo: dashboard)?.absoluteURL)
             let suite = "DashboardSessionTests." + UUID().uuidString
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
@@ -224,15 +229,15 @@ import XCTest
             // Act
             visible.fixtureIsLoading = true
             if signal == "provisional URL" {
-                visible.currentURL = team
+                visible.currentURL = destination
                 source.webView(visible, didReceiveServerRedirectForProvisionalNavigation: nil)
             } else if signal == "redirect header" {
                 let redirect = try XCTUnwrap(HTTPURLResponse(url: dashboard, statusCode: 302, httpVersion: nil,
-                                                            headerFields: ["Location": "?view=team"]))
+                                                            headerFields: ["Location": location]))
                 source.observeVisibleResponse(redirect, isMainFrame: true)
             }
             visible.currentURL = dashboard
-            let info = signal == "failing URL" ? [NSURLErrorFailingURLErrorKey: team] : [:]
+            let info = signal == "failing URL" ? [NSURLErrorFailingURLErrorKey: destination] : [:]
             let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost, userInfo: info)
             source.webView(visible, didFailProvisionalNavigation: nil, withError: error)
             hidden.onLoad = { [weak hidden, weak source] in
@@ -243,6 +248,7 @@ import XCTest
             // Assert
             XCTAssertNil(model.rate, signal)
             XCTAssertNil(model.activity, signal)
+            XCTAssertEqual(model.needsSignIn, needsSignIn, location)
             XCTAssertNil(UsageCache(defaults: defaults, failureDirectory: markers).snapshot(for: .app), signal)
         }
     }

@@ -130,7 +130,9 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             let destination = change.newValue ?? nil
             Task { @MainActor in
                 guard let self, self.source === observed else { return }
-                if !self.rejectVisibleScope(at: destination) { self.visibleLocationChanged() }
+                // A failed provisional navigation can restore the old URL before this observation runs.
+                if observed.url != destination { self.rejectVisibleScope(at: destination) }
+                self.visibleLocationChanged()
             }
         }
     }
@@ -370,30 +372,31 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         if firstBlock { onIdentityInvalidated?() }
     }
 
-    /// WebKit can restore the previous URL after a failed team navigation. Revoke personal data at the first scope signal.
+    /// A main-frame departure from Personal Usage revokes its offline data, including before a sign-in redirect commits.
     @discardableResult private func rejectVisibleScope(at url: URL?) -> Bool {
-        guard let url, Self.isDashboard(url), Self.outsidePersonalView(url) != nil else { return false }
+        guard let destination = Self.outsidePersonalView(url) else { return false }
         cancelVisibleProbe()
-        blockVisible(notice("scope", "Return to your own Personal Usage dashboard."))
+        let login = Self.isSignInDestination(destination)
+        if login { resumePersonalView = true }
+        blockVisible(notice(login ? "signin" : "scope", login ? "Sign in to CodeRabbit." : "Return to your own Personal Usage dashboard."))
         return true
     }
 
     private func visibleLocationChanged() {
         guard visibleLoad != .failed, let web = source, let url = web.url else { return }
-        if rejectVisibleScope(at: url) { return }
         cancelVisibleProbe()
         sourceWindow?.title = "CodeRabbit · " + (url.host ?? "Personal Usage")
         if Self.isDashboard(url) {
+            if rejectVisibleScope(at: url) { return }
             installVisibleObserver(web)
             scheduleVisibleProbe()
         } else if resumePersonalView, Self.isApp(url), url.path.hasPrefix("/dashboard") {
             // Some providers land on the dashboard home. Retry Personal Usage once per sign-in or explicit request.
+            rejectVisibleScope(at: url)
             resumePersonalView = false
             visibleNavigation = web.load(URLRequest(url: Self.dashboard))
         } else {
-            let login = Self.isSignInDestination(url)
-            if login { resumePersonalView = true }
-            blockVisible(notice(login ? "signin" : "scope", login ? "Sign in to CodeRabbit." : "Return to your Personal Usage dashboard."))
+            rejectVisibleScope(at: url)
         }
     }
 
@@ -573,12 +576,15 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     /// The visible window can lose its account while Chrome is selected or a hidden read is suspended.
     func observeVisibleResponse(_ response: URLResponse, isMainFrame: Bool) {
         guard isMainFrame, let http = response as? HTTPURLResponse, let url = http.url else { return }
-        if rejectVisibleScope(at: url) || rejectVisibleScope(at: Self.redirectTarget(of: http)) { return }
         guard Self.isDashboard(url) else {
             // A failed provider document can commit successfully. Open retraces the official sign-in entry point.
-            if http.statusCode >= 400, Self.isSignInDestination(url) { markVisibleLoadFailed() }
+            if Self.isSignInDestination(url) {
+                rejectVisibleScope(at: url)
+                if http.statusCode >= 400 { markVisibleLoadFailed() }
+            }
             return
         }
+        if rejectVisibleScope(at: url) || rejectVisibleScope(at: Self.redirectTarget(of: http)) { return }
         if let denial = accessDenial(status: http.statusCode) {
             visibleDocumentDenied = true
             cancelVisibleProbe()

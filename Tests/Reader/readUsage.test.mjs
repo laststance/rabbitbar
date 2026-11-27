@@ -41,6 +41,11 @@ const fixtures = {
   displayNameOnly: { html: markup.replace("avatars.githubusercontent.com/u/222", "example.org/face.png") },
   hiddenOwner: { expectedAccount: "github:222", html: markup.replace('<img alt="EX"', '<img hidden alt="EX"') },
   hiddenOrg: { expectedAccount: "github:222", html: markup.replace('<img alt="laststance avatar"', '<img hidden alt="laststance avatar"') },
+  transparentOwner: { expectedAccount: "github:222", transparent: 'img[alt="EX"]' },
+  transparentOrg: { expectedAccount: "github:222", transparent: 'img[alt="laststance avatar"]' },
+  transparentOwnerMenu: { expectedAccount: "github:222", transparent: 'button:has(img[alt="EX"])' },
+  oldWebKitTransparentOwner: { expectedAccount: "github:222", transparent: 'button:has(img[alt="EX"])', legacyVisibility: true },
+  zeroAreaOwner: { expectedAccount: "github:222", zeroArea: 'img[alt="EX"]' },
   previousAvatar: { expectedAccount: "github:222", html: markup.replace('<img alt="EX"', '<img hidden src="https://avatars.githubusercontent.com/u/333"><img alt="EX"') },
   decorativeImage: { html: markup.replace('<img alt="EX"', '<img alt="" src="http://["><img alt="EX"') },
   malformedAvatar: { html: markup.replace("https://avatars.githubusercontent.com/u/222", "http://[") },
@@ -86,6 +91,16 @@ try {
     for (const [id, fixture] of Object.entries(fixtures)) {
       document.querySelector("base").href = fixture.url || dashboard;
       document.body.innerHTML = fixture.html || original;
+      // Offline fixture avatars occupy their dashboard layout size without fetching any images.
+      for (const avatar of document.querySelectorAll('button[aria-haspopup="menu"] img')) {
+        avatar.width = 24;
+        avatar.height = 24;
+      }
+      if (fixture.transparent) document.querySelector(fixture.transparent).style.opacity = "0";
+      if (fixture.zeroArea) document.querySelector(fixture.zeroArea).width = 0;
+      if (fixture.legacyVisibility) {
+        for (const element of document.body.querySelectorAll("*")) element.checkVisibility = undefined;
+      }
       const timing = "timeOrigin" in fixture ? { timeOrigin: fixture.timeOrigin } : performance;
       let panelQueries = 0;
       const main = document.querySelector("main");
@@ -165,7 +180,8 @@ test("every verified full, partial and identity-only reading carries the actual 
 });
 
 test("a hidden account or organization avatar withholds both panels before any usage lookup", () => {
-  for (const sample of [results.hiddenOwner, results.hiddenOrg]) {
+  for (const sample of [results.hiddenOwner, results.hiddenOrg, results.transparentOwner, results.transparentOrg,
+    results.transparentOwnerMenu, results.oldWebKitTransparentOwner, results.zeroAreaOwner]) {
     assert.equal(sample.state, "scope");
     assert.equal(sample.panelQueries, 0);
     assert.equal(sample.rate, null);

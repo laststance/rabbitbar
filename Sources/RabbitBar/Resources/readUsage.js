@@ -14,7 +14,20 @@
   const text = element => element?.innerText?.trim() || "";
   const elements = (parent, selector) => Array.from(parent?.querySelectorAll(selector) || []);
   const only = items => items.length === 1 ? items[0] : null;
-  const visible = element => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden";
+  const visible = element => {
+    const bounds = element.getBoundingClientRect();
+    if (!bounds.width || !bounds.height || getComputedStyle(element).visibility !== "visible") return false;
+    // Account menus can leave the outgoing profile in layout while it is completely transparent.
+    if (typeof element.checkVisibility === "function") {
+      return element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true });
+    }
+    // Older WebKit versions need the same check on each ancestor of the rendered element.
+    for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
+      const style = getComputedStyle(ancestor);
+      if (style.opacity === "0" || style.contentVisibility === "hidden") return false;
+    }
+    return true;
+  };
   const region = name => only(elements(document, "nav").filter(nav => nav.getAttribute("aria-label") === name && visible(nav)));
 
   // Unknown query parameters may identify a teammate inspected by an administrator.
