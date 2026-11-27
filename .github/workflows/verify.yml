@@ -1,0 +1,27 @@
+name: Verify RabbitBar
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the native app
+        run: swift test
+      - name: Test the official-page and Chrome readers with local fixtures
+        run: node --test Tests/Reader/*.test.mjs
+      - name: Verify the installable Apple Silicon bundle
+        run: |
+          ./Scripts/install.sh
+          codesign --verify --strict "$HOME/Applications/RabbitBar.app"
+          lipo -verify_arch arm64 "$HOME/Applications/RabbitBar.app/Contents/MacOS/RabbitBar"

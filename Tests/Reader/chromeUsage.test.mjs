@@ -1,0 +1,201 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import vm from "node:vm";
+
+const bridge = readFileSync(new URL("../../Sources/RabbitBar/Resources/chromeUsage.js", import.meta.url), "utf8");
+const personal = "https://app.coderabbit.ai/dashboard/review-capacity?view=my";
+const other = "https://example.org/another-page";
+const start = 1_000_000;
+
+/** Run the actual JXA entry point with synthetic Chrome windows; page-side JavaScript executes in a second VM. */
+function browser(profiles) {
+    let now = start;
+    const events = [];
+    const windows = profiles.map((entries, windowIndex) => {
+        let selected = 0;
+        const tabs = entries.map(({ id, url = personal, age = 1000, afterSample, error }) => {
+            let address = url;
+            let timeOrigin = now - age;
+            let newDocumentPending = false;
+            const tab = {
+                id: () => id,
+                url: () => address,
+                loading: () => false,
+                reload() {
+                    events.push("reload " + id);
+                    newDocumentPending = true;
+                },
+                execute({ javascript }) {
+                    if (error) throw error;
+                    const value = vm.runInNewContext(javascript, {
+                        location: { href: address },
+                        performance: { timeOrigin },
+                        fixtureReading() {
+                            events.push("sample " + id);
+                            if (afterSample) address = afterSample;
+                            return { state: "ready", account: "fixture-" + id, organization: "laststance",
+                                rate: { hourly: 10 }, activity: { days: [] } };
+                        },
+                    });
+                    // Chrome may still expose the old document on the first evaluation following reload.
+                    if (newDocumentPending) { timeOrigin = ++now; newDocumentPending = false; }
+                    return value;
+                },
+            };
+            return tab;
+        });
+        return {
+            tabs: {
+                whose({ url }) {
+                    assert.equal(typeof url, "string", "filter Chrome tabs by an exact official URL");
+                    return () => tabs.filter(tab => tab.url() === url);
+                },
+                id: () => tabs.map(tab => tab.id()),
+            },
+            get activeTab() { return tabs[selected]; },
+            set activeTabIndex(next) { selected = next - 1; events.push("select " + tabs[selected].id()); },
+            set index(index) { events.push("front " + windowIndex + " " + index); },
+        };
+    });
+    const chrome = {
+        running: () => true,
+        windows: { whose: ({ mode }) => { assert.equal(mode, "normal"); return () => windows; } },
+        activate() { events.push("activate"); },
+    };
+    const context = vm.createContext({
+        Application: () => chrome,
+        ObjC: { import() {}, unwrap: value => value },
+        $: { NSString: { stringWithContentsOfFileEncodingError: () => "fixtureReading()" } },
+        Date: { now: () => now },
+        delay: seconds => { now += seconds * 1000; },
+    });
+    vm.runInContext(bridge, context);
+    return {
+        events,
+        windows,
+        run(action, pin = 0) {
+            const result = context.run([action, "fixture-reader.js", String(pin)]);
+            return result === "opened" ? result : JSON.parse(result);
+        },
+    };
+}
+
+test("two eligible profiles require a choice before any background document is read", () => {
+    // Arrange
+    const chrome = browser([[{ id: 11 }], [{ id: 22 }]]);
+    // Act
+    const result = chrome.run("read");
+    // Assert
+    assert.equal(result.state, "chooseTab");
+    assert.equal(result.account, undefined);
+    assert.deepEqual(chrome.events, []);
+});
+
+test("explicit selection binds the active tab, and window reordering cannot switch its account", () => {
+    // Arrange
+    const chrome = browser([[{ id: 11 }], [{ id: 22 }]]);
+    // Act
+    const chosen = chrome.run("pick");
+    chrome.windows.reverse();
+    const refreshed = chrome.run("read", chosen.tabID);
+    // Assert
+    assert.equal(chosen.tabID, 11);
+    assert.equal(refreshed.account, "fixture-11");
+    assert.equal(refreshed.tabID, 11);
+    assert.equal(refreshed.reusedDocument, undefined);
+    assert.deepEqual(chrome.events, ["reload 11", "sample 11", "reload 11", "sample 11"]);
+});
+
+test("a closed bound tab cannot fall back to the only other profile", () => {
+    // Arrange
+    const chrome = browser([[{ id: 22 }]]);
+    // Act
+    const missing = chrome.run("check", 11);
+    // Assert
+    assert.equal(missing.state, "chooseTab");
+    assert.deepEqual(chrome.events, []);
+});
+
+test("choosing an unrelated front tab cannot select a personal page in a different window", () => {
+    // Arrange
+    const chrome = browser([[{ id: 11, url: other }], [{ id: 22 }]]);
+    // Act
+    const result = chrome.run("pick");
+    // Assert
+    assert.equal(result.state, "chooseTab");
+    assert.deepEqual(chrome.events, []);
+});
+
+test("no eligible personal tab shows recovery and leaves the inspected teammate tab untouched", () => {
+    // Arrange
+    const chrome = browser([[{ id: 11, url: personal + "&user=teammate" }]]);
+    // Act
+    const result = chrome.run("read");
+    // Assert
+    assert.equal(result.state, "unavailable");
+    assert.match(result.message, /Open Personal Usage/);
+    assert.deepEqual(chrome.events, []);
+});
+
+test("a recent official document is rechecked in the background without moving the active tab", () => {
+    // Arrange
+    const chrome = browser([[{ id: 11, url: other }, { id: 22, age: 59_999 }]]);
+    // Act
+    const result = chrome.run("check");
+    // Assert
+    assert.equal(result.reusedDocument, true);
+    assert.equal(result.tabID, 22);
+    assert.equal(chrome.windows[0].activeTab.id(), 11);
+    assert.deepEqual(chrome.events, ["sample 22"]);
+});
+
+for (const age of [60_000, -5000]) {
+    test("a document aged " + age + " milliseconds must reload before reporting fresh figures", () => {
+        // Arrange
+        const chrome = browser([[{ id: 11 }, { id: 22, age }]]);
+        // Act
+        const result = chrome.run("check", 22);
+        // Assert
+        assert.equal(result.tabID, 22);
+        assert.equal(result.reusedDocument, undefined);
+        assert.deepEqual(chrome.events, ["reload 22", "sample 22"]);
+        assert.equal(chrome.windows[0].activeTab.id(), 11);
+    });
+}
+
+test("leaving the official page while the sample is being read discards its figures", () => {
+    // Arrange
+    const chrome = browser([[{ id: 11, afterSample: other }]]);
+    // Act
+    const result = chrome.run("check", 11);
+    // Assert
+    assert.equal(result.state, "chooseTab");
+    assert.equal(result.rate, undefined);
+    assert.deepEqual(chrome.events, ["sample 11"]);
+});
+
+test("disabled Chrome JavaScript and denied macOS Automation name their distinct settings", () => {
+    // Arrange
+    const javascript = browser([[{ id: 11, error: new Error("JavaScript from Apple Events is turned off") }]]);
+    const denied = Object.assign(new Error("Not authorized"), { errorNumber: -1743 });
+    const automation = browser([[{ id: 22, error: denied }]]);
+    // Act
+    const scriptFailure = javascript.run("check");
+    const deniedFailure = automation.run("check");
+    // Assert
+    assert.equal(scriptFailure.state, "unavailable");
+    assert.match(scriptFailure.message, /View → Developer/);
+    assert.equal(deniedFailure.state, "unavailable");
+    assert.match(deniedFailure.message, /Privacy & Security → Automation/);
+});
+
+test("only Open Personal Usage switches Chrome to the bound background tab", () => {
+    // Arrange
+    const chrome = browser([[{ id: 11 }], [{ id: 20, url: other }, { id: 22 }]]);
+    // Act
+    const result = chrome.run("open", 22);
+    // Assert
+    assert.equal(result, "opened");
+    assert.deepEqual(chrome.events, ["select 22", "front 1 1", "activate"]);
+});

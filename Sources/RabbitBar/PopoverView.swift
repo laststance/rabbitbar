@@ -1,0 +1,385 @@
+import SwiftUI
+
+/// Presents the verified Personal Usage panels when the owner opens the menu bar rabbit.
+struct PopoverView: View {
+    @ObservedObject var model: UsageModel
+    @State private var showsHelp = false
+    @FocusState private var helpFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("CodeRabbit").font(.system(size: 17, weight: .bold))
+                    Text(model.organization.map { "\($0) · Personal Usage" } ?? "Personal Usage")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Menu {
+                    if model.canChooseBrowser {
+                        Picker("Read Usage From", selection: Binding(get: { model.browser }, set: model.chooseBrowser)) {
+                            Text("Google Chrome").tag(UsageBrowser.chrome)
+                            Text("App Window").tag(UsageBrowser.app)
+                        }
+                        if model.browser == .chrome {
+                            Button("Use Current Chrome Tab") { model.chooseCurrentChromeTab() }
+                                .disabled(model.busy)
+                        }
+                        Divider()
+                    }
+                    Toggle("Launch at Login", isOn: Binding(
+                        get: { model.loginEnabled },
+                        set: { model.toggleLogin($0) }
+                    ))
+                    Divider()
+                    Button("Quit CodeRabbit Usage") { model.quit() }
+                        .keyboardShortcut("q")
+                } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 14, weight: .bold))
+                        .frame(width: 25, height: 23)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("Settings")
+                .help("Settings")
+            }
+            .padding(.horizontal, 17).padding(.top, 13).padding(.bottom, 10)
+            Divider()
+
+            if !model.loginMessage.isEmpty {
+                Text(model.loginMessage).font(.caption).padding(.horizontal, 17).padding(.top, 8)
+            }
+            if !model.status.isEmpty {
+                Label {
+                    Text(model.status).multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: model.busy ? "arrow.triangle.2.circlepath" : "info.circle")
+                }
+                .font(.callout).foregroundStyle(.secondary)
+                .padding(.horizontal, 17).padding(.top, 10)
+            }
+
+            if model.needsChromeTab {
+                Button("Use Current Chrome Tab") { model.chooseCurrentChromeTab() }
+                    .buttonStyle(.borderedProminent).disabled(model.busy)
+                    .padding(.horizontal, 17).padding(.vertical, 10)
+                footer
+            } else if model.needsSignIn {
+                Button(model.browser == .chrome ? "Sign In with Chrome" : "Sign In to CodeRabbit") { model.openDashboard() }
+                    .buttonStyle(.borderedProminent)
+                    .padding(.horizontal, 17).padding(.vertical, 14)
+            } else {
+                if model.rate == nil && model.activity == nil && model.busy {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Reading Personal Usage…")
+                    }
+                    .font(.callout).padding(.horizontal, 17).padding(.vertical, 12)
+                } else if model.rate != nil || model.activity != nil {
+                    ratePanel
+                    Divider()
+                    if let activity = model.activity, !activity.days.isEmpty {
+                        DailyActivityView(activity: activity)
+                            .id(model.visitID)
+                            .padding(.horizontal, 17).padding(.vertical, 10)
+                    } else {
+                        unavailable("Daily activity")
+                    }
+                }
+                Divider()
+                footer
+            }
+        }
+        .frame(width: 350, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: model.visitID) { showsHelp = false }
+        .onChange(of: model.account) { showsHelp = false }
+    }
+
+    @ViewBuilder private var ratePanel: some View {
+        if let rate = model.rate {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Refill rate").font(.headline)
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text(number(rate.hourly))
+                            .font(.system(size: 39, weight: .semibold)).monospacedDigit()
+                        Text("reviews/hour").font(.system(size: 14, weight: .medium))
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(number(rate.hourly)) reviews/hour")
+                    .accessibilityIdentifier("RabbitBar.hourly")
+                    Spacer(minLength: 2)
+                    if let previous = model.previousRate, previous != rate.hourly {
+                        Text("\(previous < rate.hourly ? "↑" : "↓") from \(number(previous)) last visit")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .accessibilityLabel("Previous visit \(number(previous)) reviews per hour")
+                    }
+                }
+                HStack(spacing: 4) {
+                    Text("\(rate.used) out of \(rate.threshold) reviews used")
+                        .accessibilityIdentifier("RabbitBar.count")
+                    Button {
+                        showsHelp.toggle()
+                        helpFocused = true
+                    } label: {
+                        Image(systemName: "info.circle")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("About the usage bar")
+                    .accessibilityValue(showsHelp ? "Expanded" : "Collapsed")
+                    .focused($helpFocused)
+                    Spacer()
+                    Text("\(number(rate.percent))% used").fontWeight(.semibold)
+                        .accessibilityIdentifier("RabbitBar.percent")
+                }
+                .font(.system(size: 11.5))
+                ProgressView(value: rate.percent, total: 100)
+                    .tint(.secondary).controlSize(.small).accessibilityHidden(true)
+                if showsHelp {
+                    Text("\(rate.used) included reviews count toward the current refill-rate band’s threshold of \(rate.threshold).")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let observed = rate.observed, !observed.isEmpty {
+                    Text("Observed \(observed)").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 17).padding(.vertical, 10)
+            .onAppear { model.notePresentedRate(rate) }
+            .onChange(of: model.rateRetrieved) { model.notePresentedRate(rate) }
+            .onChange(of: model.account) { model.notePresentedRate(rate) }
+            .onKeyPress(.escape) {
+                guard showsHelp else { return .ignored }
+                showsHelp = false
+                helpFocused = true
+                return .handled
+            }
+        } else {
+            unavailable("Refill rate")
+        }
+    }
+
+    private func unavailable(_ name: String) -> some View {
+        Text("\(name) unavailable").font(.callout).foregroundStyle(.secondary)
+            .padding(.horizontal, 17).padding(.vertical, 12)
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Button {
+                    model.openDashboard()
+                } label: {
+                    HStack(spacing: 3) { Text("Open Personal Usage"); Image(systemName: "arrow.up.right") }
+                }
+                Spacer()
+                if model.busy { ProgressView().controlSize(.mini) }
+                Button {
+                    model.refresh()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .disabled(model.busy)
+            }
+            .buttonStyle(.link).font(.system(size: 12))
+            VStack(alignment: .leading, spacing: 2) {
+                if let rateTime = model.rateRetrieved, let chartTime = model.activityRetrieved,
+                   rateTime == chartTime, model.rate != nil, model.activity != nil {
+                    Text("Retrieved \(rateTime.formatted(date: .abbreviated, time: .shortened))")
+                } else {
+                    if let date = model.rateRetrieved, model.rate != nil {
+                        Text("Refill rate retrieved \(date.formatted(date: .abbreviated, time: .shortened))")
+                    }
+                    if let date = model.activityRetrieved, model.activity != nil {
+                        Text("Daily activity retrieved \(date.formatted(date: .abbreviated, time: .shortened))")
+                    }
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 17).padding(.vertical, 9)
+    }
+
+    private func number(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(0...2)))
+    }
+}
+
+/// Renders the verified daily buckets and shares one selection across the plot and its text readout.
+private struct DailyActivityView: View {
+    let activity: ActivityReading
+    @State private var selectedDate: String?
+    @State private var showsPeriod = false
+    @FocusState private var graphFocused: Bool
+    @FocusState private var periodFocused: Bool
+
+    private var days: [UsageDay] { activity.days }
+    private var selection: UsageDay? { activity.selectedDay(for: selectedDate) }
+    private var ceiling: Int {
+        let highest = max(1, days.map(\.total).max() ?? 1)
+        let magnitude = pow(10.0, floor(log10(Double(highest))))
+        let multiple = [1.0, 1.5, 2, 3, 5, 6, 8, 10].first { $0 * magnitude >= Double(highest) } ?? 10
+        return max(highest, Int(ceil(multiple * magnitude)))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Daily activity").font(.headline)
+                Spacer()
+                Text("Events").font(.caption).foregroundStyle(.secondary)
+            }
+            Button {
+                showsPeriod.toggle()
+                periodFocused = true
+            } label: {
+                HStack(spacing: 4) {
+                    Text(shortPeriod)
+                    Image(systemName: showsPeriod ? "chevron.up" : "chevron.down").imageScale(.small)
+                }
+            }
+            .buttonStyle(.plain).focused($periodFocused)
+            .font(.system(size: 12)).foregroundStyle(.secondary)
+            .accessibilityLabel("Activity period, \(shortPeriod)")
+            .accessibilityValue(showsPeriod ? "Expanded" : "Collapsed")
+            if showsPeriod {
+                Text("\(activity.period)\nThe first and last dates include only events within this interval.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            chart
+            HStack(spacing: 9) {
+                legend("Within limit", .blue)
+                legend("Rate limited", .red)
+                legend("Continued with credits", .green)
+            }
+            if let day = selection {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(dateName(day.date)) · \(day.total) total").fontWeight(.semibold)
+                    Text("\(day.within) within · \(day.limited) limited · \(day.credits) with credits")
+                }
+                .font(.system(size: 11)).monospacedDigit()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 5).padding(.horizontal, 8)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("RabbitBar.selectedDay")
+            }
+        }
+        .onKeyPress(.escape) {
+            guard showsPeriod else { return .ignored }
+            showsPeriod = false
+            periodFocused = true
+            return .handled
+        }
+    }
+
+    private var shortPeriod: String {
+        guard let first = days.first, let last = days.last else { return activity.timezone }
+        return "\(dateName(first.date)) – \(dateName(last.date, includeYear: true)) · \(activity.timezone)"
+    }
+
+    private var chart: some View {
+        let scale = ceiling
+        let buckets = days
+        let highlightedDate = selection?.date
+        let ticks = Array(Set([0, Int((Double(scale) / 3).rounded()),
+                               Int((Double(scale) * 2 / 3).rounded()), scale])).sorted()
+        return GeometryReader { geometry in
+            let left: CGFloat = 24
+            let plotHeight = geometry.size.height - 18
+            let plotWidth = max(0, geometry.size.width - left)
+            let column = plotWidth / CGFloat(max(buckets.count, 1))
+            let labelStride = max(1, Int(ceil(Double(buckets.count) / 8)))
+            ZStack(alignment: .topLeading) {
+                ForEach(ticks, id: \.self) { tick in
+                    let y = plotHeight * (1 - CGFloat(tick) / CGFloat(scale))
+                    Text(verbatim: "\(tick)").font(.system(size: 9)).foregroundStyle(.secondary)
+                        .frame(width: left - 4, alignment: .trailing)
+                        .position(x: (left - 4) / 2, y: y)
+                    Path { p in
+                        p.move(to: CGPoint(x: left, y: y))
+                        p.addLine(to: CGPoint(x: geometry.size.width, y: y))
+                    }
+                    .stroke(.secondary.opacity(0.3), style: StrokeStyle(lineWidth: 0.6, dash: tick == 0 ? [] : [3, 2]))
+                }
+                .accessibilityHidden(true)
+                ForEach(Array(buckets.enumerated()), id: \.element.date) { index, day in
+                    dayColumn(day, selected: day.date == highlightedDate, height: plotHeight, width: column, scale: scale,
+                              showLabel: index % labelStride == 0 || index == buckets.count - 1)
+                        .offset(x: left + CGFloat(index) * column)
+                }
+            }
+            .focusable().focused($graphFocused)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Daily review events")
+            .accessibilityHint("Use the left and right arrow keys to select a date.")
+            .onKeyPress(.home) { selectedDate = buckets.first?.date; return .handled }
+            .onKeyPress(.end) { selectedDate = buckets.last?.date; return .handled }
+            .onMoveCommand { direction in
+                guard let current = buckets.firstIndex(where: { $0.date == selection?.date }) else { return }
+                switch direction {
+                case .left: selectedDate = buckets[max(0, current - 1)].date
+                case .right: selectedDate = buckets[min(buckets.count - 1, current + 1)].date
+                default: break
+                }
+            }
+        }
+        .frame(height: 99).padding(.top, 5)
+    }
+
+    private func dayColumn(_ day: UsageDay, selected: Bool, height: CGFloat, width: CGFloat,
+                           scale: Int, showLabel: Bool) -> some View {
+        let barWidth = min(20, max(2, width * 0.52))
+        return VStack(spacing: 2) {
+            ZStack(alignment: .bottom) {
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(selected ? Color.accentColor.opacity(0.10) : .clear)
+                VStack(spacing: 0) {
+                    Rectangle().fill(.green).frame(height: height * CGFloat(day.credits) / CGFloat(scale))
+                    Rectangle().fill(.red).frame(height: height * CGFloat(day.limited) / CGFloat(scale))
+                    Rectangle().fill(.blue).frame(height: height * CGFloat(day.within) / CGFloat(scale))
+                }
+                .frame(width: barWidth)
+            }
+            .frame(height: height)
+            Text(verbatim: showLabel ? String(day.date.suffix(2)) : "")
+                .font(.system(size: 9, weight: selected ? .bold : .regular))
+                .foregroundStyle(selected ? .primary : .secondary)
+                .lineLimit(1).fixedSize().frame(height: 13)
+        }
+        .frame(width: width).contentShape(Rectangle())
+        .onHover { inside in if inside { selectedDate = day.date } }
+        .onTapGesture { selectedDate = day.date; graphFocused = true }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(dateName(day.date, includeYear: true)), \(day.total) events, \(day.within) within limit, \(day.limited) rate limited, \(day.credits) continued with credits")
+        .accessibilityIdentifier("RabbitBar.day." + day.date)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { selectedDate = day.date }
+    }
+
+    private func legend(_ title: String, _ color: Color) -> some View {
+        HStack(spacing: 3) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(title).font(.system(size: 10))
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func dateName(_ raw: String, includeYear: Bool = false) -> String {
+        // A chart label represents a calendar date, independent of the system's current time zone.
+        let values = raw.split(separator: "-").compactMap { Int($0) }
+        var calendar = Calendar(identifier: .gregorian)
+        let utc = TimeZone(secondsFromGMT: 0)!
+        calendar.timeZone = utc
+        guard values.count == 3, let date = calendar.date(from: DateComponents(
+            year: values[0], month: values[1], day: values[2]
+        )) else { return raw }
+        var style = Date.FormatStyle().month(.abbreviated).day()
+        if includeYear { style = style.year() }
+        style.timeZone = utc
+        return date.formatted(style)
+    }
+}

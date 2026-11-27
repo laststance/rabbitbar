@@ -1,0 +1,138 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+
+// This fixture uses the visible semantic elements of the official personal dashboard.
+// Its isolated browser never contacts CodeRabbit or requests the avatar URLs.
+const dashboard = "https://app.coderabbit.ai/dashboard/review-capacity";
+const reader = readFileSync(new URL("../../Sources/RabbitBar/Resources/readUsage.js", import.meta.url), "utf8");
+const markup = `
+<nav aria-label="Global navigation">
+  <button aria-haspopup="menu"><img alt="laststance avatar" src="https://avatars.githubusercontent.com/u/111"><span>laststance</span><br>Advanced</button>
+  <button aria-haspopup="menu"><img alt="EX" src="https://avatars.githubusercontent.com/u/222"><span>Example Person</span><br>Admin</button>
+</nav>
+<nav aria-label="Review usage views"><a href="${dashboard}?view=my" aria-current="page">Personal Usage</a></nav>
+<main>
+  <figure id="rate"><figcaption><h3>Refill rate</h3><p>58% used</p></figcaption>
+    <p>Current rate: 10 reviews/hour</p><p>29 out of 50 reviews used</p></figure>
+  <figure id="chart" aria-describedby="period"><figcaption><h3>Daily activity</h3>
+    <p id="period">Nov 22, 2026, 10:00:00 PM GMT+9 – Nov 24, 2026, 10:00:00 PM GMT+9 (Asia/Tokyo). Boundary days show only events within this interval.</p></figcaption>
+    <div role="group" aria-label="Daily activity plot">
+      <button aria-label="Nov 22, 2026: 14 review events; 7 within limit; 7 rate limited; 0 continued with credits."></button>
+      <button aria-label="Nov 23, 2026: 6 review events; 3 continued with credits; 2 within limit; 1 rate limited."></button>
+      <button aria-label="Nov 24, 2026: 0 review events; 0 within limit; 0 rate limited; 0 continued with credits."></button>
+    </div></figure>
+</main>`;
+
+const fixtures = {
+  own: {},
+  scopeOnly: { scopeOnly: true },
+  wrongOrg: { html: markup.replace("laststance avatar", "another-team avatar") },
+  displayNameOnly: { html: markup.replace("avatars.githubusercontent.com/u/222", "example.org/face.png") },
+  teamSelected: { html: markup.replace('aria-current="page">Personal Usage', 'aria-current="page">Team Usage') },
+  teammate: { url: dashboard + "?view=my&user=teammate" },
+  foreignPage: { url: "https://example.org/dashboard/review-capacity" },
+  signin: { url: "https://app.coderabbit.ai/login", html: "<h1>Sign in</h1>" },
+  verifiedZero: { html: markup.replace("Current rate: 10", "Current rate: 0").replace("58% used", "0% used").replace("29 out of", "0 out of") },
+  noRate: { html: markup.replace("Current rate: 10 reviews/hour", "Current rate unavailable") },
+  negativePercent: { html: markup.replace("58% used", "-5% used") },
+  badComma: { html: markup.replace("29 out of", "2,,9 out of") },
+  missingOutcome: { html: markup.replace("; 0 continued with credits.", ".") },
+  badTotal: { html: markup.replace("14 review events", "12 review events") },
+  duplicateDate: { html: markup.replace("Nov 23, 2026: 6", "Nov 22, 2026: 6") },
+  gap: { html: markup.replace(/<button aria-label="Nov 23[^<]+<\/button>/, "") },
+  wrongInterval: { html: markup.replace("Nov 24, 2026, 10:00", "Nov 25, 2026, 10:00") },
+  unknownObservation: {},
+};
+
+// Arrange one offline headless run so every test exercises real DOM and CSS visibility.
+const dir = mkdtempSync(join(tmpdir(), "rabbitbar-reader-tests-"));
+let results;
+try {
+  const script = `
+    const fixtures = ${JSON.stringify(fixtures)};
+    const original = ${JSON.stringify(markup)};
+    const dashboard = ${JSON.stringify(dashboard)};
+    const read = new Function("location", "scopeOnly", "return " + ${JSON.stringify(reader)});
+    const results = {};
+    for (const [id, fixture] of Object.entries(fixtures)) {
+      document.body.innerHTML = fixture.html || original;
+      results[id] = read(new URL(fixture.url || dashboard), fixture.scopeOnly || false);
+    }
+    document.body.textContent = "RESULT=" + btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(results))));
+  `;
+  const page = join(dir, "fixture.html");
+  writeFileSync(page, '<!doctype html><meta charset=utf-8><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\'"><body><script>' + script.replaceAll("</script", "<\\/script") + "</script>");
+  // Act using a fresh Chrome profile, independent from the signed-in browser.
+  const chrome = process.env.CHROME_BINARY || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+  const run = spawnSync(chrome, ["--headless", "--disable-gpu", "--disable-background-networking", "--disable-component-update",
+    "--no-first-run", "--user-data-dir=" + join(dir, "profile"), "--dump-dom", pathToFileURL(page).href],
+  { encoding: "utf8", timeout: 30_000, maxBuffer: 2_000_000 });
+  assert.equal(run.status, 0, run.error?.message || run.stderr);
+  // Match the text-only result emitted after replacing the script-bearing body.
+  const encoded = run.stdout.match(/<body>RESULT=([A-Za-z0-9+/=]+)<\/body>/)?.[1];
+  assert.ok(encoded, "Browser fixture produced no reader results");
+  results = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+} finally {
+  rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+}
+
+test("verified personal figures expose the reported rate, daily bounds and three labeled counts", () => {
+  // Assert
+  assert.equal(results.own.state, "ready");
+  assert.equal(results.own.account, "github:222");
+  assert.equal(results.own.organization, "laststance");
+  assert.deepEqual(results.own.rate, { hourly: 10, used: 29, threshold: 50, percent: 58 });
+  assert.equal(results.own.activity.timezone, "Asia/Tokyo");
+  assert.equal(results.own.activity.period, "Nov 22, 2026, 10:00:00 PM GMT+9 – Nov 24, 2026, 10:00:00 PM GMT+9 (Asia/Tokyo)");
+  assert.deepEqual(results.own.activity.days, [
+    { date: "2026-11-22", within: 7, limited: 7, credits: 0 },
+    { date: "2026-11-23", within: 2, limited: 1, credits: 3 },
+    { date: "2026-11-24", within: 0, limited: 0, credits: 0 },
+  ]);
+});
+
+test("a legitimate zero rate or empty final day remains visible", () => {
+  assert.deepEqual(results.verifiedZero.rate, { hourly: 0, used: 0, threshold: 50, percent: 0 });
+  assert.equal(results.verifiedZero.activity.days.at(-1).within, 0);
+});
+
+test("missing provider observation time leaves the verified rate readable", () => {
+  assert.equal(results.unknownObservation.rate.hourly, 10);
+  assert.equal(results.unknownObservation.rate.observed, undefined);
+});
+
+test("visible-dashboard identity checks do not report a rate or chart retrieval", () => {
+  assert.equal(results.scopeOnly.state, "ready");
+  assert.equal(results.scopeOnly.account, "github:222");
+  assert.equal(results.scopeOnly.rate, null);
+  assert.equal(results.scopeOnly.activity, null);
+});
+
+for (const name of ["wrongOrg", "displayNameOnly", "teamSelected", "teammate", "foreignPage", "signin"]) {
+  test(`${name} cannot reveal or replace an authenticated personal reading`, () => {
+    assert.equal(results[name].state, name === "signin" ? "signin" : "scope");
+    assert.equal(results[name].rate, null);
+    assert.equal(results[name].activity, null);
+  });
+}
+
+for (const name of ["noRate", "negativePercent", "badComma"]) {
+  test(`${name} leaves a verified daily chart available`, () => {
+    assert.equal(results[name].state, "ready");
+    assert.equal(results[name].rate, null);
+    assert.equal(results[name].activity.days.length, 3);
+  });
+}
+
+for (const name of ["missingOutcome", "badTotal", "duplicateDate", "gap", "wrongInterval"]) {
+  test(`${name} leaves the verified refill rate available without inventing chart values`, () => {
+    assert.equal(results[name].state, "ready");
+    assert.equal(results[name].rate.hourly, 10);
+    assert.equal(results[name].activity, null);
+  });
+}
