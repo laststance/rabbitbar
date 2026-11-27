@@ -205,6 +205,48 @@ import XCTest
         XCTAssertNil(UsageCache(defaults: defaults, failureDirectory: markers).snapshot(for: .app))
     }
 
+    func testTeamRedirectRevokesOfflinePersonalUsageEvenWhenWebKitRestoresTheOldAddress() async throws {
+        let team = try XCTUnwrap(URL(string: "?view=team", relativeTo: dashboard)?.absoluteURL)
+        for signal in ["provisional URL", "redirect header", "failing URL"] {
+            // Arrange
+            let suite = "DashboardSessionTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let markers = testCacheDirectory(for: defaults)
+            let hidden = scriptedReader(reading(rate: rate))
+            let source = session(for: hidden)
+            let visible = scriptedReader(reading(rate: rate))
+            source.attachVisibleSource(visible)
+            let model = UsageModel(source: source, defaults: defaults, cacheFailureDirectory: markers)
+            await model.refresh().value
+            XCTAssertEqual(model.rate?.hourly, 10)
+
+            // Act
+            visible.fixtureIsLoading = true
+            if signal == "provisional URL" {
+                visible.currentURL = team
+                source.webView(visible, didReceiveServerRedirectForProvisionalNavigation: nil)
+            } else if signal == "redirect header" {
+                let redirect = try XCTUnwrap(HTTPURLResponse(url: dashboard, statusCode: 302, httpVersion: nil,
+                                                            headerFields: ["Location": "?view=team"]))
+                source.observeVisibleResponse(redirect, isMainFrame: true)
+            }
+            visible.currentURL = dashboard
+            let info = signal == "failing URL" ? [NSURLErrorFailingURLErrorKey: team] : [:]
+            let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost, userInfo: info)
+            source.webView(visible, didFailProvisionalNavigation: nil, withError: error)
+            hidden.onLoad = { [weak hidden, weak source] in
+                if let hidden { source?.webView(hidden, didFailProvisionalNavigation: nil, withError: URLError(.notConnectedToInternet)) }
+            }
+            await model.refresh().value
+
+            // Assert
+            XCTAssertNil(model.rate, signal)
+            XCTAssertNil(model.activity, signal)
+            XCTAssertNil(UsageCache(defaults: defaults, failureDirectory: markers).snapshot(for: .app), signal)
+        }
+    }
+
     func testVerifiedAppWindowWithMissingPanelsRetainsOnlyThatOwnersPreviousVisit() async throws {
         // Arrange
         let suite = "DashboardSessionTests." + UUID().uuidString

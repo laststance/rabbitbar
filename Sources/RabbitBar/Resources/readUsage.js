@@ -37,13 +37,13 @@
   const menus = elements(globalNav, 'button[aria-haspopup="menu"]').filter(visible);
   const orgMenu = only(menus.filter(button =>
     /^laststance(?:\n|$)/i.test(text(button)) &&
-    elements(button, "img").some(image => /^laststance avatar$/i.test(image.alt))));
+    elements(button, "img").some(image => visible(image) && /^laststance avatar$/i.test(image.alt))));
   if (!orgMenu) return result("scope", "Select the laststance organization.");
 
   // The official profile button displays the signed-in GitHub user's own
   // avatar. Its public numeric ID survives display-name or handle changes.
   const profile = only(menus.filter(button => button !== orgMenu && /\n(?:admin|administrator|owner|member|developer)$/i.test(text(button))));
-  const avatar = only(elements(profile, "img").map(image => {
+  const avatar = only(elements(profile, "img").filter(visible).map(image => {
     const src = image.currentSrc || image.getAttribute("src");
     if (!src) return null;
     // Ignore a malformed decoration so a separate, valid profile avatar can still identify the account.

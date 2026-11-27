@@ -398,7 +398,7 @@ struct DailyActivityView: View {
                 .frame(width: barWidth)
             }
             .frame(height: height)
-            Text(verbatim: showLabel ? String(day.date.suffix(2)) : "")
+            Text(verbatim: showLabel ? dayTick(day.date) : "")
                 .font(.system(size: 9, weight: selected ? .bold : .regular))
                 .foregroundStyle(selected ? .primary : .secondary)
                 .lineLimit(1).fixedSize().frame(height: 13)
@@ -440,5 +440,13 @@ struct DailyActivityView: View {
         guard let date = calendarDate(raw) else { return raw }
         let style = Date.FormatStyle(timeZone: .gmt).month(.abbreviated).day()
         return date.formatted(includeYear ? style.year() : style)
+    }
+
+    /// Each bar uses the local calendar's day number so the tick agrees with the selected date above it.
+    func dayTick(_ raw: String, locale: Locale = .autoupdatingCurrent) -> String {
+        guard let date = calendarDate(raw) else { return raw }
+        var calendar = locale.calendar
+        calendar.timeZone = .gmt
+        return calendar.component(.day, from: date).formatted(.number.locale(locale))
     }
 }

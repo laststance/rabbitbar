@@ -24,7 +24,7 @@ import OSLog
     }
     private enum Target { case tab(Int?, owner: String?), choose }
     private static let selectionKey = "confirmed-chrome-personal-tab-v1"
-    private static let chooseMessage = "Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab."
+    private static let chooseMessage = "Open or select Personal Usage in your intended Chrome profile, then choose Use Current Chrome Tab."
     private static let unidentifiedMessage = "Quit and reopen Google Chrome, then choose Use Current Chrome Tab. You can also choose … → Read Usage From → App Window."
     private static let openFailure = "Couldn’t open Personal Usage. Check your browser and try again."
     private var requiresFreshPick = false

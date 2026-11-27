@@ -4,7 +4,7 @@ ObjC.import("Foundation");
 const usagePage = "https://app.coderabbit.ai/dashboard/review-capacity";
 const personalPage = usagePage + "?view=my";
 const personalURLs = [personalPage, usagePage, usagePage + "/", usagePage + "/?view=my"];
-const chooseMessage = "Select the Personal Usage tab you want in Chrome, then choose Use Current Chrome Tab in RabbitBar.";
+const chooseMessage = "Open or select Personal Usage in your intended Chrome profile, then choose Use Current Chrome Tab in RabbitBar.";
 const openMessage = "Open Personal Usage in your signed-in Chrome profile, leave its tab open, then reopen the rabbit.";
 const signInMessage = "Sign in to CodeRabbit in Chrome with 1Password, then reopen the rabbit.";
 const javascriptMessage = "Check View → Developer → Allow JavaScript from Apple Events in Google Chrome, then refresh.";

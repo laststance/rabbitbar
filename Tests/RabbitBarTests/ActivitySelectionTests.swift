@@ -27,11 +27,14 @@ final class ActivitySelectionTests: XCTestCase {
         let view = DailyActivityView(activity: activity, showsPeriod: .constant(false))
 
         // Act
-        let label = view.shortPeriod(locale: Locale(identifier: "en_US@calendar=islamic-umalqura"))
+        let calendarLocale = Locale(identifier: "en_US@calendar=islamic-umalqura")
+        let label = view.shortPeriod(locale: calendarLocale)
+        let ticks = days.map { view.dayTick($0.date, locale: calendarLocale) }
 
         // Assert
         XCTAssertTrue(label.contains("1446"))
         XCTAssertTrue(label.contains("1447"))
+        XCTAssertEqual(ticks, ["29", "2"])
     }
 
     @MainActor func testLongDateAxisKeepsTheFinalLabelClearOfItsNeighbor() {

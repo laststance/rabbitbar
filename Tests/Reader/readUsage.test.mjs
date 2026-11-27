@@ -39,6 +39,9 @@ const fixtures = {
   missingDocumentOrigin: { timeOrigin: null },
   wrongOrg: { html: markup.replace("laststance avatar", "another-team avatar") },
   displayNameOnly: { html: markup.replace("avatars.githubusercontent.com/u/222", "example.org/face.png") },
+  hiddenOwner: { expectedAccount: "github:222", html: markup.replace('<img alt="EX"', '<img hidden alt="EX"') },
+  hiddenOrg: { expectedAccount: "github:222", html: markup.replace('<img alt="laststance avatar"', '<img hidden alt="laststance avatar"') },
+  previousAvatar: { expectedAccount: "github:222", html: markup.replace('<img alt="EX"', '<img hidden src="https://avatars.githubusercontent.com/u/333"><img alt="EX"') },
   decorativeImage: { html: markup.replace('<img alt="EX"', '<img alt="" src="http://["><img alt="EX"') },
   malformedAvatar: { html: markup.replace("https://avatars.githubusercontent.com/u/222", "http://[") },
   ambiguousAvatar: { html: markup.replace('<img alt="EX"', '<img src="https://avatars.githubusercontent.com/u/333"><img alt="EX"') },
@@ -159,6 +162,21 @@ test("every verified full, partial and identity-only reading carries the actual 
     assert.equal(results[name].state, "ready");
     assert.equal(results[name].documentTimeOrigin, results.documentTimeOrigin);
   }
+});
+
+test("a hidden account or organization avatar withholds both panels before any usage lookup", () => {
+  for (const sample of [results.hiddenOwner, results.hiddenOrg]) {
+    assert.equal(sample.state, "scope");
+    assert.equal(sample.panelQueries, 0);
+    assert.equal(sample.rate, null);
+    assert.equal(sample.activity, null);
+  }
+});
+
+test("a hidden former avatar leaves the current visible account and its own usage readable", () => {
+  assert.equal(results.previousAvatar.state, "ready");
+  assert.equal(results.previousAvatar.account, "github:222");
+  assert.equal(results.previousAvatar.rate.hourly, 10);
 });
 
 test("a malformed decorative image leaves a single verified GitHub account and its usage readable", () => {

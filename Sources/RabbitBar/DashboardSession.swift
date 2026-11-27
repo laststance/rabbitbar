@@ -126,8 +126,12 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             ScopeSignal(owner: self), contentWorld: .defaultClient, name: "usageScopeChanged"
         )
         source = web
-        visibleURLObservation = web.observe(\.url, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in self?.visibleLocationChanged() }
+        visibleURLObservation = web.observe(\.url, options: [.new]) { [weak self] observed, change in
+            let destination = change.newValue ?? nil
+            Task { @MainActor in
+                guard let self, self.source === observed else { return }
+                if !self.rejectVisibleScope(at: destination) { self.visibleLocationChanged() }
+            }
         }
     }
 
@@ -366,8 +370,17 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         if firstBlock { onIdentityInvalidated?() }
     }
 
+    /// WebKit can restore the previous URL after a failed team navigation. Revoke personal data at the first scope signal.
+    @discardableResult private func rejectVisibleScope(at url: URL?) -> Bool {
+        guard let url, Self.isDashboard(url), Self.outsidePersonalView(url) != nil else { return false }
+        cancelVisibleProbe()
+        blockVisible(notice("scope", "Return to your own Personal Usage dashboard."))
+        return true
+    }
+
     private func visibleLocationChanged() {
         guard visibleLoad != .failed, let web = source, let url = web.url else { return }
+        if rejectVisibleScope(at: url) { return }
         cancelVisibleProbe()
         sourceWindow?.title = "CodeRabbit · " + (url.host ?? "Personal Usage")
         if Self.isDashboard(url) {
@@ -490,11 +503,13 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        if webView === source, navigation === visibleNavigation { rejectVisibleScope(at: webView.url) }
         if webView === reader, let destination = Self.outsidePersonalView(webView.url) { finishRedirect(destination) }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if webView === source, action.targetFrame?.isMainFrame == true { rejectVisibleScope(at: action.request.url) }
         // A subframe or a requested popup does not change the hidden reader's main document.
         if webView === reader, action.targetFrame?.isMainFrame == true,
            let destination = Self.outsidePersonalView(action.request.url) {
@@ -533,9 +548,8 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         }
         var destination = Self.outsidePersonalView(response.url)
         // WebKit may expose Location before the redirect target has a committed document or a network connection.
-        if destination == nil, let http, [301, 302, 303, 307, 308].contains(http.statusCode),
-           let location = http.value(forHTTPHeaderField: "Location"), let url = http.url {
-            destination = Self.outsidePersonalView(URL(string: location, relativeTo: url)?.absoluteURL)
+        if destination == nil, let http {
+            destination = Self.outsidePersonalView(Self.redirectTarget(of: http))
         }
         if let destination {
             decisionHandler(.cancel)
@@ -559,6 +573,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     /// The visible window can lose its account while Chrome is selected or a hidden read is suspended.
     func observeVisibleResponse(_ response: URLResponse, isMainFrame: Bool) {
         guard isMainFrame, let http = response as? HTTPURLResponse, let url = http.url else { return }
+        if rejectVisibleScope(at: url) || rejectVisibleScope(at: Self.redirectTarget(of: http)) { return }
         guard Self.isDashboard(url) else {
             // A failed provider document can commit successfully. Open retraces the official sign-in entry point.
             if http.statusCode >= 400, Self.isSignInDestination(url) { markVisibleLoadFailed() }
@@ -575,6 +590,13 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             // Only a new successful dashboard response can be probed to confirm access again.
             visibleDocumentDenied = false
         }
+    }
+
+    /// A redirect header can identify the destination before either WebKit view commits that document.
+    private static func redirectTarget(of response: HTTPURLResponse) -> URL? {
+        guard [301, 302, 303, 307, 308].contains(response.statusCode),
+              let location = response.value(forHTTPHeaderField: "Location"), let base = response.url else { return nil }
+        return URL(string: location, relativeTo: base)?.absoluteURL
     }
 
     private func accessDenial(status: Int) -> PageResult? {
@@ -595,14 +617,17 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     private func failedNavigation(_ web: WKWebView, navigation: WKNavigation?, error: Error) {
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain, ns.code == NSURLErrorCancelled { return }
-        if web === source {
-            // WebKit may deliver the failure of an older load after its replacement has started.
-            if navigation === visibleNavigation { markVisibleLoadFailed() }
-            return
-        }
         // A failed provisional request can leave the web view reporting its previous URL.
         let failedURL = (ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL)
             ?? (ns.userInfo[NSURLErrorFailingURLStringErrorKey] as? String).flatMap(URL.init(string:))
+        if web === source {
+            // WebKit may deliver the failure of an older load after its replacement has started.
+            if navigation === visibleNavigation {
+                if !rejectVisibleScope(at: failedURL) { rejectVisibleScope(at: web.url) }
+                markVisibleLoadFailed()
+            }
+            return
+        }
         guard web === reader else {
             let tracked = popupLoad(for: web)
             if navigation === tracked.navigation {
