@@ -310,9 +310,11 @@ struct DailyActivityView: View {
         }
     }
 
-    private var shortPeriod: String {
+    /// The period button and its accessibility label show both years when the interval crosses New Year.
+    var shortPeriod: String {
         guard let first = days.first, let last = days.last else { return activity.timezone }
-        return "\(dateName(first.date)) – \(dateName(last.date, includeYear: true)) · \(activity.timezone)"
+        let crossesYear = first.date.prefix(4) != last.date.prefix(4)
+        return "\(dateName(first.date, includeYear: crossesYear)) – \(dateName(last.date, includeYear: true)) · \(activity.timezone)"
     }
 
     /// The chart labels both ends of the interval and spaces intermediate labels across its width.

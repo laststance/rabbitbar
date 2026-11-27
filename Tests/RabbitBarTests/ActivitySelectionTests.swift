@@ -2,6 +2,24 @@ import XCTest
 @testable import RabbitBar
 
 final class ActivitySelectionTests: XCTestCase {
+    @MainActor func testDateRangeNamesBothYearsAcrossNewYearAndOnlyOneYearWithinTheSameYear() {
+        // Arrange
+        func period(_ first: String, _ last: String) -> String {
+            let days = [first, last].map { UsageDay(date: $0, within: 1, limited: 0, credits: 0) }
+            let activity = ActivityReading(period: "", timezone: "Asia/Tokyo", days: days)
+            return DailyActivityView(activity: activity, showsPeriod: .constant(false)).shortPeriod
+        }
+
+        // Act
+        let acrossNewYear = period("2025-12-31", "2026-01-01")
+        let withinOneYear = period("2026-01-01", "2026-01-02")
+
+        // Assert
+        XCTAssertTrue(acrossNewYear.contains("2025"))
+        XCTAssertTrue(acrossNewYear.contains("2026"))
+        XCTAssertEqual(withinOneYear.components(separatedBy: "2026").count - 1, 1)
+    }
+
     @MainActor func testLongDateAxisKeepsTheFinalLabelClearOfItsNeighbor() {
         // Arrange
         let dayCount = 65
