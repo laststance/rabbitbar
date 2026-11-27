@@ -16,16 +16,18 @@ function browser(profiles, modes = []) {
     const urlReads = [];
     const scriptExecutions = [];
     const panelReads = [];
+    const scopeChecks = [];
     const windows = profiles.map((entries, windowIndex) => {
         let selected = 0;
         const mode = modes[windowIndex] || "normal";
         function makeTab({ id, url = personal, age = 1000, afterPreflight, restoredAge, afterSample, replaceAfterSample,
-            sameDocument = false, reorderAfterSample = false, error,
+            sameDocument = false, reorderAfterSample = false, scopeChangeAt, error,
             readings = [{ state: "ready", rate: { hourly: 10 }, activity: { days: [] } }] }) {
             let address = url;
             let timeOrigin = now - age;
             let newDocumentPending = false;
             let account = "fixture-" + id;
+            let organization = "laststance";
             let executions = 0;
             let sampled = false;
             let readingIndex = 0;
@@ -50,9 +52,15 @@ function browser(profiles, modes = []) {
                         Date: { now: () => now },
                         fixtureReading(expectedAccount, scopeOnly) {
                             const sampleAccount = account;
+                            const sampleOrganization = organization;
+                            if (scopeOnly) scopeChecks.push(id);
                             if (expectedAccount && expectedAccount !== sampleAccount) return { state: "chooseTab" };
-                            if (!scopeOnly) panelReads.push(id);
-                            events.push("sample " + id);
+                            if (!scopeOnly) { panelReads.push(id); events.push("sample " + id); }
+                            // A SPA can update its identity after collecting figures without replacing the document.
+                            if (!scopeOnly && scopeChangeAt && now - start >= scopeChangeAt.elapsed) {
+                                account = scopeChangeAt.account || account;
+                                organization = scopeChangeAt.organization || organization;
+                            }
                             if (afterSample) address = afterSample;
                             if (reorderAfterSample && !sampled) {
                                 const active = tabs[selected];
@@ -66,7 +74,7 @@ function browser(profiles, modes = []) {
                             sampled = true;
                             // Keep returning the last rendered state when hydration stops advancing.
                             const reading = readings[Math.min(readingIndex++, readings.length - 1)];
-                            return { ...reading, account: sampleAccount, organization: "laststance" };
+                            return { ...reading, account: sampleAccount, organization: sampleOrganization };
                         },
                     });
                     // Another navigation can commit between the first document check and the refresh request.
@@ -135,6 +143,7 @@ function browser(profiles, modes = []) {
         urlReads,
         scriptExecutions,
         panelReads,
+        scopeChecks,
         windows,
         run(action, pin = 0, owner = "") {
             const result = context.run([action, "fixture-reader.js", String(pin), owner]);
@@ -561,6 +570,59 @@ test("a same-URL document replacing the sampled account is re-read before publis
     assert.equal(result.documentTimeOrigin, 1_000_001);
     assert.equal(result.reusedDocument, undefined);
     assert.deepEqual(chrome.events, ["sample 11", "sample 11"]);
+});
+
+for (const action of ["check", "read", "pick"]) {
+    test(action + " withholds a complete sample if the personal account changes before release in the same document", () => {
+        // Arrange
+        const changed = browser([[{ id: 7, replaceAfterSample: "replacement-owner", sameDocument: true }]]);
+        const stable = browser([[{ id: 7 }]]);
+        // Act
+        const withheld = changed.run(action, 7, "fixture-7");
+        const ready = stable.run(action, 7, "fixture-7");
+        // Assert
+        assert.equal(withheld.state, "chooseTab");
+        assert.equal(withheld.account, undefined);
+        assert.equal(withheld.rate, undefined);
+        assert.equal(withheld.activity, undefined);
+        assert.deepEqual(changed.panelReads, [7]);
+        assert.deepEqual(changed.scopeChecks, [7]);
+        assert.equal(ready.state, "ready");
+        assert.equal(ready.account, "fixture-7");
+        assert.equal(ready.rate.hourly, 10);
+        assert.deepEqual(stable.panelReads, [7]);
+        assert.deepEqual(stable.scopeChecks, [7]);
+    });
+}
+
+for (const [condition, loadingPolls, scopeChangeAt] of [
+    ["settled", 0, { elapsed: 4500, organization: "another-organization" }],
+    ["deadline", 60, { elapsed: 24000, account: "replacement-owner" }],
+]) {
+    test("the " + condition + " partial requires the same organization and owner at its final scope-only check", () => {
+        // Arrange and act
+        const loading = { state: "loading", rate: null, activity: null };
+        const partial = { state: "ready", rate: { hourly: 7 }, activity: null };
+        const readings = [...Array(loadingPolls).fill(loading), partial];
+        const chrome = browser([[{ id: 7, readings, scopeChangeAt }]]);
+        const result = chrome.run("check", 7, "fixture-7");
+        // Assert the terminal probe is identity-only and forwards no former owner's figures.
+        assert.equal(result.state, "chooseTab");
+        assert.equal(result.rate, undefined);
+        assert.equal(result.activity, undefined);
+        assert.deepEqual(chrome.scopeChecks, [7]);
+    });
+}
+
+test("an inline sign-in appearing after extraction returns sign-in recovery without figures", () => {
+    const full = { state: "ready", rate: { hourly: 7 }, activity: { days: [] } };
+    const chrome = browser([[{ id: 7, readings: [full, { state: "signin" }] }]]);
+    const result = chrome.run("check", 7, "fixture-7");
+    assert.equal(result.state, "signin");
+    assert.equal(result.rate, undefined);
+    assert.equal(result.activity, undefined);
+    assert.deepEqual(chrome.panelReads, [7]);
+    assert.deepEqual(chrome.scopeChecks, [7]);
 });
 
 test("disabled Chrome JavaScript and denied macOS Automation name their distinct settings", () => {

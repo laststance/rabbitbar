@@ -6,6 +6,7 @@ const personalPage = usagePage + "?view=my";
 const personalURLs = [personalPage, usagePage, usagePage + "/", usagePage + "/?view=my"];
 const chooseMessage = "Select the Personal Usage tab you want in Chrome, then choose Use Current Chrome Tab in RabbitBar.";
 const openMessage = "Open Personal Usage in your signed-in Chrome profile, leave its tab open, then reopen the rabbit.";
+const signInMessage = "Sign in to CodeRabbit in Chrome with 1Password, then reopen the rabbit.";
 const javascriptMessage = "Check View → Developer → Allow JavaScript from Apple Events in Google Chrome, then refresh.";
 const allowedInPage = JSON.stringify(personalURLs) + ".includes(location.href)";
 
@@ -141,9 +142,26 @@ function failure(error) {
 function redirected(url) {
     if (personalURLs.includes(url)) return null;
     if (isSignInDestination(url)) {
-        return notice("signin", "Sign in to CodeRabbit in Chrome with 1Password, then reopen the rabbit.");
+        return notice("signin", signInMessage);
     }
     return notice("chooseTab", chooseMessage);
+}
+
+/** Before publishing figures, confirm their signed-in owner in the same final document check used by the polling loop. */
+function confirmDocument(tab, url, documentTime, reader, sampleToPublish) {
+    const sameDocument = "location.href === " + JSON.stringify(url) + " && performance.timeOrigin === " + JSON.stringify(documentTime);
+    if (!sampleToPublish) return tab.execute({ javascript: sameDocument + " ? 'current' : 'changed'" });
+    const { account, organization } = sampleToPublish;
+    if (!account || organization !== "laststance") return "chooseTab";
+    // A client-side account switch preserves both URL and timeOrigin. Recheck scope without inspecting either figure.
+    return tab.execute({ javascript: `(() => {
+        if (!(${sameDocument})) return 'changed';
+        const scopeOnly = true;
+        const expectedAccount = ${JSON.stringify(account)};
+        const scope = ${reader};
+        if (scope.state === 'signin') return 'signin';
+        return scope.state === 'ready' && scope.account === expectedAccount && scope.organization === 'laststance' ? 'current' : 'chooseTab';
+    })()` });
 }
 
 /** Read a specific tab in place. Refresh waits for a new document; check can reuse a verified young one. */
@@ -195,20 +213,22 @@ function readTab(source, reader, action, expectedOwner) {
             // Only accept the document that was just sampled, in that same still-eligible tab.
             if (packet?.sample && chromeTabID(tab.id()) === id && tab.url() === url && !tab.loading()) {
                 const { documentTime, sample } = packet;
-                // A second document can have the same URL but show a different signed-in account.
-                const readDocumentTime = "location.href === " + JSON.stringify(url) + " ? String(performance.timeOrigin) : ''";
-                if (Number(tab.execute({ javascript: readDocumentTime })) !== documentTime) {
+                const signature = [documentTime, sample.state, sample.account, sample.organization, !!sample.rate, !!sample.activity].join("|");
+                if (previous !== signature) { previous = signature; stableSince = Date.now(); }
+                const complete = sample.state === "ready" && sample.rate && sample.activity;
+                const settled = sample.state !== "loading" && Date.now() - stableSince >= 4500;
+                const verifiedPartial = finalPoll && sample.state === "ready" && (sample.rate || sample.activity);
+                const publish = complete || settled || verifiedPartial;
+                const confirmation = confirmDocument(tab, url, documentTime, reader, publish && sample.state === "ready" ? sample : null);
+                if (confirmation === "chooseTab") return notice("chooseTab", chooseMessage);
+                if (confirmation === "signin") return notice("signin", signInMessage);
+                if (confirmation !== "current") {
                     previous = undefined;
                     if (!finalPoll) delay(0.35);
                     continue;
                 }
-                const signature = [documentTime, sample.state, sample.account, sample.organization, !!sample.rate, !!sample.activity].join("|");
-                if (previous !== signature) { previous = signature; stableSince = Date.now(); }
                 if (sample.state === "signin" || sample.state === "chooseTab") return JSON.stringify(sample);
-                const complete = sample.state === "ready" && sample.rate && sample.activity;
-                const settled = sample.state !== "loading" && Date.now() - stableSince >= 4500;
-                const verifiedPartial = finalPoll && sample.state === "ready" && (sample.rate || sample.activity);
-                if (complete || settled || verifiedPartial) {
+                if (publish) {
                     if (sample.state === "ready") {
                         sample.documentTimeOrigin = documentTime;
                         sample.tabID = id;
