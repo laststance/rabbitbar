@@ -74,6 +74,31 @@ import XCTest
         return (model, defaults.data(forKey: UsageBrowser.app.cacheKey) != nil)
     }
 
+    func testAppWindowKeepsPersonalUsageForACancelledLinkAndRevokesItForAnAllowedSignIn() async throws {
+        // Arrange
+        let rejected = try await navigationAction(to: XCTUnwrap(URL(string: "http://example.org/help")))
+        let signIn = try await navigationAction(to: provider)
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let web = RedirectReader(frame: .zero, configuration: configuration)
+        web.currentURL = personal
+        let session = DashboardSession()
+        session.attachVisibleSource(web)
+        var invalidations = 0
+        session.onIdentityInvalidated = { invalidations += 1 }
+
+        // Act and assert at each policy decision while the original document is still visible.
+        session.webView(web, decidePolicyFor: rejected) { policy in
+            XCTAssertEqual(policy, .cancel)
+            XCTAssertEqual(invalidations, 0)
+        }
+        XCTAssertFalse(session.prepareExistingWindowForOpen())
+        session.webView(web, decidePolicyFor: signIn) { policy in
+            XCTAssertEqual(policy, .allow)
+            XCTAssertEqual(invalidations, 1)
+        }
+    }
+
     func testMainFrameSignInActionHidesTheSavedReadingBeforeTheDestinationCanFailOffline() async throws {
         // Arrange
         let action = try await navigationAction(to: provider)

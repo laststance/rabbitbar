@@ -512,7 +512,6 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if webView === source, action.targetFrame?.isMainFrame == true { rejectVisibleScope(at: action.request.url) }
         // A subframe or a requested popup does not change the hidden reader's main document.
         if webView === reader, action.targetFrame?.isMainFrame == true,
            let destination = Self.outsidePersonalView(action.request.url) {
@@ -524,6 +523,10 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         let scheme = action.request.url?.scheme?.lowercased()
         let isTopLevel = action.targetFrame?.isMainFrame ?? true
         let allowed = !isTopLevel || scheme == "https" || action.request.url?.absoluteString == "about:blank"
+        // A cancelled action leaves the visible Personal Usage document in place.
+        if allowed, webView === source, action.targetFrame?.isMainFrame == true {
+            rejectVisibleScope(at: action.request.url)
+        }
         decisionHandler(allowed ? .allow : .cancel)
     }
 
