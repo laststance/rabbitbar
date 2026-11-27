@@ -35,7 +35,20 @@ private final class ControlledLoginItem: LoginItemService {
 
 @MainActor final class UsageModelTests: XCTestCase {
     private let source = ControlledDashboard()
-    private var defaults: UserDefaults { UserDefaults(suiteName: "RabbitBarTests." + UUID().uuidString)! }
+    private var defaults: UserDefaults {
+        let suite = "RabbitBarTests." + UUID().uuidString
+        let store = UserDefaults(suiteName: suite)!
+        addTeardownBlock { store.removePersistentDomain(forName: suite) }
+        return store
+    }
+
+    /// All coordinator fixtures release their browser grants; relaunch scenarios share an explicitly tracked directory.
+    private func makeModel(source: UsageSource, chromeSource: UsageSource? = nil, defaults: UserDefaults,
+                           now: @escaping () -> Date = Date.init, loginItem: LoginItemService = SMAppService.mainApp,
+                           cacheFailureDirectory: URL? = nil) -> UsageModel {
+        UsageModel(source: source, chromeSource: chromeSource, defaults: defaults, now: now, loginItem: loginItem,
+                   cacheFailureDirectory: cacheFailureDirectory ?? testCacheDirectory(for: defaults))
+    }
 
     private func reading(_ hourly: Double, account: String = "fixture-A", chart: Bool = true,
                          tabID: Int? = nil, origin: Double? = nil) -> PageResult {
@@ -59,7 +72,7 @@ private final class ControlledLoginItem: LoginItemService {
 
     func testRepeatedOpenAndRefreshShareOneLoadAndZeroActivityIsVisible() async throws {
         // Arrange
-        let model = UsageModel(source: source, defaults: defaults)
+        let model = makeModel(source: source, defaults: defaults)
         // Act
         model.willOpen()
         model.refresh()
@@ -78,7 +91,7 @@ private final class ControlledLoginItem: LoginItemService {
     func testExpiredAppWindowUsageStaysHiddenUntilTheCurrentAccountIsVerified() async throws {
         // Arrange
         var clock = Date(timeIntervalSince1970: 1_000)
-        let model = UsageModel(source: source, defaults: defaults, now: { clock })
+        let model = makeModel(source: source, defaults: defaults, now: { clock })
         model.willOpen()
         try await waitUntil { !self.source.reads.isEmpty }
         source.reads.removeFirst().resume(returning: reading(10))
@@ -126,7 +139,7 @@ private final class ControlledLoginItem: LoginItemService {
 
     func testRefreshFinishingAfterCloseKeepsTheActuallyViewedComparisonRate() async throws {
         // Arrange
-        let model = UsageModel(source: source, defaults: defaults)
+        let model = makeModel(source: source, defaults: defaults)
         model.willOpen()
         try await waitUntil { !self.source.reads.isEmpty }
         source.reads.removeFirst().resume(returning: reading(10))
@@ -154,7 +167,7 @@ private final class ControlledLoginItem: LoginItemService {
             XCTAssertEqual(tab, 42)
             return await withCheckedContinuation { pendingOpen = $0 }
         }
-        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        let model = makeModel(source: source, chromeSource: chrome, defaults: defaults)
         model.willOpen()
         model.didShow()
         try await waitUntil { chrome.reads.count == 1 }
@@ -194,7 +207,7 @@ private final class ControlledLoginItem: LoginItemService {
     func testReopeningDuringATimedOutChromeTabPickShowsTheTimeoutRecovery() async throws {
         // Arrange
         let chrome = ControlledDashboard()
-        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        let model = makeModel(source: source, chromeSource: chrome, defaults: defaults)
         model.chooseCurrentChromeTab()
         try await waitUntil { chrome.reads.count == 1 }
         let pendingPick = model.refresh()
@@ -218,7 +231,7 @@ private final class ControlledLoginItem: LoginItemService {
         let chrome = ControlledDashboard()
         var pendingOpen: CheckedContinuation<DashboardOpen, Never>?
         chrome.open = { _ in await withCheckedContinuation { pendingOpen = $0 } }
-        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        let model = makeModel(source: source, chromeSource: chrome, defaults: defaults)
         let first = model.refresh()
         try await waitUntil { chrome.reads.count == 1 }
         chrome.reads.removeFirst().resume(returning: reading(10, tabID: 42))
@@ -240,10 +253,43 @@ private final class ControlledLoginItem: LoginItemService {
         XCTAssertFalse(model.needsChromeTab)
     }
 
+    func testAnOlderOpenCannotCancelTheNewVisitCheckAfterPickingTheSameChromeTab() async throws {
+        // Arrange
+        let chrome = ControlledDashboard()
+        var pendingOpen: CheckedContinuation<DashboardOpen, Never>?
+        chrome.open = { _ in await withCheckedContinuation { pendingOpen = $0 } }
+        let model = makeModel(source: source, chromeSource: chrome, defaults: defaults)
+        let first = model.refresh()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: reading(10, tabID: 42))
+        await first.value
+        model.chooseCurrentChromeTab()
+        try await waitUntil { chrome.reads.count == 1 }
+        model.willClose()
+        model.didClose()
+        model.willOpen()
+        let open = model.openDashboard()
+        try await waitUntil { pendingOpen != nil }
+
+        // Act
+        chrome.reads.removeFirst().resume(returning: reading(9, tabID: 42))
+        try await waitUntil { chrome.reads.count == 1 }
+        let check = model.refresh()
+        try XCTUnwrap(pendingOpen).resume(returning: .chooseTab("Select the tab again."))
+        await open.value
+        chrome.reads.removeFirst().resume(returning: reading(7, tabID: 42))
+        await check.value
+
+        // Assert
+        XCTAssertEqual(chrome.requests.map(\.0), [.read, .pick, .check])
+        XCTAssertFalse(model.needsChromeTab)
+        XCTAssertEqual(model.rate?.hourly, 7)
+    }
+
     func testFailedOpenPreservesTheVerifiedReadingAndShowsTheBrowserRecovery() async throws {
         // Arrange
         let chrome = ControlledDashboard()
-        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        let model = makeModel(source: source, chromeSource: chrome, defaults: defaults)
         let first = model.refresh()
         try await waitUntil { chrome.reads.count == 1 }
         chrome.reads.removeFirst().resume(returning: reading(7, tabID: 42))
@@ -261,7 +307,7 @@ private final class ControlledLoginItem: LoginItemService {
 
     func testAccountChangeHidesBothPanelsAndAnOldResponseCannotRestoreThem() async throws {
         // Arrange
-        let model = UsageModel(source: source, defaults: defaults)
+        let model = makeModel(source: source, defaults: defaults)
         model.refresh()
         try await waitUntil { !self.source.reads.isEmpty }
         source.reads.removeFirst().resume(returning: reading(10))
@@ -294,14 +340,13 @@ private final class ControlledLoginItem: LoginItemService {
         // Arrange
         let store = defaults
         let observed = Date(timeIntervalSince1970: 12345)
-        let markers = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: markers) }
-        let first = UsageModel(source: source, defaults: store, now: { observed }, cacheFailureDirectory: markers)
+        let markers = testCacheDirectory(for: store)
+        let first = makeModel(source: source, defaults: store, now: { observed }, cacheFailureDirectory: markers)
         first.refresh()
         try await waitUntil { !self.source.reads.isEmpty }
         source.reads.removeFirst().resume(returning: reading(10))
         try await waitUntil { !first.busy }
-        let second = UsageModel(source: source, defaults: store, cacheFailureDirectory: markers)
+        let second = makeModel(source: source, defaults: store, cacheFailureDirectory: markers)
         XCTAssertNil(second.rate)
         // Act
         second.refresh()
@@ -327,7 +372,7 @@ private final class ControlledLoginItem: LoginItemService {
                                  previousVisitRate: nil)
         for invalidData: Data? in [nil, Data("invalid-json".utf8), try JSONEncoder().encode(foreign)] {
             store.set(invalidData, forKey: UsageBrowser.app.cacheKey)
-            let relaunch = UsageModel(source: source, defaults: store, cacheFailureDirectory: markers)
+            let relaunch = makeModel(source: source, defaults: store, cacheFailureDirectory: markers)
 
             // Act
             let pending = relaunch.refresh()
@@ -346,7 +391,7 @@ private final class ControlledLoginItem: LoginItemService {
 
     func testUnreadableChartKeepsVerifiedRefillRateAndDoesNotInventChartDate() async throws {
         // Arrange
-        let model = UsageModel(source: source, defaults: defaults)
+        let model = makeModel(source: source, defaults: defaults)
         // Act
         model.refresh()
         try await waitUntil { !self.source.reads.isEmpty }
@@ -363,7 +408,7 @@ private final class ControlledLoginItem: LoginItemService {
     func testReopeningRabbitInChromeWaitsForTheCurrentVisitsAccount() async throws {
         // Arrange
         let chrome = ControlledDashboard()
-        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        let model = makeModel(source: source, chromeSource: chrome, defaults: defaults)
         model.willOpen()
         try await waitUntil { chrome.reads.count == 1 }
         chrome.reads.removeFirst().resume(returning: reading(10))
@@ -403,7 +448,7 @@ private final class ControlledLoginItem: LoginItemService {
         let chrome = ControlledDashboard()
         let firstDate = Date(timeIntervalSince1970: 1_700_000_000)
         var clock = firstDate
-        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults, now: { clock })
+        let model = makeModel(source: source, chromeSource: chrome, defaults: defaults, now: { clock })
         var sample = reading(10, tabID: 42, origin: 1_699_999_999_000.25)
         model.refresh()
         try await waitUntil { chrome.reads.count == 1 }
@@ -444,7 +489,7 @@ private final class ControlledLoginItem: LoginItemService {
         let first = Date(timeIntervalSince1970: 1_700_000_000)
         var clock = first
         let store = defaults
-        let model = UsageModel(source: source, chromeSource: chrome, defaults: store, now: { clock })
+        let model = makeModel(source: source, chromeSource: chrome, defaults: store, now: { clock })
         model.refresh()
         try await waitUntil { chrome.reads.count == 1 }
         chrome.reads.removeFirst().resume(returning: reading(10, tabID: 42, origin: 1_699_999_999_000.25))
@@ -481,7 +526,7 @@ private final class ControlledLoginItem: LoginItemService {
                                   tabID: savedTab, documentTimeOrigin: savedTab == nil ? nil : 1_699_999_999_000.25)
             store.set(try JSONEncoder().encode(saved), forKey: UsageBrowser.chrome.cacheKey)
             let chrome = ControlledDashboard()
-            let model = UsageModel(source: source, chromeSource: chrome, defaults: store, now: { now })
+            let model = makeModel(source: source, chromeSource: chrome, defaults: store, now: { now })
 
             // Act
             model.willOpen()
@@ -499,13 +544,13 @@ private final class ControlledLoginItem: LoginItemService {
     func testSwitchingToChromeKeepsItsOwnReadingAcrossRelaunchAndIgnoresLateAppResults() async throws {
         // Arrange
         let store = defaults
-        let original = UsageModel(source: source, defaults: store)
+        let original = makeModel(source: source, defaults: store)
         original.refresh()
         try await waitUntil { self.source.reads.count == 1 }
         source.reads.removeFirst().resume(returning: reading(8))
         try await waitUntil { !original.busy }
         let chrome = ControlledDashboard()
-        let upgrade = UsageModel(source: source, chromeSource: chrome, defaults: store)
+        let upgrade = makeModel(source: source, chromeSource: chrome, defaults: store)
         XCTAssertEqual(upgrade.browser, .app)
         let oldAppRefresh = upgrade.refresh()
         try await waitUntil { self.source.reads.count == 1 }
@@ -517,7 +562,7 @@ private final class ControlledLoginItem: LoginItemService {
         try await waitUntil { !upgrade.busy }
         source.reads.removeFirst().resume(returning: reading(99))
         await oldAppRefresh.value
-        let relaunch = UsageModel(source: source, chromeSource: chrome, defaults: store)
+        let relaunch = makeModel(source: source, chromeSource: chrome, defaults: store)
 
         // Assert
         XCTAssertEqual(relaunch.browser, .chrome)
@@ -533,7 +578,7 @@ private final class ControlledLoginItem: LoginItemService {
         // Arrange
         let chrome = ControlledDashboard()
         let store = defaults
-        let model = UsageModel(source: source, chromeSource: chrome, defaults: store)
+        let model = makeModel(source: source, chromeSource: chrome, defaults: store)
         model.chooseBrowser(.app)
         try await waitUntil { self.source.reads.count == 1 }
         source.reads.removeFirst().resume(returning: reading(8))
@@ -577,7 +622,7 @@ private final class ControlledLoginItem: LoginItemService {
                                  activityRetrieved: Date(timeIntervalSince1970: 100), previousVisitRate: 8)
         store.set(try JSONEncoder().encode(earlier), forKey: UsageBrowser.app.cacheKey)
         let chrome = ControlledDashboard()
-        let model = UsageModel(source: source, chromeSource: chrome, defaults: store)
+        let model = makeModel(source: source, chromeSource: chrome, defaults: store)
         model.willOpen()
         try await waitUntil { self.source.reads.count == 1 }
         source.reads.removeFirst().resume(returning: reading(12))
@@ -611,7 +656,7 @@ private final class ControlledLoginItem: LoginItemService {
         // Arrange
         let chrome = ControlledDashboard()
         let store = defaults
-        let model = UsageModel(source: source, chromeSource: chrome, defaults: store)
+        let model = makeModel(source: source, chromeSource: chrome, defaults: store)
         model.willOpen()
         try await waitUntil { chrome.reads.count == 1 }
         chrome.reads.removeFirst().resume(returning: reading(10, tabID: 41))
@@ -649,7 +694,7 @@ private final class ControlledLoginItem: LoginItemService {
     func testReopeningAfterChromeLosesTheChosenTabAsksForAnotherChoice() async throws {
         // Arrange
         let chrome = ControlledDashboard()
-        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        let model = makeModel(source: source, chromeSource: chrome, defaults: defaults)
         model.willOpen()
         try await waitUntil { chrome.reads.count == 1 }
         chrome.reads.removeFirst().resume(returning: reading(10, tabID: 41))
@@ -676,7 +721,7 @@ private final class ControlledLoginItem: LoginItemService {
     func testSwitchingToAppWindowDuringAChromeTabPickKeepsThePreviouslyConfirmedTab() async throws {
         // Arrange
         let chrome = ControlledDashboard()
-        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        let model = makeModel(source: source, chromeSource: chrome, defaults: defaults)
         model.willOpen()
         try await waitUntil { chrome.reads.count == 1 }
         chrome.reads.removeFirst().resume(returning: reading(10, tabID: 41))
@@ -715,7 +760,7 @@ private final class ControlledLoginItem: LoginItemService {
     // seam=none; no_claim=provider sign-in UI and network are represented by the controlled dashboard.
     func testSignInCompletedDuringAnOlderReadShowsUsageAfterOneFreshCheck() async throws {
         // Arrange
-        let model = UsageModel(source: source, defaults: defaults)
+        let model = makeModel(source: source, defaults: defaults)
         let first = model.refresh()
         try await waitUntil { self.source.reads.count == 1 }
         let signedOut = PageResult(state: "signin", account: nil, organization: nil,
@@ -741,7 +786,7 @@ private final class ControlledLoginItem: LoginItemService {
     func testLaunchAtLoginCanBeCancelledWhileMacOSApprovalIsPending() {
         // Arrange
         let item = ControlledLoginItem()
-        let model = UsageModel(source: source, defaults: defaults, loginItem: item)
+        let model = makeModel(source: source, defaults: defaults, loginItem: item)
         model.toggleLogin(true)
         XCTAssertTrue(model.loginEnabled)
         XCTAssertTrue(model.loginMessage.contains("System Settings"))
@@ -759,7 +804,7 @@ private final class ControlledLoginItem: LoginItemService {
     func testAChartOnlyVisitKeepsItsOwnDateAndTheLastDisplayedRateWhenTheRabbitReopens() async throws {
         // Arrange
         var now = Date(timeIntervalSince1970: 100)
-        let model = UsageModel(source: ControlledDashboard(), chromeSource: source, defaults: defaults, now: { now })
+        let model = makeModel(source: ControlledDashboard(), chromeSource: source, defaults: defaults, now: { now })
         model.willOpen()
         model.didShow()
         try await waitUntil { self.source.reads.count == 1 }
@@ -805,7 +850,7 @@ private final class ControlledLoginItem: LoginItemService {
         // Arrange
         let item = ControlledLoginItem()
         item.registration = .failure(CocoaError(.fileWriteNoPermission))
-        let model = UsageModel(source: source, defaults: defaults, loginItem: item)
+        let model = makeModel(source: source, defaults: defaults, loginItem: item)
 
         // Act
         model.toggleLogin(true)
@@ -821,7 +866,7 @@ private final class ControlledLoginItem: LoginItemService {
         // Arrange
         let item = ControlledLoginItem()
         item.registration = .success(.enabled)
-        let model = UsageModel(source: source, defaults: defaults, loginItem: item)
+        let model = makeModel(source: source, defaults: defaults, loginItem: item)
         model.willOpen()
         model.didShow()
         try await waitUntil { self.source.reads.count == 1 }

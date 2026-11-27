@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import OSLog
+import System
 
 /// Stores browser snapshots in preferences. Offline restoration also needs this boot's authorization
 /// for those exact bytes, so a failed disk write cannot restore a signed-out account.
@@ -61,8 +62,8 @@ struct UsageCache {
     }
 
     private func offlineGrant(for browser: UsageBrowser) -> OfflineGrant {
-        // Production's domain is stable across filesystem aliases. Custom stores supply their isolated directory.
-        let domain = defaults === UserDefaults.standard ? "standard" : failureDirectory.path
+        // Equivalent custom paths share a grant even before their directory exists.
+        let domain = defaults === UserDefaults.standard ? "standard" : FilePath(failureDirectory.path).lexicallyNormalized().string
         return OfflineGrant(directory: failureDirectory, domain: domain, browser: browser)
     }
 

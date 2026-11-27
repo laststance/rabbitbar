@@ -21,6 +21,7 @@ import XCTest
         for originallyBound in [false, true] {
             let suite = "RabbitBarOpen-" + UUID().uuidString
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let cacheDirectory = testCacheDirectory(for: defaults)
             defer { defaults.removePersistentDomain(forName: suite) }
             var fallbackCount = 0
             var openPins: [String] = []
@@ -36,7 +37,8 @@ import XCTest
                         activity: nil, message: nil, tabID: tab, documentTimeOrigin: 100)
                     return try JSONEncoder().encode(reading)
                 }, openURL: { _, _ in fallbackCount += 1 })
-            let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults)
+            let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults,
+                                   cacheFailureDirectory: cacheDirectory)
             if originallyBound {
                 await model.refresh().value
                 XCTAssertEqual(model.rate?.hourly, 7)
@@ -89,6 +91,7 @@ import XCTest
         for legacy in [false, true] {
             let suite = "RabbitBarMissingChrome-" + UUID().uuidString
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let cacheDirectory = testCacheDirectory(for: defaults)
             defer { defaults.removePersistentDomain(forName: suite) }
             var installed = true
             var actions: [String] = []
@@ -100,7 +103,8 @@ import XCTest
                     actions.append(arguments[3])
                     return Data(#"{"state":"ready","account":"fixture","organization":"laststance","tabID":7}"#.utf8)
                 }, openURL: { url, application in destinations.append(url); XCTAssertNil(application) })
-            let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults)
+            let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults,
+                                   cacheFailureDirectory: cacheDirectory)
             if legacy {
                 defaults.set("fixture", forKey: UsageModel.chromeOwnerKey)
             } else {
@@ -125,6 +129,7 @@ import XCTest
         // Arrange an explicitly selected tab whose Chrome launch could not be identified.
         let suite = "RabbitBarUnidentifiedChrome-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let cacheDirectory = testCacheDirectory(for: defaults)
         defer { defaults.removePersistentDomain(forName: suite) }
         var instance: String?
         var account = "first-owner"
@@ -138,7 +143,8 @@ import XCTest
                     rate: RateReading(hourly: 7, used: 1, threshold: 4, percent: 25, observed: nil),
                     activity: nil, message: nil, tabID: 7))
             }, openURL: { _, _ in XCTFail("Unexpected URL fallback") })
-        let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults)
+        let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults,
+                               cacheFailureDirectory: cacheDirectory)
         model.chooseCurrentChromeTab()
         await model.refresh().value
         XCTAssertNil(model.account)
@@ -184,6 +190,7 @@ import XCTest
         // Arrange a valid binding in an installed Chrome.
         let suite = "RabbitBarStoppedChrome-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let cacheDirectory = testCacheDirectory(for: defaults)
         defer { defaults.removePersistentDomain(forName: suite) }
         let browser = URL(filePath: "/fixture/Chrome.app")
         var instance: String? = "first launch"
@@ -200,7 +207,8 @@ import XCTest
                 XCTAssertEqual(url.absoluteString, "https://app.coderabbit.ai/dashboard/review-capacity?view=my")
                 handoffs.append(application)
             })
-        let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults)
+        let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults,
+                               cacheFailureDirectory: cacheDirectory)
         model.chooseCurrentChromeTab()
         await model.refresh().value
 
@@ -229,6 +237,7 @@ import XCTest
         for legacy in [false, true] {
             let suite = "RabbitBarLegacyTab-" + UUID().uuidString
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let cacheDirectory = testCacheDirectory(for: defaults)
             defer { defaults.removePersistentDomain(forName: suite) }
             if legacy { defaults.set("legacy-owner", forKey: UsageModel.chromeOwnerKey) }
             var calls = [String]()
@@ -239,7 +248,8 @@ import XCTest
                     if arguments[3] == "open" { return Data("opened".utf8) }
                     return Data(#"{"state":"ready","account":"legacy-owner","organization":"laststance","tabID":7}"#.utf8)
                 }, openURL: { _, _ in XCTFail("Unexpected fallback") })
-            let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults)
+            let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults,
+                                   cacheFailureDirectory: cacheDirectory)
 
             // Act
             await model.openDashboard().value
@@ -256,6 +266,7 @@ import XCTest
         // Arrange two eligible tabs and explicitly choose the first in the original RabbitBar instance.
         let suite = "RabbitBarConfirmedTab-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let cacheDirectory = testCacheDirectory(for: defaults)
         defer { defaults.removePersistentDomain(forName: suite) }
         var instance: String? = "original Chrome launch"
         var accounts = [7: "first-owner", 9: "second-owner"]
@@ -281,7 +292,8 @@ import XCTest
                         rate: RateReading(hourly: 7, used: 1, threshold: 4, percent: 25, observed: nil),
                         activity: nil, message: nil, tabID: id, documentTimeOrigin: 100))
                 }, openURL: { _, _ in fallbackCount += 1 })
-            return UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults)
+            return UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults,
+                                   cacheFailureDirectory: cacheDirectory)
         }
         let first = relaunch()
         first.chooseCurrentChromeTab()

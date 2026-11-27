@@ -26,6 +26,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     private var source: WKWebView?
     private var sourceWindow: NSWindow?
     private var popups: [ObjectIdentifier: NSWindow] = [:]
+    private let popupLoads = NSMapTable<WKWebView, PopupLoad>.weakToStrongObjects()
     private var visibleURLObservation: NSKeyValueObservation?
     private var sourceRevision = 0
     private var sourceProbe: Task<Void, Never>?
@@ -38,6 +39,26 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     private enum VisibleLoad { case ready, failed, recovering }
     private var visibleLoad = VisibleLoad.ready
     private var visibleNavigation: WKNavigation?
+
+    /// WebKit can finish displaying an HTTP error. Only a newer successful navigation restores this popup.
+    private final class PopupLoad {
+        var navigation: WKNavigation?
+        var phase = VisibleLoad.ready
+        var needsSourceRetry = false
+
+        func fail(atProvider: Bool) {
+            if phase != .failed { needsSourceRetry = atProvider }
+            phase = .failed
+        }
+    }
+
+    /// Navigation callbacks share the state of this popup until WebKit releases its view.
+    private func popupLoad(for web: WKWebView) -> PopupLoad {
+        if let tracked = popupLoads.object(forKey: web) { return tracked }
+        let tracked = PopupLoad()
+        popupLoads.setObject(tracked, forKey: web)
+        return tracked
+    }
 
     private var reader: WKWebView?
     private var pending: CheckedContinuation<PageResult, Error>?
@@ -75,19 +96,32 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     /// leave the Personal Usage window available, even when a popup has navigated to another site.
     func windowForOpen(among popupWindows: some Sequence<NSWindow>) -> NSWindow {
         if let sourceWindow {
-            if let provider = popupWindows.first(where: { window in
-                guard window.isVisible, let url = (window.contentView as? WKWebView)?.url else { return false }
-                return Self.isSignInDestination(url)
-            }) { return provider }
-            prepareExistingWindowForOpen()
+            var provider: NSWindow?
+            var failedPopups: [PopupLoad] = []
+            for window in popupWindows where window.isVisible {
+                guard let web = window.contentView as? WKWebView else { continue }
+                if let tracked = popupLoads.object(forKey: web), tracked.phase != .ready {
+                    if tracked.needsSourceRetry { failedPopups.append(tracked) }
+                } else if provider == nil, let url = web.url, Self.isSignInDestination(url) {
+                    provider = window
+                }
+            }
+            // Open handles the failed popup once, by continuing a healthy sign-in or retrying the idle dashboard.
+            failedPopups.forEach { $0.needsSourceRetry = false }
+            if let provider { return provider }
+            if !failedPopups.isEmpty, visibleLoad == .ready, let web = source, !web.isLoading,
+               let url = web.url, Self.isDashboard(url) {
+                loadPersonalPage(in: web)
+            } else {
+                prepareExistingWindowForOpen()
+            }
             return sourceWindow
         }
         let web = makeWebView()
         attachVisibleSource(web)
         let window = makeWindow(web, title: "CodeRabbit · Personal Usage")
         sourceWindow = window
-        resumePersonalView = true
-        visibleNavigation = web.load(URLRequest(url: Self.dashboard))
+        loadPersonalPage(in: web)
         return window
     }
 
@@ -116,6 +150,11 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             // Leave an in-progress recovery, including a provider redirect, in its current window.
             guard !web.isLoading else { return }
         }
+        loadPersonalPage(in: web)
+    }
+
+    /// Open uses the official entry to restart an interrupted flow in the existing source window.
+    private func loadPersonalPage(in web: WKWebView) {
         resumePersonalView = true
         visibleNavigation = web.load(URLRequest(url: Self.dashboard))
     }
@@ -417,12 +456,21 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             cancelVisibleProbe()
             visibleNavigation = navigation
             if visibleLoad == .failed { visibleLoad = .recovering }
+        } else {
+            let tracked = popupLoad(for: webView)
+            tracked.navigation = navigation
+            if tracked.phase == .failed {
+                tracked.phase = .recovering
+                tracked.needsSourceRetry = false
+            }
         }
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         // A newly committed recovery document can produce fresh scope observations again.
         if webView === source, navigation === visibleNavigation, visibleLoad == .recovering { visibleLoad = .ready }
+        if let tracked = popupLoads.object(forKey: webView), navigation === tracked.navigation,
+           tracked.phase == .recovering { tracked.phase = .ready }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -464,8 +512,15 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             decisionHandler(.allow)
             return
         }
-        guard webView === reader, isMainFrame else { decisionHandler(.allow); return }
+        guard isMainFrame else { decisionHandler(.allow); return }
         let http = response as? HTTPURLResponse
+        guard webView === reader else {
+            if let http, http.statusCode >= 400, let url = http.url, Self.isSignInDestination(url) {
+                popupLoad(for: webView).fail(atProvider: true)
+            }
+            decisionHandler(.allow)
+            return
+        }
         var destination = Self.outsidePersonalView(response.url)
         // WebKit may expose Location before the redirect target has a committed document or a network connection.
         if destination == nil, let http, [301, 302, 303, 307, 308].contains(http.statusCode),
@@ -496,7 +551,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         guard isMainFrame, let http = response as? HTTPURLResponse, let url = http.url else { return }
         guard Self.isDashboard(url) else {
             // A failed provider document can commit successfully. Open retraces the official sign-in entry point.
-            if http.statusCode >= 500, Self.isSignInDestination(url) { markVisibleLoadFailed() }
+            if http.statusCode == 429 || http.statusCode >= 500, Self.isSignInDestination(url) { markVisibleLoadFailed() }
             return
         }
         if let denial = accessDenial(status: http.statusCode) {
@@ -535,10 +590,16 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             if navigation === visibleNavigation { markVisibleLoadFailed() }
             return
         }
-        guard web === reader else { return }
-        // A failed redirect can leave web.url pointing to the original dashboard. The URL error identifies its destination.
+        // A failed provisional request can leave the web view reporting its previous URL.
         let failedURL = (ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL)
             ?? (ns.userInfo[NSURLErrorFailingURLStringErrorKey] as? String).flatMap(URL.init(string:))
+        guard web === reader else {
+            let tracked = popupLoad(for: web)
+            if navigation === tracked.navigation {
+                tracked.fail(atProvider: (failedURL ?? web.url).map(Self.isSignInDestination) == true)
+            }
+            return
+        }
         if let destination = Self.outsidePersonalView(failedURL) ?? Self.outsidePersonalView(web.url) {
             finishRedirect(destination)
             return
@@ -568,6 +629,8 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             finish(.failure(DashboardError.unavailable("The dashboard closed unexpectedly. Refresh to try again.")))
         } else if webView === source {
             markVisibleLoadFailed()
+        } else {
+            popupLoad(for: webView).fail(atProvider: webView.url.map(Self.isSignInDestination) == true)
         }
     }
 

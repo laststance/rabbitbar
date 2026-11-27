@@ -78,13 +78,15 @@ import XCTest
         // Arrange
         let suite = "DashboardSessionTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let markers = testCacheDirectory(for: defaults)
         let saved = SavedUsage(account: "app-owner", organization: "laststance", rate: rate,
                                rateRetrieved: Date(timeIntervalSince1970: 100), activity: nil,
                                activityRetrieved: nil, previousVisitRate: nil)
-        defaults.set(try JSONEncoder().encode(saved), forKey: UsageBrowser.app.cacheKey)
+        try UsageCache(defaults: defaults, failureDirectory: markers).save(saved, for: .app)
         let session = DashboardSession()
-        let model = UsageModel(source: session, chromeSource: SignedInChrome(), defaults: defaults)
+        let model = UsageModel(source: session, chromeSource: SignedInChrome(), defaults: defaults,
+                               cacheFailureDirectory: markers)
         model.chooseBrowser(.chrome)
         await model.refresh().value
 
@@ -346,6 +348,76 @@ import XCTest
         page.currentURL = try XCTUnwrap(URL(string: "https://github.com/sessions/two-factor/app"))
         popup.presented = false
         XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
+    }
+
+    func testOpenRetriesAfterAProviderPopupErrorAndResumesOnlyItsSuccessfulReplacement() throws {
+        // Arrange
+        _ = NSApplication.shared
+        let source = scriptedReader(reading(rate: rate))
+        let session = DashboardSession(newWebView: { _ in source })
+        let main = session.windowForOpen(among: [])
+        let popup = RecordingPopupWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+        let page = scriptedReader(reading(rate: rate))
+        let provider = try XCTUnwrap(URL(string: "https://github.com/login/oauth/authorize"))
+        page.currentURL = provider
+        popup.contentView = page
+        let first = try XCTUnwrap(page.loadHTMLString("<p>First sign-in</p>", baseURL: nil))
+        session.webView(page, didStartProvisionalNavigation: first)
+        session.decideResponse(in: page, response: response(503, at: provider), isMainFrame: false) {
+            XCTAssertEqual($0, .allow)
+        }
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === popup)
+
+        // Act
+        session.decideResponse(in: page, response: response(503, at: provider), isMainFrame: true) {
+            XCTAssertEqual($0, .allow)
+        }
+        session.webView(page, didCommit: first)
+        session.webView(page, didFinish: first)
+
+        // Assert the error document completing does not restore it or start repeated dashboard requests.
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
+        XCTAssertEqual(source.requestedURLs, [dashboard, dashboard])
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
+        XCTAssertEqual(source.requestedURLs, [dashboard, dashboard])
+        let replacement = try XCTUnwrap(page.loadHTMLString("<p>Next sign-in</p>", baseURL: nil))
+        session.webView(page, didStartProvisionalNavigation: replacement)
+        session.decideResponse(in: page, response: response(200, at: provider), isMainFrame: true) { _ in }
+        session.webView(page, didFailProvisionalNavigation: first, withError: URLError(.networkConnectionLost))
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
+        session.webView(page, didCommit: replacement)
+        session.webView(page, didFail: first, withError: URLError(.cannotConnectToHost))
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === popup)
+        session.webView(page, didFailProvisionalNavigation: replacement, withError: URLError(.cancelled))
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === popup)
+        session.webView(page, didFail: replacement, withError: URLError(.networkConnectionLost))
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
+    }
+
+    func testATerminatedPopupLeavesAnActiveMainSignInInPlaceAndMainFrame429CanRetry() throws {
+        // Arrange
+        _ = NSApplication.shared
+        let source = scriptedReader(reading(rate: rate))
+        let session = DashboardSession(newWebView: { _ in source })
+        let main = session.windowForOpen(among: [])
+        let provider = try XCTUnwrap(URL(string: "https://github.com/login"))
+        source.currentURL = provider
+        let popup = RecordingPopupWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+        let page = scriptedReader(reading(rate: rate))
+        page.currentURL = provider
+        popup.contentView = page
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === popup)
+
+        // Act
+        session.webViewWebContentProcessDidTerminate(page)
+        session.decideResponse(in: source, response: response(429, at: provider), isMainFrame: false) { _ in }
+
+        // Assert a healthy main provider is preserved until its own main document fails.
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
+        XCTAssertEqual(source.requestedURLs, [dashboard])
+        session.decideResponse(in: source, response: response(429, at: provider), isMainFrame: true) { _ in }
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
+        XCTAssertEqual(source.requestedURLs, [dashboard, dashboard])
     }
 
     func testOpenRetriesTheFirstOfflineNavigationAndPreservesANewerProviderSignIn() throws {

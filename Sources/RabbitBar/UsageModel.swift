@@ -416,6 +416,7 @@ struct UsageReadDiagnostic {
         // A connection error on the next read must never bring the former owner's figures back.
         if let record, record.account != account { forgetIdentity() }
         boundChromeTab = sample.tabID
+        verifiedChromeReadRevision += 1
         (chromeSource as? ChromeDashboardSource)?.confirmSelection(sample, account: account)
         defaults.set(account, forKey: Self.chromeOwnerKey)
     }
@@ -440,7 +441,6 @@ struct UsageReadDiagnostic {
                 return .chooseTab
             }
             bindChromeTab(result, account: identity)
-            verifiedChromeReadRevision += 1
         }
         // Keep a prior-visit comparison only across observations of precisely the same person and organization.
         let same = record?.account == identity && record?.organization.lowercased() == org.lowercased()

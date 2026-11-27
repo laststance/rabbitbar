@@ -49,11 +49,12 @@ import XCTest
     private func readWithCache(_ event: @escaping (DashboardSession, RedirectReader) -> Void) async throws -> (UsageModel, Bool) {
         let suite = "RabbitBarRedirect-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let markers = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
-        defer {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        addTeardownBlock {
             defaults.removePersistentDomain(forName: suite)
-            try? FileManager.default.removeItem(at: markers)
+            try? FileManager.default.removeItem(at: directory)
         }
+        let markers = testCacheDirectory(for: defaults, at: directory)
         let rate = RateReading(hourly: 7, used: 1, threshold: 4, percent: 25, observed: nil)
         let saved = SavedUsage(account: "fixture", organization: "laststance", rate: rate,
                                rateRetrieved: Date(timeIntervalSince1970: 100), activity: nil,

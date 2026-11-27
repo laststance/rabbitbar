@@ -1,6 +1,21 @@
 import XCTest
 @testable import RabbitBar
 
+extension XCTestCase {
+    /// Tracks both boot-scoped grants for an isolated preferences suite and removes a generated directory at teardown.
+    func testCacheDirectory(for defaults: UserDefaults, at directory: URL? = nil) -> URL {
+        precondition(defaults !== UserDefaults.standard, "Cache fixtures require an isolated preferences suite.")
+        let markers = directory ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cache = UsageCache(defaults: defaults, failureDirectory: markers)
+        addTeardownBlock {
+            cache.discard(.app)
+            cache.discard(.chrome)
+            if directory == nil { try? FileManager.default.removeItem(at: markers) }
+        }
+        return markers
+    }
+}
+
 /// Forces the failed preference commit even when the platform has no further buffered writes.
 private final class RevocationPreferences: UserDefaults {
     var rejectWrites = false
@@ -45,13 +60,9 @@ private final class RevocationPreferences: UserDefaults {
                           now: @escaping () -> Date = { Date(timeIntervalSince1970: 300) }) throws -> UsageModel {
         let suite = "RabbitBarPanelDates-" + UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let markers = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { store.removePersistentDomain(forName: suite) }
+        let markers = testCacheDirectory(for: store)
         let cache = UsageCache(defaults: store, failureDirectory: markers)
-        addTeardownBlock {
-            cache.discard(.app)
-            store.removePersistentDomain(forName: suite)
-            try? FileManager.default.removeItem(at: markers)
-        }
         let sample = reading(7)
         let saved = SavedUsage(account: "fixture-private-handle", organization: "laststance", rate: sample.rate,
             rateRetrieved: rateTime.map(Date.init(timeIntervalSince1970:)), activity: sample.activity,
@@ -176,13 +187,14 @@ private final class RevocationPreferences: UserDefaults {
         let archived = root.appendingPathComponent("last-disk-contents")
         let markers = root.appendingPathComponent("markers")
         try files.createDirectory(at: preferences, withIntermediateDirectories: true)
-        defer { try? files.removeItem(at: root) }
+        addTeardownBlock { try? files.removeItem(at: root) }
         let store = try XCTUnwrap(UserDefaults(suiteName: preferences.appendingPathComponent("original").path))
         let previous = reading(12)
         let oldRecord = SavedUsage(account: "fixture-private-handle", organization: "laststance", rate: previous.rate,
                                    rateRetrieved: Date(timeIntervalSince1970: 100), activity: previous.activity,
                                    activityRetrieved: Date(timeIntervalSince1970: 100), previousVisitRate: 10)
-        try UsageCache(defaults: store, failureDirectory: markers).save(oldRecord, for: .app)
+        let cache = UsageCache(defaults: store, failureDirectory: testCacheDirectory(for: store, at: markers))
+        try cache.save(oldRecord, for: .app)
         XCTAssertTrue(files.fileExists(atPath: preferences.appendingPathComponent("original.plist").path),
                       "The write-failure fixture requires the original preference file at the directory being moved.")
         let source = FixtureUsageSource(.success(reading(7)))
@@ -259,10 +271,10 @@ private final class RevocationPreferences: UserDefaults {
         let parent = root.appendingPathComponent("support")
         let markers = parent.appendingPathComponent("markers")
         try files.createDirectory(at: parent, withIntermediateDirectories: true)
+        addTeardownBlock { try? files.removeItem(at: root) }
         defer {
             try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
             try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: markers.path)
-            try? files.removeItem(at: root)
         }
         let store = try XCTUnwrap(UserDefaults(suiteName: root.appendingPathComponent("preferences").path))
         let sample = reading(7)
@@ -271,7 +283,7 @@ private final class RevocationPreferences: UserDefaults {
                                activityRetrieved: nil, previousVisitRate: nil)
         store.set(try JSONEncoder().encode(saved), forKey: UsageBrowser.app.cacheKey)
         XCTAssertTrue(store.synchronize())
-        let cache = UsageCache(defaults: store, failureDirectory: markers)
+        let cache = UsageCache(defaults: store, failureDirectory: testCacheDirectory(for: store, at: markers))
 
         // Act and assert that a missing directory under an unwritable parent cannot establish trust.
         try files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parent.path)
@@ -281,7 +293,6 @@ private final class RevocationPreferences: UserDefaults {
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
         XCTAssertNil(cache.snapshot(for: .app)?.rate)
         try cache.save(saved, for: .app)
-        defer { cache.discard(.app) }
         XCTAssertEqual(cache.snapshot(for: .app)?.rate?.hourly, 7)
         try files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: markers.path)
 
@@ -300,16 +311,17 @@ private final class RevocationPreferences: UserDefaults {
         let markers = root.appendingPathComponent("markers")
         try files.createDirectory(at: preferences, withIntermediateDirectories: true)
         try files.createDirectory(at: markers, withIntermediateDirectories: true)
+        addTeardownBlock { try? files.removeItem(at: root) }
         defer {
             try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: markers.path)
-            try? files.removeItem(at: root)
         }
         let store = try XCTUnwrap(UserDefaults(suiteName: preferences.appendingPathComponent("original").path))
         let earlier = reading(10)
         let old = SavedUsage(account: "fixture-private-handle", organization: "laststance", rate: earlier.rate,
                              rateRetrieved: Date(timeIntervalSince1970: 100), activity: earlier.activity,
                              activityRetrieved: Date(timeIntervalSince1970: 100), previousVisitRate: 10)
-        try UsageCache(defaults: store, failureDirectory: markers).save(old, for: .app)
+        let cache = UsageCache(defaults: store, failureDirectory: testCacheDirectory(for: store, at: markers))
+        try cache.save(old, for: .app)
         XCTAssertTrue(files.fileExists(atPath: preferences.appendingPathComponent("original.plist").path),
                       "The double-failure fixture requires its saved preference file in the directory being moved.")
         let source = FixtureUsageSource(.success(reading(7)))
@@ -375,14 +387,15 @@ private final class RevocationPreferences: UserDefaults {
         let markers = support.appendingPathComponent("markers")
         try files.createDirectory(at: preferences, withIntermediateDirectories: true)
         try files.createDirectory(at: markers, withIntermediateDirectories: true)
+        addTeardownBlock { try? files.removeItem(at: root) }
         defer {
             try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
             try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: markers.path)
-            try? files.removeItem(at: root)
         }
         let defaults = try XCTUnwrap(RevocationPreferences(suiteName: preferences.appendingPathComponent("before").path))
         let source = FixtureUsageSource(.success(reading(12)))
-        let before = UsageModel(source: source, defaults: defaults, cacheFailureDirectory: markers)
+        let before = UsageModel(source: source, defaults: defaults,
+                                cacheFailureDirectory: testCacheDirectory(for: defaults, at: markers))
         await before.refresh().value
         XCTAssertEqual(before.rate?.hourly, 12)
         let plist = preferences.appendingPathComponent("before.plist")
@@ -423,12 +436,33 @@ private final class RevocationPreferences: UserDefaults {
         XCTAssertEqual(after.status, "Offline")
     }
 
+    func testOfflineUsageRestoresThroughAnEquivalentCustomCacheDirectoryPath() throws {
+        // Arrange
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("RabbitBarAlias-" + UUID().uuidString)
+        let store = try XCTUnwrap(UserDefaults(suiteName: root.appendingPathComponent("preferences").path))
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let markers = testCacheDirectory(for: store, at: root.appendingPathComponent("markers"))
+        let cache = UsageCache(defaults: store, failureDirectory: markers)
+        let saved = SavedUsage(account: "fixture", organization: "laststance", rate: reading(7).rate,
+                               rateRetrieved: Date(timeIntervalSince1970: 100), activity: nil,
+                               activityRetrieved: nil, previousVisitRate: nil)
+        try cache.save(saved, for: .app)
+
+        // Act
+        let alias = URL(fileURLWithPath: root.path + "/./markers/..//markers/", isDirectory: true)
+        let restored = UsageCache(defaults: store, failureDirectory: alias).snapshot(for: .app)
+
+        // Assert
+        XCTAssertEqual(restored?.rate?.hourly, 7)
+    }
+
     func testANewerVerifiedSaveCannotAuthorizeThePreviousPreferenceSnapshot() throws {
         // Arrange
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("RabbitBarGrant-" + UUID().uuidString)
         let store = try XCTUnwrap(UserDefaults(suiteName: root.appendingPathComponent("preferences").path))
-        let cache = UsageCache(defaults: store, failureDirectory: root.appendingPathComponent("markers"))
-        defer { cache.discard(.app); try? FileManager.default.removeItem(at: root) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let markers = testCacheDirectory(for: store, at: root.appendingPathComponent("markers"))
+        let cache = UsageCache(defaults: store, failureDirectory: markers)
         var saved = SavedUsage(account: "fixture", organization: "laststance", rate: reading(12).rate,
                                rateRetrieved: Date(timeIntervalSince1970: 100), activity: nil,
                                activityRetrieved: nil, previousVisitRate: nil)
@@ -452,7 +486,7 @@ private final class RevocationPreferences: UserDefaults {
         // Arrange
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("RabbitBarDiagnostics-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let store = try XCTUnwrap(UserDefaults(suiteName: root.appendingPathComponent("preferences").path))
         store.set(UsageBrowser.app.rawValue, forKey: "personal-usage-browser")
         let app = FixtureUsageSource(.failure(DashboardError.transport("fixture private error text")))
@@ -461,7 +495,7 @@ private final class RevocationPreferences: UserDefaults {
         chrome.wait = .milliseconds(15)
         var events: [UsageReadDiagnostic] = []
         let model = UsageModel(source: app, chromeSource: chrome, defaults: store,
-                               cacheFailureDirectory: root.appendingPathComponent("markers"),
+                               cacheFailureDirectory: testCacheDirectory(for: store, at: root.appendingPathComponent("markers")),
                                recordDiagnostic: { events.append($0) })
 
         // Act by joining each in-flight operation with a refresh.
