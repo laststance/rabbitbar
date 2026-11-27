@@ -4,6 +4,20 @@ import Foundation
 import OSLog
 import System
 
+private extension SavedUsage {
+    /// Only a later live reading from the same owner may use this comparison; it carries no offline panels.
+    var comparisonOnly: SavedUsage {
+        let previous = previousVisitRate.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        return SavedUsage(account: account, organization: organization, rate: nil, rateRetrieved: nil,
+                          activity: nil, activityRetrieved: nil, previousVisitRate: previous)
+    }
+}
+
+private extension UsageBrowser {
+    var grantKey: String { cacheKey + "-offline-grant-v1" }
+    var bootKey: String { cacheKey + "-boot-session-v1" }
+}
+
 /// Stores browser snapshots in preferences. Offline restoration also needs this boot's authorization
 /// for those exact bytes, so a failed disk write cannot restore a signed-out account.
 struct UsageCache {
@@ -11,11 +25,28 @@ struct UsageCache {
 
     let defaults: UserDefaults
     let failureDirectory: URL
+    private let bootSessionID: UUID?
     private static let logger = Logger(subsystem: "io.laststance.RabbitBar", category: "UsageCache")
+
+    /// The kernel issues a fresh UUID at boot. A missing or malformed response cannot establish a restart.
+    private static let systemBootSessionID: UUID? = {
+        var bytes = [CChar](repeating: 0, count: 37)
+        var length = bytes.count
+        guard sysctlbyname("kern.bootsessionuuid", &bytes, &length, nil, 0) == 0,
+              length == bytes.count, bytes.last == 0 else { return nil }
+        return UUID(uuidString: String(cString: bytes))
+    }()
+
+    init(defaults: UserDefaults, failureDirectory: URL, bootSessionID: UUID? = UsageCache.systemBootSessionID) {
+        self.defaults = defaults
+        self.failureDirectory = failureDirectory
+        self.bootSessionID = bootSessionID
+    }
 
     /// Darwin's named semaphore survives application relaunches independently of preferences or marker files.
     /// A reboot drops it. The next committed live reading then authorizes offline use again.
     private struct OfflineGrant {
+        enum State { case missing, active, withheld }
         let name: String
         let receipt: URL
 
@@ -28,21 +59,23 @@ struct UsageCache {
         }
 
         /// A new commit has its own receipt even if its readings happen to encode to the same bytes.
-        func fingerprint(data: Data, nonce: UUID) -> Data {
+        func fingerprint(data: Data, nonce: UUID, boot: UUID?) -> Data {
             var hash = SHA256()
             hash.update(data: Data((name + nonce.uuidString).utf8))
+            // Bootless receipts from an earlier version retain their original byte format.
+            if let boot { hash.update(data: Data(boot.uuidString.utf8)) }
             hash.update(data: data)
             return Data(hash.finalize())
         }
 
-        var permitsOffline: Bool {
-            guard let handle = sem_open(name, 0), handle != SEM_FAILED else { return false }
+        var state: State {
+            guard let handle = sem_open(name, 0), handle != SEM_FAILED else { return errno == ENOENT ? .missing : .withheld }
             defer { sem_close(handle) }
             // Zero means a save is still in progress or the named authorization was exhausted.
             while sem_trywait(handle) != 0 {
-                if errno != EINTR { return false }
+                if errno != EINTR { return .withheld }
             }
-            return sem_post(handle) == 0
+            return sem_post(handle) == 0 ? .active : .withheld
         }
 
         /// Publishing through this handle cannot recreate a name that sign-out already unlinked.
@@ -67,7 +100,17 @@ struct UsageCache {
         return OfflineGrant(directory: failureDirectory, domain: domain, browser: browser)
     }
 
-    /// Legacy visit comparisons can be matched against a fresh account. Their panel values cannot be shown offline.
+    /// An older receipt that storage cannot erase must stay revoked for the rest of this boot.
+    private func withdraw(_ grant: OfflineGrant) {
+        grant.revoke()
+        do { try removeIfPresent(grant.receipt) }
+        catch {
+            // The zero-valued grant records a failed invalidation independently of both marker directories.
+            if let withheld = try? grant.stage() { sem_close(withheld) }
+        }
+    }
+
+    /// An intact receipt can retain the last visit across boots. Only this boot's active grant can restore offline panels.
     func snapshot(for browser: UsageBrowser) -> SavedUsage? {
         guard let data = defaults.data(forKey: browser.cacheKey),
               let saved = try? JSONDecoder().decode(SavedUsage.self, from: data) else { return nil }
@@ -78,15 +121,20 @@ struct UsageCache {
             let probe = failureDirectory.appendingPathComponent(".probe-" + UUID().uuidString)
             try Data().write(to: probe, options: .withoutOverwriting)
             try removeIfPresent(probe)
-            if defaults.object(forKey: browser.cacheKey + "-offline-grant-v1") == nil {
-                return SavedUsage(account: saved.account, organization: saved.organization, rate: nil, rateRetrieved: nil,
-                                  activity: nil, activityRetrieved: nil, previousVisitRate: saved.previousVisitRate)
+            if defaults.object(forKey: browser.grantKey) == nil {
+                return defaults.object(forKey: browser.bootKey) == nil ? saved.comparisonOnly : nil
             }
             let grant = offlineGrant(for: browser)
-            guard grant.permitsOffline, let value = defaults.string(forKey: browser.cacheKey + "-offline-grant-v1"),
-                  let nonce = UUID(uuidString: value), try Data(contentsOf: grant.receipt) == grant.fingerprint(data: data, nonce: nonce)
+            let recordedBoot = defaults.string(forKey: browser.bootKey).flatMap(UUID.init(uuidString:))
+            guard recordedBoot != nil || defaults.object(forKey: browser.bootKey) == nil,
+                  let value = defaults.string(forKey: browser.grantKey), let nonce = UUID(uuidString: value),
+                  try Data(contentsOf: grant.receipt) == grant.fingerprint(data: data, nonce: nonce, boot: recordedBoot)
             else { return nil }
-            return saved
+            // An absent grant in the same boot can mean sign-out. Only two known, different boots explain a restart.
+            if let recordedBoot, let bootSessionID, recordedBoot != bootSessionID {
+                return grant.state == .missing ? saved.comparisonOnly : nil
+            }
+            return grant.state == .active ? saved : nil
         } catch {
             return nil
         }
@@ -95,8 +143,7 @@ struct UsageCache {
     /// Revokes the old snapshot before changing preferences, then allows only the verified new bytes to be reused.
     func save(_ record: SavedUsage, for browser: UsageBrowser) throws {
         let grant = offlineGrant(for: browser)
-        grant.revoke()
-        try? removeIfPresent(grant.receipt)
+        withdraw(grant)
         do {
             try markFailed(browser)
             let data = try JSONEncoder().encode(record)
@@ -104,18 +151,20 @@ struct UsageCache {
             let handle = try grant.stage()
             defer { sem_close(handle) }
             defaults.set(data, forKey: browser.cacheKey)
-            defaults.set(nonce.uuidString, forKey: browser.cacheKey + "-offline-grant-v1")
+            defaults.set(nonce.uuidString, forKey: browser.grantKey)
+            defaults.set(bootSessionID?.uuidString, forKey: browser.bootKey)
             // set() also updates the in-process cache when the preference file cannot be written.
             guard defaults.synchronize() else { throw Failure.write }
             do {
-                try grant.fingerprint(data: data, nonce: nonce).write(to: grant.receipt, options: .atomic)
+                try grant.fingerprint(data: data, nonce: nonce, boot: bootSessionID).write(to: grant.receipt, options: .atomic)
                 try removeIfPresent(fallbackMarker(for: browser))
                 try removeIfPresent(marker(for: browser))
             } catch { throw Failure.markerUnavailable }
             guard sem_post(handle) == 0 else { throw Failure.write }
         } catch {
             defaults.removeObject(forKey: browser.cacheKey)
-            defaults.removeObject(forKey: browser.cacheKey + "-offline-grant-v1")
+            defaults.removeObject(forKey: browser.grantKey)
+            defaults.removeObject(forKey: browser.bootKey)
             _ = defaults.synchronize()
             throw error
         }
@@ -124,10 +173,10 @@ struct UsageCache {
     /// Session invalidation must revoke the old cache even when the preference domain refuses its removal.
     func discard(_ browser: UsageBrowser) {
         let grant = offlineGrant(for: browser)
-        grant.revoke()
-        try? removeIfPresent(grant.receipt)
+        withdraw(grant)
         defaults.removeObject(forKey: browser.cacheKey)
-        defaults.removeObject(forKey: browser.cacheKey + "-offline-grant-v1")
+        defaults.removeObject(forKey: browser.grantKey)
+        defaults.removeObject(forKey: browser.bootKey)
         if !defaults.synchronize() { try? markFailed(browser) }
     }
 

@@ -47,9 +47,9 @@ private final class RevocationPreferences: UserDefaults {
 
 @MainActor final class UsagePersistenceTests: XCTestCase {
     /// Produces a complete, verified dashboard reading for either fixture source.
-    private func reading(_ hourly: Double) -> PageResult {
+    private func reading(_ hourly: Double, account: String = "fixture-private-handle") -> PageResult {
         let day = UsageDay(date: "2026-11-27", within: 2, limited: 0, credits: 0)
-        return PageResult(state: "ready", account: "fixture-private-handle", organization: "laststance",
+        return PageResult(state: "ready", account: account, organization: "laststance",
                           rate: RateReading(hourly: hourly, used: 4, threshold: 25, percent: 16, observed: nil),
                           activity: ActivityReading(period: "Nov 27", timezone: "Asia/Tokyo", days: [day]),
                           message: "fixture private page text", tabID: 517)
@@ -378,6 +378,12 @@ private final class RevocationPreferences: UserDefaults {
     }
 
     func testSignOutWithUnwritablePreferencesAndBothMarkerLocationsCannotRestoreTheFormerAccount() async throws {
+        // Sign-out must also revoke a previous boot's receipt if this boot has not yet committed a new reading.
+        try await assertUnwritableSignOutRevokesComparison(priorBoot: nil)
+        try await assertUnwritableSignOutRevokesComparison(priorBoot: UUID(uuidString: "B88D7E04-1975-4F61-B69F-46D0496906E5"))
+    }
+
+    private func assertUnwritableSignOutRevokesComparison(priorBoot: UUID?) async throws {
         // Arrange a genuinely committed reading, then make every filesystem revocation path fail.
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent("RabbitBarRevocation-" + UUID().uuidString)
@@ -396,8 +402,18 @@ private final class RevocationPreferences: UserDefaults {
         let source = FixtureUsageSource(.success(reading(12)))
         let before = UsageModel(source: source, defaults: defaults,
                                 cacheFailureDirectory: testCacheDirectory(for: defaults, at: markers))
+        before.willOpen()
         await before.refresh().value
+        before.didShow()
+        before.willClose()
+        before.didClose()
         XCTAssertEqual(before.rate?.hourly, 12)
+        if let priorBoot {
+            let savedBytes = try XCTUnwrap(defaults.data(forKey: UsageBrowser.app.cacheKey))
+            let saved = try JSONDecoder().decode(SavedUsage.self, from: savedBytes)
+            XCTAssertEqual(saved.previousVisitRate, 12)
+            try UsageCache(defaults: defaults, failureDirectory: markers, bootSessionID: priorBoot).save(saved, for: .app)
+        }
         let plist = preferences.appendingPathComponent("before.plist")
         XCTAssertTrue(files.fileExists(atPath: plist.path), "The fixture needs the physical preference snapshot before the fault.")
         try files.moveItem(at: preferences, to: archived)
@@ -427,6 +443,7 @@ private final class RevocationPreferences: UserDefaults {
         XCTAssertTrue(next.synchronize())
         source.result = .failure(DashboardError.transport("Offline"))
         let after = UsageModel(source: source, defaults: next, cacheFailureDirectory: markers)
+        after.willOpen()
         await after.refresh().value
 
         // Assert
@@ -434,6 +451,53 @@ private final class RevocationPreferences: UserDefaults {
         XCTAssertNil(after.rate)
         XCTAssertNil(after.activity)
         XCTAssertEqual(after.status, "Offline")
+        source.result = .success(reading(4))
+        await after.refresh().value
+        XCTAssertEqual(after.rate?.hourly, 4)
+        XCTAssertNil(after.previousRate)
+    }
+
+    func testMacRestartWithholdsOfflineUsageAndRestoresTheLastVisitOnlyForTheFreshlyVerifiedOwner() async throws {
+        // Arrange a prior boot's committed snapshot for each independently relaunched account.
+        for (currentOwner, expectedPrevious): (String, Double?) in [("fixture-private-handle", 6), ("different-owner", nil)] {
+            let suite = "RabbitBarBoot-" + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+            let markers = testCacheDirectory(for: defaults)
+            let oldBoot = try XCTUnwrap(UUID(uuidString: "B88D7E04-1975-4F61-B69F-46D0496906E5"))
+            let previous = UsageCache(defaults: defaults, failureDirectory: markers, bootSessionID: oldBoot)
+            let saved = SavedUsage(account: "fixture-private-handle", organization: "laststance", rate: reading(10).rate,
+                                   rateRetrieved: Date(timeIntervalSince1970: 100), activity: reading(10).activity,
+                                   activityRetrieved: Date(timeIntervalSince1970: 100), previousVisitRate: 6)
+            try previous.save(saved, for: .app)
+            let sameBoot = UsageCache(defaults: defaults, failureDirectory: markers, bootSessionID: oldBoot)
+            XCTAssertEqual(sameBoot.snapshot(for: .app)?.rate?.hourly, 10)
+
+            // A Mac restart retains the exact disk state and loses the kernel semaphore.
+            let persisted = try XCTUnwrap(defaults.persistentDomain(forName: suite))
+            let receipt = markers.appendingPathComponent("app-offline-receipt")
+            let bytes = try Data(contentsOf: receipt)
+            previous.discard(.app)
+            defaults.setPersistentDomain(persisted, forName: suite)
+            try bytes.write(to: receipt)
+            let source = FixtureUsageSource(.failure(DashboardError.transport("Offline")))
+            let relaunched = UsageModel(source: source, defaults: defaults, cacheFailureDirectory: markers)
+
+            // Act and assert the offline state before any account has been confirmed in the new boot.
+            relaunched.willOpen()
+            await relaunched.refresh().value
+            XCTAssertNil(relaunched.account)
+            XCTAssertNil(relaunched.rate)
+            XCTAssertNil(relaunched.activity)
+            XCTAssertNil(relaunched.previousRate)
+            source.result = .success(reading(4, account: currentOwner))
+            await relaunched.refresh().value
+
+            // Assert the fresh reading and the comparison the current owner is entitled to see.
+            XCTAssertEqual(relaunched.account, currentOwner)
+            XCTAssertEqual(relaunched.rate?.hourly, 4)
+            XCTAssertEqual(relaunched.previousRate, expectedPrevious)
+        }
     }
 
     func testOfflineUsageRestoresThroughAnEquivalentCustomCacheDirectoryPath() throws {
