@@ -17,13 +17,15 @@ function browser(profiles, modes = []) {
     const windows = profiles.map((entries, windowIndex) => {
         let selected = 0;
         const mode = modes[windowIndex] || "normal";
-        const tabs = entries.map(({ id, url = personal, age = 1000, afterPreflight, restoredAge, afterSample, replaceAfterSample, error }) => {
+        const tabs = entries.map(({ id, url = personal, age = 1000, afterPreflight, restoredAge, afterSample, replaceAfterSample, error,
+            readings = [{ state: "ready", rate: { hourly: 10 }, activity: { days: [] } }] }) => {
             let address = url;
             let timeOrigin = now - age;
             let newDocumentPending = false;
             let account = "fixture-" + id;
             let executions = 0;
             let sampled = false;
+            let readingIndex = 0;
             function reload() {
                 events.push("reload " + id);
                 newDocumentPending = true;
@@ -51,8 +53,9 @@ function browser(profiles, modes = []) {
                                 timeOrigin = ++now;
                             }
                             sampled = true;
-                            return { state: "ready", account: sampleAccount, organization: "laststance",
-                                rate: { hourly: 10 }, activity: { days: [] } };
+                            // Keep returning the last rendered state when hydration stops advancing.
+                            const reading = readings[Math.min(readingIndex++, readings.length - 1)];
+                            return { ...reading, account: sampleAccount, organization: "laststance" };
                         },
                     });
                     // Another navigation can commit between the first document check and the refresh request.
@@ -387,6 +390,39 @@ test("disabled Chrome JavaScript and denied macOS Automation name their distinct
     assert.match(scriptFailure.message, /View → Developer/);
     assert.equal(deniedFailure.state, "unavailable");
     assert.match(deniedFailure.message, /Privacy & Security → Automation/);
+});
+
+// /gstack-ship coverage audit
+// Value: protects=Chrome waits for a late panel, preserves a verified partial, and times out a page still loading;
+// fails_when=a partial publishes before hydration or a page still loading yields usage;
+// why_new=the existing bridge fixtures always return both panels immediately;
+// seam=none; no_claim=the bridge uses synthetic Chrome windows and a simulated clock.
+test("Chrome reports the fullest verified reading that finishes loading before its deadline", () => {
+    // Arrange
+    const rate = { hourly: 7, used: 1, threshold: 10, percent: 10 };
+    const day = { date: "2026-11-23", within: 2, limited: 1, credits: 0 };
+    const activity = { period: "Nov 23", timezone: "UTC", days: [day] };
+    const partial = { state: "ready", rate, activity: null };
+    const complete = { state: "ready", rate, activity };
+    const loading = { state: "loading", rate: null, activity: null };
+    const lateChart = browser([[{ id: 11, readings: [partial, complete] }]]);
+    const missingChart = browser([[{ id: 12, readings: [partial] }]]);
+    const stillLoading = browser([[{ id: 13, readings: [loading] }]]);
+
+    // Act
+    const full = lateChart.run("check");
+    const settled = missingChart.run("check");
+    const timeout = stillLoading.run("check");
+
+    // Assert
+    assert.equal(full.state, "ready");
+    assert.deepEqual(full.activity.days, [{ date: "2026-11-23", within: 2, limited: 1, credits: 0 }]);
+    assert.equal(settled.state, "ready");
+    assert.equal(settled.rate.hourly, 7);
+    assert.equal(settled.activity, null);
+    assert.equal(timeout.state, "unavailable");
+    assert.match(timeout.message, /didn’t finish loading/);
+    assert.equal(timeout.rate, undefined);
 });
 
 test("only Open Personal Usage switches Chrome to the bound background tab", () => {

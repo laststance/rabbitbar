@@ -84,15 +84,27 @@ final class BrowserScriptProcessTests: XCTestCase {
         }
     }
 
-    func testCompletedHelperDeliversAllOutputLargerThanAPipeBuffer() async throws {
+    // /gstack-ship coverage audit
+    // Value: protects=large supported browser readings are delivered intact and runaway output is rejected;
+    // fails_when=the helper silently truncates a reading or accepts a multi-megabyte runaway response;
+    // why_new=the existing tests cover larger-than-pipe output and child exit errors but never exceed the output limit;
+    // seam=none; no_claim=the child generates bytes locally instead of automating a browser.
+    func testBrowserHelperDeliversLargeReadingsIntactAndRejectsRunawayOutput() async throws {
         // Arrange
         let executable = URL(fileURLWithPath: "/usr/bin/head")
 
         // Act
         let data = try await BrowserScriptProcess.run(executable: executable, arguments: ["-c", "262144", "/dev/zero"])
+        let runaway = Task {
+            try await BrowserScriptProcess.run(executable: executable, arguments: ["-c", "8388608", "/dev/zero"])
+        }
+        let oversized = await runaway.result
 
         // Assert
         XCTAssertEqual(data, Data(repeating: 0, count: 262_144))
+        XCTAssertThrowsError(try oversized.get()) { error in
+            guard case BrowserScriptProcess.Failure.failed = error else { return XCTFail("Unexpected error: \(error)") }
+        }
     }
 
     func testTimeoutEndsAnUnresponsiveHelperBeforeItsNaturalExit() async throws {

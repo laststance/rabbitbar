@@ -121,7 +121,12 @@ private final class PendingLoginItem: LoginItemService {
         XCTAssertNil(model.previousRate)
     }
 
-    func testOfflineRelaunchUsesOriginalTimestampWhileSignInExpiryClearsIt() async throws {
+    // /gstack-ship coverage audit
+    // Value: protects=an offline relaunch cannot display an expired, damaged, or foreign-organization cache;
+    // fails_when=the new process trusts an invalid cached reading after a transport failure;
+    // why_new=the current offline assertions inspect valid cache data and an in-memory sign-in transition;
+    // seam=none; no_claim=the network outage is simulated using a controlled dashboard.
+    func testOfflineRelaunchKeepsVerifiedDatesAndRejectsExpiredOrInvalidSavedUsage() async throws {
         // Arrange
         let store = defaults
         let observed = Date(timeIntervalSince1970: 12345)
@@ -148,6 +153,29 @@ private final class PendingLoginItem: LoginItemService {
         XCTAssertTrue(second.needsSignIn)
         XCTAssertNil(second.rate)
         XCTAssertNil(second.activityRetrieved)
+
+        // Arrange a cold start after expiry, a damaged record, and a valid-looking record from another organization.
+        XCTAssertNil(store.data(forKey: UsageBrowser.app.cacheKey))
+        let foreign = SavedUsage(account: "fixture-A", organization: "other-organization", rate: reading(10).rate,
+                                 rateRetrieved: observed, activity: reading(10).activity, activityRetrieved: observed,
+                                 previousVisitRate: nil)
+        for invalidData: Data? in [nil, Data("invalid-json".utf8), try JSONEncoder().encode(foreign)] {
+            store.set(invalidData, forKey: UsageBrowser.app.cacheKey)
+            let relaunch = UsageModel(source: source, defaults: store)
+
+            // Act
+            let pending = relaunch.refresh()
+            try await waitUntil { self.source.reads.count == 1 }
+            source.reads.removeFirst().resume(throwing: DashboardError.transport("Unable to reach dashboard"))
+            await pending.value
+
+            // Assert
+            XCTAssertNil(relaunch.account)
+            XCTAssertNil(relaunch.rate)
+            XCTAssertNil(relaunch.activity)
+            XCTAssertNil(relaunch.rateRetrieved)
+            XCTAssertEqual(relaunch.status, "Unable to reach dashboard")
+        }
     }
 
     func testUnreadableChartKeepsVerifiedRefillRateAndDoesNotInventChartDate() async throws {
@@ -512,6 +540,36 @@ private final class PendingLoginItem: LoginItemService {
         try await waitUntil { !model.busy }
         XCTAssertEqual(model.account, "fixture-A")
         XCTAssertEqual(model.rate?.hourly, 11)
+    }
+
+    // /gstack-ship coverage audit
+    // Value: protects=a sign-in completed during a pending read gets one fresh check;
+    // fails_when=an older sign-in result strands the user or repeated notifications queue extra reads;
+    // why_new=other session tests stop at the callback or complete the first read before reopening;
+    // seam=none; no_claim=provider sign-in UI and network are represented by the controlled dashboard.
+    func testSignInCompletedDuringAnOlderReadShowsUsageAfterOneFreshCheck() async throws {
+        // Arrange
+        let model = UsageModel(source: source, defaults: defaults)
+        let first = model.refresh()
+        try await waitUntil { self.source.reads.count == 1 }
+        let signedOut = PageResult(state: "signin", account: nil, organization: nil,
+                                   rate: nil, activity: nil, message: nil)
+
+        // Act
+        source.onDashboardReady?()
+        source.onDashboardReady?()
+        source.reads.removeFirst().resume(returning: signedOut)
+        await first.value
+        try await waitUntil { self.source.reads.count == 1 }
+        source.onDashboardReady?()
+        source.reads.removeFirst().resume(returning: reading(12))
+        try await waitUntil { !model.busy }
+
+        // Assert
+        XCTAssertEqual(source.requests.map { $0.0 }, [.read, .check])
+        XCTAssertEqual(model.rate?.hourly, 12)
+        XCTAssertFalse(model.needsSignIn)
+        XCTAssertEqual(model.status, "")
     }
 
     func testLaunchAtLoginCanBeCancelledWhileMacOSApprovalIsPending() {
