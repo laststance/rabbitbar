@@ -18,9 +18,9 @@ struct UsageCache {
         let name: String
         let receipt: URL
 
-        init(directory: URL, browser: UsageBrowser) {
+        init(directory: URL, domain: String, browser: UsageBrowser) {
             // Locate the grant even if neither the preference domain nor the marker directory can be read.
-            let scope = "io.laststance.RabbitBar/\(getuid())/\(directory.standardizedFileURL.path)/\(browser.rawValue)"
+            let scope = "io.laststance.RabbitBar/\(getuid())/\(domain)/\(browser.rawValue)"
             let digest = SHA256.hash(data: Data(scope.utf8)).prefix(13).map { String(format: "%02x", $0) }.joined()
             name = "/rb." + digest // Darwin limits the name to 31 bytes including the terminator.
             receipt = directory.appendingPathComponent(browser.rawValue + "-offline-receipt")
@@ -60,6 +60,12 @@ struct UsageCache {
         }
     }
 
+    private func offlineGrant(for browser: UsageBrowser) -> OfflineGrant {
+        // Production's domain is stable across filesystem aliases. Custom stores supply their isolated directory.
+        let domain = defaults === UserDefaults.standard ? "standard" : failureDirectory.path
+        return OfflineGrant(directory: failureDirectory, domain: domain, browser: browser)
+    }
+
     /// Legacy visit comparisons can be matched against a fresh account. Their panel values cannot be shown offline.
     func snapshot(for browser: UsageBrowser) -> SavedUsage? {
         guard let data = defaults.data(forKey: browser.cacheKey),
@@ -75,7 +81,7 @@ struct UsageCache {
                 return SavedUsage(account: saved.account, organization: saved.organization, rate: nil, rateRetrieved: nil,
                                   activity: nil, activityRetrieved: nil, previousVisitRate: saved.previousVisitRate)
             }
-            let grant = OfflineGrant(directory: failureDirectory, browser: browser)
+            let grant = offlineGrant(for: browser)
             guard grant.permitsOffline, let value = defaults.string(forKey: browser.cacheKey + "-offline-grant-v1"),
                   let nonce = UUID(uuidString: value), try Data(contentsOf: grant.receipt) == grant.fingerprint(data: data, nonce: nonce)
             else { return nil }
@@ -87,7 +93,7 @@ struct UsageCache {
 
     /// Revokes the old snapshot before changing preferences, then allows only the verified new bytes to be reused.
     func save(_ record: SavedUsage, for browser: UsageBrowser) throws {
-        let grant = OfflineGrant(directory: failureDirectory, browser: browser)
+        let grant = offlineGrant(for: browser)
         grant.revoke()
         try? removeIfPresent(grant.receipt)
         do {
@@ -116,7 +122,7 @@ struct UsageCache {
 
     /// Session invalidation must revoke the old cache even when the preference domain refuses its removal.
     func discard(_ browser: UsageBrowser) {
-        let grant = OfflineGrant(directory: failureDirectory, browser: browser)
+        let grant = offlineGrant(for: browser)
         grant.revoke()
         try? removeIfPresent(grant.receipt)
         defaults.removeObject(forKey: browser.cacheKey)
