@@ -350,23 +350,30 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             let value: PageResult
             do { value = try await snapshot(web, scopeOnly: true) } catch { return }
             guard !Task.isCancelled, source === web, revision == sourceRevision else { return }
-            if value.state == "ready", let account = value.account, let org = value.organization {
-                let key = [account, org]
-                let changed = confirmedIdentity.map { $0 != key } ?? false
-                let shouldRead = changed || sourceBlock != nil || needsInitialRead
-                sourceBlock = nil
-                resumePersonalView = false
-                confirmedIdentity = key
-                needsInitialRead = false
-                if changed {
-                    // Let the coordinator start a new read immediately, even if an older one was suspended in WebKit.
-                    finish(.failure(CancellationError()))
-                    onIdentityInvalidated?()
-                }
-                if shouldRead { onDashboardReady?() }
-            } else if value.state == "signin" || value.state == "scope" {
-                blockVisible(value)
+            receiveVisibleScope(value, newerSignalPending: scopeChangedDuringProbe)
+        }
+    }
+
+    /// Only the latest DOM observation can clear a scope block or start reading the account's usage.
+    func receiveVisibleScope(_ value: PageResult, newerSignalPending: Bool) {
+        // The running probe's defer starts the new one after dropping an out-of-date result.
+        guard !newerSignalPending, !visibleDocumentDenied else { return }
+        if value.state == "ready", let account = value.account, let org = value.organization {
+            let key = [account, org]
+            let changed = confirmedIdentity.map { $0 != key } ?? false
+            let shouldRead = changed || sourceBlock != nil || needsInitialRead
+            sourceBlock = nil
+            resumePersonalView = false
+            confirmedIdentity = key
+            needsInitialRead = false
+            if changed {
+                // Let the coordinator start a new read immediately, even if an older one was suspended in WebKit.
+                finish(.failure(CancellationError()))
+                onIdentityInvalidated?()
             }
+            if shouldRead { onDashboardReady?() }
+        } else if value.state == "signin" || value.state == "scope" {
+            blockVisible(value)
         }
     }
 

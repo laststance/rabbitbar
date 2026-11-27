@@ -11,13 +11,18 @@ import OSLog
     private static let dashboard = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!
     private static let logger = Logger(subsystem: "io.laststance.RabbitBar", category: "Chrome")
     private let scripts: Bundle
+    private let locateBrowser: (String) -> URL?
 
-    init() {
+    init(locateBrowser: @escaping (String) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }) {
+        self.locateBrowser = locateBrowser
         scripts = Bundle.main.url(forResource: "RabbitBar_RabbitBar", withExtension: "bundle")
             .flatMap(Bundle.init(url:)) ?? Bundle.module
     }
 
     func read(_ intent: DashboardRead, tabID: Int?) async throws -> PageResult {
+        guard locateBrowser(Self.browserID) != nil else {
+            throw DashboardError.unavailable("Google Chrome isn’t installed. Choose … → Read Usage From → App Window in RabbitBar, or install Google Chrome.")
+        }
         let data = try await invoke(intent.rawValue, tabID: tabID)
         guard let sample = try? JSONDecoder().decode(PageResult.self, from: data) else {
             Self.logger.notice("The Chrome helper returned an unreadable result.")
@@ -37,12 +42,16 @@ import OSLog
     /// Open the source in the same profile. The normal URL handler also works before Automation is granted.
     func openDashboard(tabID: Int?) {
         Task {
+            guard let browser = locateBrowser(Self.browserID) else {
+                // An explicit request to visit the official page still works in the default browser.
+                NSWorkspace.shared.open(Self.dashboard)
+                return
+            }
             if !NSRunningApplication.runningApplications(withBundleIdentifier: Self.browserID).isEmpty,
                let data = try? await invoke("open", tabID: tabID),
                String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "opened" {
                 return
             }
-            guard let browser = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.browserID) else { return }
             let configuration = NSWorkspace.OpenConfiguration()
             _ = try? await NSWorkspace.shared.open([Self.dashboard], withApplicationAt: browser, configuration: configuration)
         }

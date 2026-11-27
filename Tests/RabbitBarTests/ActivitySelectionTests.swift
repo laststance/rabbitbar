@@ -2,6 +2,17 @@ import XCTest
 @testable import RabbitBar
 
 final class ActivitySelectionTests: XCTestCase {
+    @MainActor func testLongDateAxisKeepsTheFinalLabelClearOfItsNeighbor() {
+        // Arrange
+        let dayCount = 65
+
+        // Act
+        let labels = DailyActivityView.dateLabelIndices(dayCount: dayCount).sorted()
+
+        // Assert
+        XCTAssertEqual(labels, [0, 9, 18, 27, 37, 46, 55, 64])
+    }
+
     func testChartOpensOnTheLargestCombinedStackEvenWhenAnotherDayHasMoreIncludedReviews() {
         // Arrange
         let activity = ActivityReading(period: "March 1–3", timezone: "Asia/Tokyo", days: [

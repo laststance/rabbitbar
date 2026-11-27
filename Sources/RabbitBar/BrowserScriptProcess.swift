@@ -3,29 +3,75 @@ import Foundation
 
 /// Runs the browser automation helper away from the UI and bounds the whole invocation.
 enum BrowserScriptProcess {
+    typealias ScheduleWorker = (@escaping @Sendable () -> Void) -> Void
+
     enum Failure: Error {
         case timedOut
         case failed
     }
 
+    // Deadline delivery must remain independent of the queue that runs blocking child processes.
+    private static let deadlines = DispatchQueue(label: "io.laststance.RabbitBar.browser-deadlines", qos: .userInitiated)
+
+    /// The worker, deadline and task cancellation share one result. Cancellation can arrive before the waiter.
+    private final class Completion: @unchecked Sendable {
+        let cancellation = Pipe()
+        private let lock = NSLock()
+        private var result: Result<Data, Error>?
+        private var waiter: CheckedContinuation<Data, Error>?
+
+        func install(_ continuation: CheckedContinuation<Data, Error>) -> Bool {
+            lock.lock()
+            if let result {
+                lock.unlock()
+                continuation.resume(with: result)
+                return false
+            }
+            waiter = continuation
+            lock.unlock()
+            return true
+        }
+
+        func finish(_ value: Result<Data, Error>, interruptWorker: Bool = false) {
+            lock.lock()
+            guard result == nil else { lock.unlock(); return }
+            // Wake poll or prevent a queued spawn before delivering the interrupt to the caller.
+            if interruptWorker { try? cancellation.fileHandleForWriting.close() }
+            result = value
+            let continuation = waiter
+            waiter = nil
+            lock.unlock()
+            continuation?.resume(with: value)
+        }
+    }
+
     /// Collects the helper's stdout. Cancelling the reading also stops its direct child.
-    static func run(executable: URL, arguments: [String], timeout: TimeInterval = 30) async throws -> Data {
+    static func run(executable: URL, arguments: [String], timeout: TimeInterval = 30,
+                    scheduleWorker: ScheduleWorker = { DispatchQueue.global(qos: .userInitiated).async(execute: $0) }) async throws -> Data {
         try Task.checkCancellation()
         guard timeout.isFinite, timeout > 0 else { throw Failure.timedOut }
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        let cancellation = Pipe()
+        // A positive interval too large to express in dispatch nanoseconds is effectively unbounded.
+        let expiresAt: DispatchTime = timeout < Double(Int64.max / 1_000_000_000) ? .now() + timeout : .distantFuture
+        let completion = Completion()
+        let expiry = DispatchWorkItem { [weak completion] in
+            completion?.finish(.failure(Failure.timedOut), interruptWorker: true)
+        }
+        defer { expiry.cancel() }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                guard completion.install(continuation) else { return }
+                deadlines.asyncAfter(deadline: expiresAt, execute: expiry)
                 // A GCD worker owns all child/PID operations, including the final reap.
-                DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(with: Result {
-                        try collect(executable, arguments, deadline: deadline, cancellation: cancellation)
+                scheduleWorker { [weak completion] in
+                    guard let completion else { return }
+                    completion.finish(Result {
+                        try collect(executable, arguments, deadline: deadline, cancellation: completion.cancellation)
                     })
                 }
             }
         } onCancel: {
-            // Closing the writer wakes poll immediately, including cancellation before launch.
-            try? cancellation.fileHandleForWriting.close()
+            completion.finish(.failure(CancellationError()), interruptWorker: true)
         }
     }
 

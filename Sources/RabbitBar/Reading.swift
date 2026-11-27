@@ -62,6 +62,7 @@ struct PageResult: Codable {
     let message: String?
     var tabID: Int? = nil
     var reusedDocument: Bool? = nil
+    var documentTimeOrigin: Double? = nil
 }
 
 /// One local identity record. Retrieval dates and the previous visible rate have different lifetimes.
@@ -73,4 +74,6 @@ struct SavedUsage: Codable {
     var activity: ActivityReading?
     var activityRetrieved: Date?
     var previousVisitRate: Double?
+    var tabID: Int? = nil
+    var documentTimeOrigin: Double? = nil
 }

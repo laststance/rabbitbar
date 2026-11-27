@@ -28,6 +28,8 @@ New installations use **Google Chrome**. The Chrome reader gets the usage figure
 
 Upgrades retain an existing verified **App Window** session. To use a Chrome passkey with that setup, choose **… → Read Usage From → Google Chrome**. The optional **App Window** uses WebKit's own session, reuses verified readings for up to a minute, and labels cached offline readings with their retrieval time.
 
+If Chrome is missing, choose **… → Read Usage From → App Window** to read through WebKit. While Google Chrome is selected, **Open Personal Usage** opens the official site in your default browser when Chrome is unavailable.
+
 ## Verify locally
 
 ```sh

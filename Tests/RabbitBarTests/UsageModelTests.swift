@@ -36,12 +36,12 @@ private final class PendingLoginItem: LoginItemService {
     private var defaults: UserDefaults { UserDefaults(suiteName: "RabbitBarTests." + UUID().uuidString)! }
 
     private func reading(_ hourly: Double, account: String = "fixture-A", chart: Bool = true,
-                         tabID: Int? = nil) -> PageResult {
+                         tabID: Int? = nil, origin: Double? = nil) -> PageResult {
         let day = UsageDay(date: "2026-11-27", within: 0, limited: 0, credits: 0)
         return PageResult(state: "ready", account: account, organization: "laststance",
                           rate: RateReading(hourly: hourly, used: 0, threshold: 50, percent: 0, observed: nil),
                           activity: chart ? ActivityReading(period: "Nov 27", timezone: "Asia/Tokyo", days: [day]) : nil,
-                          message: nil, tabID: tabID)
+                          message: nil, tabID: tabID, documentTimeOrigin: origin)
     }
 
     private func waitUntil(_ condition: () -> Bool, line: UInt = #line) async throws {
@@ -210,8 +210,7 @@ private final class PendingLoginItem: LoginItemService {
         let firstDate = Date(timeIntervalSince1970: 1_700_000_000)
         var clock = firstDate
         let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults, now: { clock })
-        var sample = reading(10)
-        sample.tabID = 42
+        var sample = reading(10, tabID: 42, origin: 1_699_999_999_000.25)
         model.refresh()
         try await waitUntil { chrome.reads.count == 1 }
         chrome.reads.removeFirst().resume(returning: sample)
@@ -232,6 +231,75 @@ private final class PendingLoginItem: LoginItemService {
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.rateRetrieved, Date(timeIntervalSince1970: 1_700_000_000))
         XCTAssertEqual(model.activityRetrieved, Date(timeIntervalSince1970: 1_700_000_000))
+
+        // A single panel may change without a page navigation.
+        clock = firstDate.addingTimeInterval(22)
+        var changedRate = reading(8, tabID: 42, origin: 1_699_999_999_000.25)
+        changedRate.reusedDocument = true
+        model.willOpen()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: changedRate)
+        try await waitUntil { !model.busy }
+        XCTAssertEqual(model.rateRetrieved, Date(timeIntervalSince1970: 1_700_000_022))
+        XCTAssertEqual(model.activityRetrieved, Date(timeIntervalSince1970: 1_700_000_000))
+    }
+
+    func testAChromeReloadGivesUnchangedPanelsTheNewDocumentsRetrievalTime() async throws {
+        // Arrange
+        let chrome = ControlledDashboard()
+        let first = Date(timeIntervalSince1970: 1_700_000_000)
+        var clock = first
+        let store = defaults
+        let model = UsageModel(source: source, chromeSource: chrome, defaults: store, now: { clock })
+        model.refresh()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: reading(10, tabID: 42, origin: 1_699_999_999_000.25))
+        try await waitUntil { !model.busy }
+
+        // Act
+        clock = first.addingTimeInterval(15)
+        var reloaded = reading(10, tabID: 42, origin: 1_700_000_012_000.5)
+        reloaded.reusedDocument = true
+        model.willOpen()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: reloaded)
+        try await waitUntil { !model.busy }
+
+        // Assert
+        XCTAssertEqual(model.rateRetrieved, Date(timeIntervalSince1970: 1_700_000_015))
+        XCTAssertEqual(model.activityRetrieved, Date(timeIntervalSince1970: 1_700_000_015))
+        let saved = try JSONDecoder().decode(SavedUsage.self, from: XCTUnwrap(store.data(forKey: UsageBrowser.chrome.cacheKey)))
+        XCTAssertEqual(saved.tabID, 42)
+        XCTAssertEqual(saved.documentTimeOrigin, 1_700_000_012_000.5)
+    }
+
+    func testAChromeSnapshotFromAnotherTabOrALegacyCacheCannotSupplyCurrentRetrievalDates() async throws {
+        // Arrange a current document and legacy or different-tab records with exactly the same panel values.
+        var sample = reading(10, tabID: 42, origin: 1_699_999_999_000.25)
+        sample.reusedDocument = true
+        let old = Date(timeIntervalSince1970: 1_700_000_000)
+        let now = Date(timeIntervalSince1970: 1_700_000_015)
+        for savedTab: Int? in [nil, 41] {
+            let store = defaults
+            let saved = SavedUsage(account: "fixture-A", organization: "laststance",
+                                  rate: sample.rate, rateRetrieved: old, activity: sample.activity,
+                                  activityRetrieved: old, previousVisitRate: 7,
+                                  tabID: savedTab, documentTimeOrigin: savedTab == nil ? nil : 1_699_999_999_000.25)
+            store.set(try JSONEncoder().encode(saved), forKey: UsageBrowser.chrome.cacheKey)
+            let chrome = ControlledDashboard()
+            let model = UsageModel(source: source, chromeSource: chrome, defaults: store, now: { now })
+
+            // Act
+            model.willOpen()
+            try await waitUntil { chrome.reads.count == 1 }
+            chrome.reads.removeFirst().resume(returning: sample)
+            try await waitUntil { !model.busy }
+
+            // Assert
+            XCTAssertEqual(model.rateRetrieved, Date(timeIntervalSince1970: 1_700_000_015))
+            XCTAssertEqual(model.activityRetrieved, Date(timeIntervalSince1970: 1_700_000_015))
+            XCTAssertEqual(model.previousRate, 7)
+        }
     }
 
     func testSwitchingToChromeKeepsItsOwnReadingAcrossRelaunchAndIgnoresLateAppResults() async throws {

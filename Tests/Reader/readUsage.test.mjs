@@ -31,8 +31,13 @@ const markup = `
 const fixtures = {
   own: {},
   scopeOnly: { scopeOnly: true },
+  zeroDocumentOrigin: { timeOrigin: 0 },
+  missingDocumentOrigin: { timeOrigin: null },
   wrongOrg: { html: markup.replace("laststance avatar", "another-team avatar") },
   displayNameOnly: { html: markup.replace("avatars.githubusercontent.com/u/222", "example.org/face.png") },
+  decorativeImage: { html: markup.replace('<img alt="EX"', '<img alt="" src="http://["><img alt="EX"') },
+  malformedAvatar: { html: markup.replace("https://avatars.githubusercontent.com/u/222", "http://[") },
+  ambiguousAvatar: { html: markup.replace('<img alt="EX"', '<img src="https://avatars.githubusercontent.com/u/333"><img alt="EX"') },
   teamSelected: { html: markup.replace('aria-current="page">Personal Usage', 'aria-current="page">Team Usage') },
   teammate: { url: dashboard + "?view=my&user=teammate" },
   foreignPage: { url: "https://example.org/dashboard/review-capacity" },
@@ -57,11 +62,12 @@ try {
     const fixtures = ${JSON.stringify(fixtures)};
     const original = ${JSON.stringify(markup)};
     const dashboard = ${JSON.stringify(dashboard)};
-    const read = new Function("location", "scopeOnly", "return " + ${JSON.stringify(reader)});
-    const results = {};
+    const read = new Function("location", "scopeOnly", "performance", "return " + ${JSON.stringify(reader)});
+    const results = { documentTimeOrigin: performance.timeOrigin };
     for (const [id, fixture] of Object.entries(fixtures)) {
       document.body.innerHTML = fixture.html || original;
-      results[id] = read(new URL(fixture.url || dashboard), fixture.scopeOnly || false);
+      const timing = "timeOrigin" in fixture ? { timeOrigin: fixture.timeOrigin } : performance;
+      results[id] = read(new URL(fixture.url || dashboard), fixture.scopeOnly || false, timing);
     }
     document.body.textContent = "RESULT=" + btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(results))));
   `;
@@ -101,6 +107,30 @@ test("a legitimate zero rate or empty final day remains visible", () => {
   assert.equal(results.verifiedZero.activity.days.at(-1).within, 0);
 });
 
+test("every verified full, partial and identity-only reading carries the actual document origin time", () => {
+  assert.ok(Number.isFinite(results.documentTimeOrigin) && results.documentTimeOrigin > 0);
+  for (const name of ["own", "noRate", "missingOutcome", "scopeOnly"]) {
+    assert.equal(results[name].state, "ready");
+    assert.equal(results[name].documentTimeOrigin, results.documentTimeOrigin);
+  }
+});
+
+test("a malformed decorative image leaves a single verified GitHub account and its usage readable", () => {
+  assert.equal(results.decorativeImage.state, "ready");
+  assert.equal(results.decorativeImage.account, "github:222");
+  assert.equal(results.decorativeImage.rate.hourly, 10);
+  assert.equal(results.decorativeImage.activity.days.length, 3);
+});
+
+for (const name of ["zeroDocumentOrigin", "missingDocumentOrigin"]) {
+  test(`${name} keeps an unidentified document from publishing usage`, () => {
+    assert.equal(results[name].state, "unavailable");
+    assert.equal(results[name].documentTimeOrigin, undefined);
+    assert.equal(results[name].rate, null);
+    assert.equal(results[name].activity, null);
+  });
+}
+
 test("missing provider observation time leaves the verified rate readable", () => {
   assert.equal(results.unknownObservation.rate.hourly, 10);
   assert.equal(results.unknownObservation.rate.observed, undefined);
@@ -113,7 +143,7 @@ test("visible-dashboard identity checks do not report a rate or chart retrieval"
   assert.equal(results.scopeOnly.activity, null);
 });
 
-for (const name of ["wrongOrg", "displayNameOnly", "teamSelected", "teammate", "foreignPage", "signin"]) {
+for (const name of ["wrongOrg", "displayNameOnly", "malformedAvatar", "ambiguousAvatar", "teamSelected", "teammate", "foreignPage", "signin"]) {
   test(`${name} cannot reveal or replace an authenticated personal reading`, () => {
     assert.equal(results[name].state, name === "signin" ? "signin" : "scope");
     assert.equal(results[name].rate, null);

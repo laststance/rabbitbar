@@ -181,6 +181,18 @@ test("a closed bound tab cannot fall back to the only other profile", () => {
     assert.deepEqual(chrome.events, []);
 });
 
+test("opening a closed binding with an unrelated front tab requests the official URL fallback", () => {
+    // Arrange
+    const chrome = browser([[{ id: 7, url: other }], [{ id: 22 }]]);
+    // Act
+    const open = chrome.run("open", 11);
+    const nextRead = chrome.run("check", 11);
+    // Assert
+    assert.equal(open.state, "chooseTab");
+    assert.equal(nextRead.state, "chooseTab");
+    assert.deepEqual(chrome.events, []);
+});
+
 test("choosing an unrelated front tab cannot select a personal page in a different window", () => {
     // Arrange
     const chrome = browser([[{ id: 11, url: other }], [{ id: 22 }]]);
@@ -223,6 +235,21 @@ test("a recent official document is rechecked in the background without moving t
     assert.equal(result.tabID, 22);
     assert.equal(chrome.windows[0].activeTab.id(), 11);
     assert.deepEqual(chrome.events, ["sample 22"]);
+});
+
+test("unchanged figures keep the same document identifier until the dashboard itself reloads", () => {
+    // Arrange
+    const chrome = browser([[{ id: 11, age: 1000 }]]);
+    // Act
+    const first = chrome.run("check", 11);
+    const refreshed = chrome.run("read", 11);
+    const reopened = chrome.run("check", 11);
+    // Assert
+    assert.equal(first.documentTimeOrigin, 999_000);
+    assert.ok(Number.isFinite(refreshed.documentTimeOrigin) && refreshed.documentTimeOrigin > first.documentTimeOrigin);
+    assert.equal(reopened.documentTimeOrigin, refreshed.documentTimeOrigin);
+    assert.equal(reopened.reusedDocument, true);
+    assert.deepEqual(first.rate, reopened.rate);
 });
 
 for (const age of [60_000, -5000]) {
@@ -301,6 +328,7 @@ test("a same-URL document replacing the sampled account is re-read before publis
     // Assert
     assert.equal(result.account, "replacement-account");
     assert.equal(result.tabID, 11);
+    assert.equal(result.documentTimeOrigin, 1_000_001);
     assert.equal(result.reusedDocument, undefined);
     assert.deepEqual(chrome.events, ["sample 11", "sample 11"]);
 });

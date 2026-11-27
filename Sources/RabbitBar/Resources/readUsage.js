@@ -1,6 +1,9 @@
 (() => {
   const output = { state: "loading", account: "", organization: "", rate: null, activity: null };
-  const result = (state, message) => ({ ...output, state, message });
+  const documentTimeOrigin = performance.timeOrigin;
+  const result = (state, message) => ({
+    ...output, state, message, ...(state === "ready" ? { documentTimeOrigin } : {})
+  });
   const path = "/dashboard/review-capacity";
   const url = new URL(location.href);
   if (url.origin !== "https://app.coderabbit.ai") return result("scope", "Open the official CodeRabbit dashboard.");
@@ -41,10 +44,16 @@
   const avatar = only(elements(profile, "img").map(image => {
     const src = image.currentSrc || image.getAttribute("src");
     if (!src) return null;
-    const imageURL = new URL(src, url);
-    return imageURL.origin === "https://avatars.githubusercontent.com" && imageURL.pathname.match(/^\/u\/(\d+)\/?$/)?.[1];
+    // Ignore a malformed decoration so a separate, valid profile avatar can still identify the account.
+    try {
+      const imageURL = new URL(src, url);
+      return imageURL.origin === "https://avatars.githubusercontent.com" && imageURL.pathname.match(/^\/u\/(\d+)\/?$/)?.[1];
+    } catch { return null; }
   }).filter(Boolean));
   if (!avatar) return result("scope", "Confirm your signed-in GitHub account in CodeRabbit.");
+  if (!Number.isFinite(documentTimeOrigin) || documentTimeOrigin <= 0) {
+    return result("unavailable", "The dashboard document could not be verified. Refresh to try again.");
+  }
   output.account = "github:" + avatar;
   output.organization = "laststance";
   if (typeof scopeOnly !== "undefined" && scopeOnly) return result("ready", "");

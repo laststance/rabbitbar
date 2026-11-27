@@ -30,6 +30,12 @@ private extension PageResult {
               !identity.isEmpty, let organization, organization.lowercased() == "laststance" else { return nil }
         return (identity, organization)
     }
+
+    /// Chrome reports the tab and the sampled document's performance.timeOrigin for each verified reading.
+    var chromeDocument: (tabID: Int, timeOrigin: Double)? {
+        guard let tabID, tabID > 0, let origin = documentTimeOrigin, origin.isFinite, origin > 0 else { return nil }
+        return (tabID, origin)
+    }
 }
 
 enum UsageBrowser: String {
@@ -320,7 +326,12 @@ enum UsageBrowser: String {
         let validRate = result.rate.flatMap { $0.isValid ? $0 : nil }
         let validActivity = result.activity.flatMap { $0.isValid ? $0 : nil }
         let timestamp = now()
-        let sameDocument = same && result.reusedDocument == true
+        let document = browser == .chrome ? result.chromeDocument : nil
+        // The helper may reuse a document that Chrome reloaded after our previous visit.
+        let matchesSavedDocument = document.map {
+            $0.tabID == record?.tabID && $0.timeOrigin == record?.documentTimeOrigin
+        } ?? false
+        let sameDocument = same && result.reusedDocument == true && matchesSavedDocument
         func retrievalDate(_ previous: Date?, unchanged: Bool) -> Date {
             guard sameDocument, unchanged, let previous, (0...60).contains(timestamp.timeIntervalSince(previous)) else {
                 return timestamp
@@ -332,7 +343,8 @@ enum UsageBrowser: String {
         let snapshot = SavedUsage(account: identity, organization: org,
                                   rate: validRate, rateRetrieved: validRate == nil ? nil : rateTime,
                                   activity: validActivity, activityRetrieved: validActivity == nil ? nil : chartTime,
-                                  previousVisitRate: same ? record?.previousVisitRate : nil)
+                                  previousVisitRate: same ? record?.previousVisitRate : nil,
+                                  tabID: document?.tabID, documentTimeOrigin: document?.timeOrigin)
         record = snapshot
         verifiedThisRun = true
         canRecordVisibleRate = validRate != nil

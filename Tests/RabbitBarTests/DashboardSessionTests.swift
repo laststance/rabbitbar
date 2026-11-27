@@ -103,6 +103,30 @@ import XCTest
         XCTAssertEqual(chartOnly?.activity?.days.first?.total, 5)
     }
 
+    func testAReadyVisibleSnapshotCannotRestartUsageWhileANewerScopeSignalIsPending() async throws {
+        // Arrange
+        let session = DashboardSession()
+        var readyCount = 0
+        session.onDashboardReady = { readyCount += 1 }
+        session.observeVisibleResponse(response(403, at: dashboard), isMainFrame: true)
+        session.observeVisibleResponse(response(200, at: dashboard), isMainFrame: true)
+        let ready = reading(rate: rate)
+
+        // Act
+        session.receiveVisibleScope(ready, newerSignalPending: true)
+        XCTAssertEqual(readyCount, 0)
+        let signin = PageResult(state: "signin", account: nil, organization: nil,
+                                rate: nil, activity: nil, message: nil)
+        session.receiveVisibleScope(signin, newerSignalPending: false)
+        let blocked = try await session.read(.check, tabID: nil)
+
+        // Assert
+        XCTAssertEqual(blocked.state, "signin")
+        XCTAssertEqual(readyCount, 0)
+        session.receiveVisibleScope(ready, newerSignalPending: false)
+        XCTAssertEqual(readyCount, 1)
+    }
+
     func testReloadingTheSameURLOrLosingScopeDiscardsThePreviousPartialReading() {
         // Arrange
         var document = DashboardSession.PendingDocumentReading()

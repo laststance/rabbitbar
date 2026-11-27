@@ -209,7 +209,7 @@ struct PopoverView: View {
 }
 
 /// Renders the verified daily buckets and shares one selection across the plot and its text readout.
-private struct DailyActivityView: View {
+struct DailyActivityView: View {
     let activity: ActivityReading
     @State private var selectedDate: String?
     @State private var showsPeriod = false
@@ -281,10 +281,21 @@ private struct DailyActivityView: View {
         return "\(dateName(first.date)) – \(dateName(last.date, includeYear: true)) · \(activity.timezone)"
     }
 
+    /// The chart labels both ends of the interval and spaces intermediate labels across its width.
+    static func dateLabelIndices(dayCount: Int) -> Set<Int> {
+        let maximumLabels = 8
+        guard dayCount > maximumLabels else { return Set(0..<max(0, dayCount)) }
+        let intervals = maximumLabels - 1
+        return Set((0...intervals).map { tick in
+            Int((Double(tick) * Double(dayCount - 1) / Double(intervals)).rounded())
+        })
+    }
+
     private var chart: some View {
         let scale = ceiling
         let buckets = days
         let highlightedDate = selection?.date
+        let dateLabels = Self.dateLabelIndices(dayCount: buckets.count)
         let ticks = Array(Set([0, Int((Double(scale) / 3).rounded()),
                                Int((Double(scale) * 2 / 3).rounded()), scale])).sorted()
         return GeometryReader { geometry in
@@ -292,7 +303,6 @@ private struct DailyActivityView: View {
             let plotHeight = geometry.size.height - 18
             let plotWidth = max(0, geometry.size.width - left)
             let column = plotWidth / CGFloat(max(buckets.count, 1))
-            let labelStride = max(1, Int(ceil(Double(buckets.count) / 8)))
             ZStack(alignment: .topLeading) {
                 ForEach(ticks, id: \.self) { tick in
                     let y = plotHeight * (1 - CGFloat(tick) / CGFloat(scale))
@@ -308,7 +318,7 @@ private struct DailyActivityView: View {
                 .accessibilityHidden(true)
                 ForEach(Array(buckets.enumerated()), id: \.element.date) { index, day in
                     dayColumn(day, selected: day.date == highlightedDate, height: plotHeight, width: column, scale: scale,
-                              showLabel: index % labelStride == 0 || index == buckets.count - 1)
+                              showLabel: dateLabels.contains(index))
                         .offset(x: left + CGFloat(index) * column)
                 }
             }
@@ -333,6 +343,7 @@ private struct DailyActivityView: View {
     private func dayColumn(_ day: UsageDay, selected: Bool, height: CGFloat, width: CGFloat,
                            scale: Int, showLabel: Bool) -> some View {
         let barWidth = min(width, 20, max(2, width * 0.52))
+        let eventLabel = day.total == 1 ? "1 event" : "\(day.total) events"
         return VStack(spacing: 2) {
             ZStack(alignment: .bottom) {
                 RoundedRectangle(cornerRadius: 3)
@@ -354,7 +365,7 @@ private struct DailyActivityView: View {
         .onHover { inside in if inside { selectedDate = day.date } }
         .onTapGesture { selectedDate = day.date; graphFocused = true }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(dateName(day.date, includeYear: true)), \(day.total) events, \(day.within) within limit, \(day.limited) rate limited, \(day.credits) continued with credits")
+        .accessibilityLabel("\(dateName(day.date, includeYear: true)), \(eventLabel), \(day.within) within limit, \(day.limited) rate limited, \(day.credits) continued with credits")
         .accessibilityIdentifier("RabbitBar.day." + day.date)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { selectedDate = day.date }

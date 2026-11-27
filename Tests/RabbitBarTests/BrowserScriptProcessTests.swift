@@ -3,6 +3,58 @@ import XCTest
 @testable import RabbitBar
 
 final class BrowserScriptProcessTests: XCTestCase {
+    func testDeadlineReturnsToRabbitBarWhileItsWorkerIsStillQueued() async {
+        // Arrange
+        let queue = DispatchQueue(label: "RabbitBarTests.paused-deadline")
+        let queued = expectation(description: "Worker submitted")
+        let returned = expectation(description: "Caller returned before the worker could start")
+        queue.suspend()
+        let read = Task {
+            defer { returned.fulfill() }
+            return try await BrowserScriptProcess.run(executable: URL(fileURLWithPath: "/bin/sleep"),
+                                                      arguments: ["30"], timeout: 0.1) { work in
+                queue.async(execute: work)
+                queued.fulfill()
+            }
+        }
+
+        // Act
+        await fulfillment(of: [queued, returned], timeout: 1, enforceOrder: true)
+        queue.resume()
+        let result = await read.result
+
+        // Assert
+        XCTAssertThrowsError(try result.get()) { error in
+            guard case BrowserScriptProcess.Failure.timedOut = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+    }
+
+    func testCancellationReturnsToRabbitBarWhileItsWorkerIsStillQueued() async {
+        // Arrange
+        let queue = DispatchQueue(label: "RabbitBarTests.paused-cancellation")
+        let queued = expectation(description: "Worker submitted")
+        let returned = expectation(description: "Caller returned before the worker could start")
+        queue.suspend()
+        let read = Task {
+            defer { returned.fulfill() }
+            return try await BrowserScriptProcess.run(executable: URL(fileURLWithPath: "/bin/sleep"),
+                                                      arguments: ["30"]) { work in
+                queue.async(execute: work)
+                queued.fulfill()
+            }
+        }
+        await fulfillment(of: [queued], timeout: 1)
+
+        // Act
+        read.cancel()
+        await fulfillment(of: [returned], timeout: 1)
+        queue.resume()
+        let result = await read.result
+
+        // Assert
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+    }
+
     func testAReadCancelledWhileQueuedNeverAttemptsToLaunchChromeAutomation() throws {
         // Arrange
         let cancelled = Pipe()

@@ -41,19 +41,26 @@ function dashboardTabs(windows) {
 
 /** Only the explicit Open Personal Usage action brings Chrome forward or creates a tab. */
 function openDashboard(chrome, windows, matches, bound) {
-    let window = windows[0];
-    if (bound) {
-        window = bound.window;
-        const index = window.tabs.id().findIndex(value => chromeTabID(value) === bound.id);
-        if (index >= 0) window.activeTabIndex = index + 1;
-    } else if (!window) {
+    let window = bound?.window || windows[0];
+    if (!window) {
         window = chrome.Window();
         chrome.windows.push(window);
         window.activeTab.url = personalPage;
     } else if (!matches.length) {
         window.tabs.push(chrome.Tab({ url: personalPage }));
+    } else {
+        if (bound) {
+            const index = window.tabs.id().findIndex(value => chromeTabID(value) === bound.id);
+            if (index < 0) return notice("chooseTab", chooseMessage);
+            window.activeTabIndex = index + 1;
+        }
+        const activeID = chromeTabID(window.activeTab.id());
+        const target = bound || matches.find(item => item.id === activeID);
+        // The native caller opens the official URL when the existing selection cannot be verified.
+        if (!target || target.id !== activeID || !personalURLs.includes(target.tab.url())) {
+            return notice("chooseTab", chooseMessage);
+        }
     }
-    // If the candidates are ambiguous, Chrome opens with the user's original tab selection.
     window.index = 1;
     chrome.activate();
     return "opened";
@@ -101,6 +108,7 @@ function readTab(source, reader, action) {
     const readPage = `(lastReloaded => {
         if (!(${allowedInPage})) return '';
         const documentTime = performance.timeOrigin;
+        if (!Number.isFinite(documentTime) || documentTime <= 0) return '';
         const age = Date.now() - documentTime;
         const initial = documentTime === ${before};
         const recentInitial = ${reuse} && initial && age >= 0 && age < 60000;
@@ -142,6 +150,7 @@ function readTab(source, reader, action) {
                 const settled = sample.state !== "loading" && Date.now() - stableSince >= 4500;
                 if (complete || settled) {
                     if (sample.state === "ready") {
+                        sample.documentTimeOrigin = documentTime;
                         sample.tabID = id;
                         if (reuse && documentTime === before) sample.reusedDocument = true;
                     }
