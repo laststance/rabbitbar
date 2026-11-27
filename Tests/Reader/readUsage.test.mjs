@@ -44,6 +44,10 @@ const fixtures = {
   malformedPersonalHref: { html: markup.replace(ownHref, 'href="https://["') },
   emptyPersonalHref: { html: markup.replace(ownHref, 'href=""') },
   relativePersonalHref: { html: markup.replace(ownHref, 'href="?view=my"') },
+  slashedRelativePersonalHref: { url: dashboard + "/?view=my", html: markup.replace(ownHref, 'href="?view=my"') },
+  slashedAbsolutePersonalHref: { url: dashboard + "/?view=my", html: markup.replace(ownHref, 'href="' + dashboard + '/?view=my"') },
+  slashedForeignPersonalHref: { html: markup.replace(ownHref, 'href="https://example.org/dashboard/review-capacity/?view=my"') },
+  slashedTeammateHref: { html: markup.replace(ownHref, 'href="' + dashboard + '/?view=my&amp;user=123"') },
   teammate: { url: dashboard + "?view=my&user=teammate" },
   foreignPage: { url: "https://example.org/dashboard/review-capacity" },
   signin: { url: "https://app.coderabbit.ai/login", html: "<h1>Sign in</h1>" },
@@ -74,6 +78,7 @@ try {
     const read = new Function("location", "scopeOnly", "performance", "return " + ${JSON.stringify(reader)});
     const results = { documentTimeOrigin: performance.timeOrigin };
     for (const [id, fixture] of Object.entries(fixtures)) {
+      document.querySelector("base").href = fixture.url || dashboard;
       document.body.innerHTML = fixture.html || original;
       const timing = "timeOrigin" in fixture ? { timeOrigin: fixture.timeOrigin } : performance;
       results[id] = read(new URL(fixture.url || dashboard), fixture.scopeOnly || false, timing);
@@ -165,7 +170,15 @@ test("a relative Personal Usage link that resolves to the canonical address veri
   assert.equal(results.relativePersonalHref.rate.hourly, 10);
 });
 
-for (const name of ["wrongOrg", "displayNameOnly", "malformedAvatar", "ambiguousAvatar", "teamSelected",
+for (const name of ["slashedRelativePersonalHref", "slashedAbsolutePersonalHref"]) {
+  test(name + " on the official Personal Usage route keeps the signed-in owner's figures visible", () => {
+    assert.equal(results[name].state, "ready");
+    assert.equal(results[name].account, "github:222");
+    assert.equal(results[name].rate.hourly, 10);
+  });
+}
+
+for (const name of ["slashedForeignPersonalHref", "slashedTeammateHref", "wrongOrg", "displayNameOnly", "malformedAvatar", "ambiguousAvatar", "teamSelected",
   "missingPersonalHref", "malformedPersonalHref", "emptyPersonalHref", "teammate", "foreignPage", "signin"]) {
   test(`${name} cannot reveal or replace an authenticated personal reading`, () => {
     assert.equal(results[name].state, name === "signin" ? "signin" : "scope");

@@ -4,7 +4,7 @@ ObjC.import("Foundation");
 const usagePage = "https://app.coderabbit.ai/dashboard/review-capacity";
 const personalPage = usagePage + "?view=my";
 const personalURLs = [personalPage, usagePage, usagePage + "/", usagePage + "/?view=my"];
-const signInURLPattern = /^https:\/\/(?:app\.coderabbit\.ai\/(?:login|sign-?in|auth)|github\.com\/(?:login|session))(?:[/?#]|$)/i;
+const signInURLPattern = /^https:\/\/(?:app\.coderabbit\.ai\/(?:login|sign-?in|auth)|github\.com\/(?:login|sessions?))(?:[/?#]|$)/i;
 const chooseMessage = "Select the Personal Usage tab you want in Chrome, then choose Use Current Chrome Tab in RabbitBar.";
 const openMessage = "Open Personal Usage in your signed-in Chrome profile, leave its tab open, then reopen the rabbit.";
 const javascriptMessage = "Check View → Developer → Allow JavaScript from Apple Events in Google Chrome, then refresh.";
@@ -145,7 +145,10 @@ function readTab(source, reader, action) {
     const deadline = Date.now() + 24000;
     let previous;
     let stableSince = 0;
-    do {
+    // At the deadline sample the current tab once more. A previous partial can belong to an older document.
+    let finalPoll = false;
+    while (!finalPoll) {
+        finalPoll = Date.now() >= deadline;
         if (chromeTabID(tab.id()) !== id) return notice("chooseTab", chooseMessage);
         const url = tab.url();
         const redirect = redirected(url);
@@ -161,7 +164,7 @@ function readTab(source, reader, action) {
                 const readDocumentTime = "location.href === " + JSON.stringify(url) + " ? String(performance.timeOrigin) : ''";
                 if (Number(tab.execute({ javascript: readDocumentTime })) !== documentTime) {
                     previous = undefined;
-                    delay(0.35);
+                    if (!finalPoll) delay(0.35);
                     continue;
                 }
                 const signature = [documentTime, sample.state, sample.account, sample.organization, !!sample.rate, !!sample.activity].join("|");
@@ -169,7 +172,8 @@ function readTab(source, reader, action) {
                 if (sample.state === "signin") return JSON.stringify(sample);
                 const complete = sample.state === "ready" && sample.rate && sample.activity;
                 const settled = sample.state !== "loading" && Date.now() - stableSince >= 4500;
-                if (complete || settled) {
+                const verifiedPartial = finalPoll && sample.state === "ready" && (sample.rate || sample.activity);
+                if (complete || settled || verifiedPartial) {
                     if (sample.state === "ready") {
                         sample.documentTimeOrigin = documentTime;
                         sample.tabID = id;
@@ -179,8 +183,8 @@ function readTab(source, reader, action) {
                 }
             }
         }
-        delay(0.35);
-    } while (Date.now() < deadline);
+        if (!finalPoll) delay(0.35);
+    }
     return notice("unavailable", "The dashboard didn’t finish loading. Open Personal Usage in Chrome and refresh.");
 }
 

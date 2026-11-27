@@ -510,3 +510,48 @@ test("only Open Personal Usage switches Chrome to the bound background tab", () 
     assert.equal(result, "opened");
     assert.deepEqual(chrome.events, ["select 22", "front 1 1", "activate"]);
 });
+
+test("Chrome publishes the verified refill rate that appears just before its final chart poll", () => {
+    // Arrange: the dashboard does not expose a rate until the last three seconds.
+    const loading = { state: "loading", rate: null, activity: null };
+    const rateOnly = { state: "ready", rate: { hourly: 7 }, activity: null };
+    const dashboard = browser([[{ id: 11, readings: [...Array(60).fill(loading), rateOnly] }]]);
+
+    // Act
+    const result = dashboard.run("check");
+
+    // Assert
+    assert.equal(result.state, "ready");
+    assert.equal(result.rate.hourly, 7);
+    assert.equal(result.activity, null);
+    assert.equal(result.tabID, 11);
+});
+
+test("Chrome withholds an earlier partial when the dashboard loses its identity at the deadline", () => {
+    // Arrange: the previously identified page no longer yields personal data on the terminal poll.
+    const loading = { state: "loading", rate: null, activity: null };
+    const rateOnly = { state: "ready", rate: { hourly: 7 }, activity: null };
+    const dashboard = browser([[{ id: 12, readings: [...Array(60).fill(loading), ...Array(6).fill(rateOnly), loading] }]]);
+
+    // Act
+    const result = dashboard.run("check");
+
+    // Assert
+    assert.equal(result.state, "unavailable");
+    assert.equal(result.rate, undefined);
+});
+
+
+test("Chrome can return to the selected GitHub two-factor sign-in tab", () => {
+    // Arrange
+    const dashboard = browser([[{ id: 23, url: "https://github.com/sessions/two-factor/app" }]]);
+
+    // Act
+    const check = dashboard.run("check", 23);
+    const open = dashboard.run("open", 23);
+
+    // Assert
+    assert.equal(check.state, "signin");
+    assert.equal(open, "opened");
+    assert.equal(dashboard.events.includes("activate"), true);
+});

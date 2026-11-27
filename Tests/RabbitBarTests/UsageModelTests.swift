@@ -8,7 +8,8 @@ import XCTest
     var onIdentityInvalidated: (() -> Void)?
     var reads: [CheckedContinuation<PageResult, Error>] = []
     var requests: [(DashboardRead, Int?)] = []
-    func openDashboard(tabID: Int?) async -> DashboardOpen { .opened }
+    var open: (Int?) async -> DashboardOpen = { _ in .opened }
+    func openDashboard(tabID: Int?) async -> DashboardOpen { await open(tabID) }
     func read(_ intent: DashboardRead, tabID: Int?) async throws -> PageResult {
         requests.append((intent, tabID))
         return try await withCheckedThrowingContinuation { reads.append($0) }
@@ -143,6 +144,51 @@ private final class ControlledLoginItem: LoginItemService {
         // Assert
         XCTAssertEqual(model.previousRate, 10)
         XCTAssertEqual(model.rate?.hourly, 8)
+    }
+
+    func testALateChromeTabChoiceFromThePreviousVisitKeepsTheNewVisitsVerifiedUsageVisible() async throws {
+        // Arrange
+        let chrome = ControlledDashboard()
+        var pendingOpen: CheckedContinuation<DashboardOpen, Never>?
+        chrome.open = { tab in
+            XCTAssertEqual(tab, 42)
+            return await withCheckedContinuation { pendingOpen = $0 }
+        }
+        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        model.willOpen()
+        model.didShow()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: reading(10, tabID: 42))
+        try await waitUntil { !model.busy }
+        let firstOpen = model.openDashboard()
+        try await waitUntil { pendingOpen != nil }
+
+        // Act: reopen on the same confirmed tab before Chrome finishes the first Open.
+        model.willClose()
+        model.didClose()
+        model.willOpen()
+        model.didShow()
+        try await waitUntil { chrome.reads.count == 1 }
+        XCTAssertEqual(chrome.requests.last?.1, 42)
+        chrome.reads.removeFirst().resume(returning: reading(7, tabID: 42))
+        try await waitUntil { !model.busy }
+        try XCTUnwrap(pendingOpen).resume(returning: .chooseTab("Previous visit"))
+        pendingOpen = nil
+        await firstOpen.value
+
+        // Assert
+        XCTAssertEqual(model.rate?.hourly, 7)
+        XCTAssertFalse(model.needsChromeTab)
+        XCTAssertEqual(model.status, "")
+
+        // A choice from this visit still reaches the popover.
+        let currentOpen = model.openDashboard()
+        try await waitUntil { pendingOpen != nil }
+        try XCTUnwrap(pendingOpen).resume(returning: .chooseTab("Choose the current tab"))
+        await currentOpen.value
+        XCTAssertTrue(model.needsChromeTab)
+        XCTAssertNil(model.rate)
+        XCTAssertEqual(model.status, "Choose the current tab")
     }
 
     func testAccountChangeHidesBothPanelsAndAnOldResponseCannotRestoreThem() async throws {

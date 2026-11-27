@@ -28,6 +28,128 @@ import XCTest
                           message: "fixture private page text", tabID: 517)
     }
 
+    /// Seeds an isolated App Window cache and launches a new model at a fixed time.
+    private func relaunch(rateTime: TimeInterval?, chartTime: TimeInterval?, source: FixtureUsageSource,
+                          now: @escaping () -> Date = { Date(timeIntervalSince1970: 300) }) throws -> UsageModel {
+        let suite = "RabbitBarPanelDates-" + UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let sample = reading(7)
+        let saved = SavedUsage(account: "fixture-private-handle", organization: "laststance", rate: sample.rate,
+            rateRetrieved: rateTime.map(Date.init(timeIntervalSince1970:)), activity: sample.activity,
+            activityRetrieved: chartTime.map(Date.init(timeIntervalSince1970:)), previousVisitRate: 6)
+        store.set(try JSONEncoder().encode(saved), forKey: UsageBrowser.app.cacheKey)
+        return UsageModel(source: source, defaults: store, now: now)
+    }
+
+    func testOfflineRelaunchKeepsDatedActivityWhenTheRateDateIsMissingOrInTheFuture() async throws {
+        // Arrange
+        for invalidRateTime: TimeInterval? in [nil, 301] {
+            let source = FixtureUsageSource(.failure(DashboardError.transport("Dashboard offline")))
+            let model = try relaunch(rateTime: invalidRateTime, chartTime: 100, source: source)
+
+            // Act
+            model.willOpen()
+            XCTAssertNil(model.activity)
+            await model.refresh().value
+
+            // Assert
+            XCTAssertNil(model.rate)
+            XCTAssertNil(model.rateRetrieved)
+            XCTAssertEqual(model.activity?.days.first?.within, 2)
+            XCTAssertEqual(model.activityRetrieved, Date(timeIntervalSince1970: 100))
+            XCTAssertEqual(model.status, "Offline · Showing the last saved reading. Refresh to retry.")
+            XCTAssertNil(model.previousRate)
+
+            // The separately saved rate from a previous visit still supports the next verified comparison.
+            source.result = .success(reading(4))
+            await model.refresh().value
+            XCTAssertEqual(model.previousRate, 6)
+        }
+    }
+
+    func testOfflineRelaunchKeepsDatedRateWhenTheActivityDateIsMissingOrInTheFuture() async throws {
+        // Arrange
+        for invalidChartTime: TimeInterval? in [nil, 301] {
+            let source = FixtureUsageSource(.failure(DashboardError.transport("Dashboard offline")))
+            let model = try relaunch(rateTime: 300, chartTime: invalidChartTime, source: source)
+
+            // Act
+            model.willOpen()
+            XCTAssertNil(model.rate)
+            await model.refresh().value
+
+            // Assert
+            XCTAssertEqual(model.rate?.hourly, 7)
+            XCTAssertEqual(model.rateRetrieved, Date(timeIntervalSince1970: 300))
+            XCTAssertNil(model.activity)
+            XCTAssertNil(model.activityRetrieved)
+            XCTAssertEqual(model.status, "Offline · Showing the last saved reading. Refresh to retry.")
+        }
+    }
+
+    func testColdOfflineReadWithBothDatesInvalidKeepsSavedValuesAndIdentityPrivate() async throws {
+        // Arrange
+        for (rateTime, chartTime): (TimeInterval?, TimeInterval?) in [(nil, nil), (301, nil), (301, 302)] {
+            let source = FixtureUsageSource(.failure(DashboardError.transport("Dashboard offline")))
+            let model = try relaunch(rateTime: rateTime, chartTime: chartTime, source: source)
+
+            // Act
+            model.willOpen()
+            XCTAssertNil(model.account)
+            await model.refresh().value
+
+            // Assert
+            XCTAssertNil(model.account)
+            XCTAssertNil(model.organization)
+            XCTAssertNil(model.rate)
+            XCTAssertNil(model.rateRetrieved)
+            XCTAssertNil(model.activity)
+            XCTAssertNil(model.activityRetrieved)
+            XCTAssertNil(model.previousRate)
+            XCTAssertEqual(model.status, "Dashboard offline")
+        }
+    }
+
+    func testOfflineReadRechecksEachSavedDateWhenTheClockMovesBackAfterLaunch() async throws {
+        // Arrange
+        var clock = Date(timeIntervalSince1970: 300)
+        let source = FixtureUsageSource(.failure(DashboardError.transport("Dashboard offline")))
+        let model = try relaunch(rateTime: 300, chartTime: 100, source: source, now: { clock })
+
+        // Act
+        clock = Date(timeIntervalSince1970: 200)
+        await model.refresh().value
+
+        // Assert
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.rateRetrieved)
+        XCTAssertEqual(model.activity?.days.first?.within, 2)
+        XCTAssertEqual(model.activityRetrieved, Date(timeIntervalSince1970: 100))
+    }
+
+    func testSignInOrPrivateScopeRevokesEvenTheIndependentlyDatedSavedPanel() async throws {
+        // Arrange
+        for state in ["signin", "scope"] {
+            let source = FixtureUsageSource(.success(PageResult(state: state, account: nil, organization: nil,
+                rate: nil, activity: nil, message: nil)))
+            let model = try relaunch(rateTime: nil, chartTime: 100, source: source)
+
+            // Act
+            model.willOpen()
+            await model.refresh().value
+            source.result = .failure(DashboardError.transport("Dashboard offline"))
+            await model.refresh().value
+
+            // Assert
+            XCTAssertNil(model.account)
+            XCTAssertNil(model.activity)
+            XCTAssertNil(model.activityRetrieved)
+            XCTAssertNil(model.rate)
+            XCTAssertEqual(model.status, "Dashboard offline")
+        }
+    }
+
     func testFailedPreferenceWriteKeepsLiveUsageAndRejectsTheOlderDeltaAfterRelaunch() async throws {
         // Arrange an existing installed-format cache and a nonzero comparison from an earlier visit.
         let files = FileManager.default

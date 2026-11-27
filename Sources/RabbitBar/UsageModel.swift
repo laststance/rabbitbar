@@ -29,6 +29,20 @@ protocol LoginItemService {
 
 extension SMAppService: LoginItemService {}
 
+private extension SavedUsage {
+    /// Cache restoration and offline display require each panel's retrieval date to be at or before the current time.
+    mutating func discardPanelsWithoutValidDates(asOf time: Date) {
+        if rate == nil || rateRetrieved.map({ $0 <= time }) != true {
+            rate = nil
+            rateRetrieved = nil
+        }
+        if activity == nil || activityRetrieved.map({ $0 <= time }) != true {
+            activity = nil
+            activityRetrieved = nil
+        }
+    }
+}
+
 private extension PageResult {
     /// Both displaying a reading and binding a Chrome tab require the same verified personal scope.
     var verifiedIdentity: (account: String, organization: String)? {
@@ -164,10 +178,10 @@ struct UsageReadDiagnostic {
         record = nil
         cacheFailure = nil
         if let data = cache.data(for: browser),
-           let saved = try? JSONDecoder().decode(SavedUsage.self, from: data),
-           !saved.account.isEmpty, saved.organization.lowercased() == "laststance",
-           saved.rate?.isValid != false, saved.activity?.isValid != false {
-            record = saved
+           var saved = try? JSONDecoder().decode(SavedUsage.self, from: data),
+           !saved.account.isEmpty, saved.organization.lowercased() == "laststance" {
+            saved.discardPanelsWithoutValidDates(asOf: now())
+            if saved.rate?.isValid != false, saved.activity?.isValid != false { record = saved }
         }
         source.onDashboardReady = { [weak self] in self?.checkAfterSignIn() }
     }
@@ -323,11 +337,12 @@ struct UsageReadDiagnostic {
         let request = UUID()
         latestOpen = request
         let owner = generation
+        let visit = visitID
         let tab = browser == .chrome ? boundChromeTab : nil
         return Task { [weak self, source] in
             let result = await source.openDashboard(tabID: tab)
             guard let self, case .chooseTab(let message) = result, latestOpen == request,
-                  generation == owner, browser == .chrome, boundChromeTab == tab else { return }
+                  generation == owner, visitID == visit, browser == .chrome, boundChromeTab == tab else { return }
             // A reading already in flight for that missing or ambiguous tab can no longer restore its figures.
             generation += 1
             task?.cancel()
@@ -484,8 +499,13 @@ struct UsageReadDiagnostic {
     }
 
     private func showOffline(_ reason: String) {
-        // Only a confirmed transport outage may present an explicitly dated record across launches.
-        if let record { show(record) }
+        // The system clock may have moved back since this snapshot was restored or read.
+        record?.discardPanelsWithoutValidDates(asOf: now())
+        if let record, record.rate != nil || record.activity != nil {
+            show(record)
+        } else {
+            clearPresentation()
+        }
         canRecordVisibleRate = false
         previousRate = nil
         needsSignIn = false
