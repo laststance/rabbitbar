@@ -14,32 +14,45 @@ function browser(profiles) {
     const events = [];
     const windows = profiles.map((entries, windowIndex) => {
         let selected = 0;
-        const tabs = entries.map(({ id, url = personal, age = 1000, afterSample, error }) => {
+        const tabs = entries.map(({ id, url = personal, age = 1000, afterPreflight, afterSample, replaceAfterSample, error }) => {
             let address = url;
             let timeOrigin = now - age;
             let newDocumentPending = false;
+            let account = "fixture-" + id;
+            let executions = 0;
+            let sampled = false;
+            function reload() {
+                events.push("reload " + id);
+                newDocumentPending = true;
+            }
             const tab = {
                 id: () => id,
                 url: () => address,
                 loading: () => false,
-                reload() {
-                    events.push("reload " + id);
-                    newDocumentPending = true;
-                },
+                reload,
                 execute({ javascript }) {
                     if (error) throw error;
+                    const pendingBeforeScript = newDocumentPending;
                     const value = vm.runInNewContext(javascript, {
-                        location: { href: address },
+                        location: { href: address, reload },
                         performance: { timeOrigin },
                         fixtureReading() {
+                            const sampleAccount = account;
                             events.push("sample " + id);
                             if (afterSample) address = afterSample;
-                            return { state: "ready", account: "fixture-" + id, organization: "laststance",
+                            if (replaceAfterSample && !sampled) {
+                                account = replaceAfterSample;
+                                timeOrigin = ++now;
+                            }
+                            sampled = true;
+                            return { state: "ready", account: sampleAccount, organization: "laststance",
                                 rate: { hourly: 10 }, activity: { days: [] } };
                         },
                     });
+                    // Another navigation can commit between the first document check and the refresh request.
+                    if (++executions === 1 && afterPreflight) { address = afterPreflight; timeOrigin = ++now; }
                     // Chrome may still expose the old document on the first evaluation following reload.
-                    if (newDocumentPending) { timeOrigin = ++now; newDocumentPending = false; }
+                    if (pendingBeforeScript) { timeOrigin = ++now; newDocumentPending = false; }
                     return value;
                 },
             };
@@ -105,6 +118,41 @@ test("explicit selection binds the active tab, and window reordering cannot swit
     assert.equal(refreshed.tabID, 11);
     assert.equal(refreshed.reusedDocument, undefined);
     assert.deepEqual(chrome.events, ["reload 11", "sample 11", "reload 11", "sample 11"]);
+});
+
+test("Chrome's text tab IDs round-trip through a numeric pick and a bound read after window reordering", () => {
+    // Arrange
+    const chrome = browser([[{ id: "15324" }], [{ id: "22987" }]]);
+    // Act
+    const chosen = chrome.run("pick");
+    chrome.windows.reverse();
+    const refreshed = chrome.run("read", chosen.tabID);
+    // Assert
+    assert.equal(chosen.tabID, 15324);
+    assert.equal(refreshed.tabID, 15324);
+    assert.equal(refreshed.account, "fixture-15324");
+    assert.deepEqual(chrome.events, ["reload 15324", "sample 15324", "reload 15324", "sample 15324"]);
+});
+
+test("Open Personal Usage selects a bound string-ID tab instead of its window's active tab", () => {
+    // Arrange
+    const chrome = browser([[{ id: "7" }], [{ id: "21", url: other }, { id: "32" }]]);
+    // Act
+    const result = chrome.run("open", 32);
+    // Assert
+    assert.equal(result, "opened");
+    assert.deepEqual(chrome.events, ["select 32", "front 1 1", "activate"]);
+});
+
+test("a tab ID larger than the safe integer range cannot be published or silently ignored", () => {
+    // Arrange
+    const chrome = browser([[{ id: "9007199254740993" }, { id: "32" }]]);
+    // Act
+    const result = chrome.run("check");
+    // Assert
+    assert.equal(result.state, "unavailable");
+    assert.equal(result.tabID, undefined);
+    assert.deepEqual(chrome.events, []);
 });
 
 test("a closed bound tab cannot fall back to the only other profile", () => {
@@ -173,6 +221,38 @@ test("leaving the official page while the sample is being read discards its figu
     assert.equal(result.state, "chooseTab");
     assert.equal(result.rate, undefined);
     assert.deepEqual(chrome.events, ["sample 11"]);
+});
+
+test("refresh does not reload or read an unrelated page opened after the first document check", () => {
+    // Arrange
+    const chrome = browser([[{ id: 11, afterPreflight: other }]]);
+    // Act
+    const result = chrome.run("read", 11);
+    // Assert
+    assert.equal(result.state, "chooseTab");
+    assert.deepEqual(chrome.events, []);
+});
+
+test("a newer official document already loaded by Chrome is sampled without another reload", () => {
+    // Arrange
+    const chrome = browser([[{ id: 11, afterPreflight: personal }]]);
+    // Act
+    const result = chrome.run("read", 11);
+    // Assert
+    assert.equal(result.tabID, 11);
+    assert.deepEqual(chrome.events, ["sample 11"]);
+});
+
+test("a same-URL document replacing the sampled account is re-read before publishing its figures", () => {
+    // Arrange
+    const chrome = browser([[{ id: 11, replaceAfterSample: "replacement-account" }]]);
+    // Act
+    const result = chrome.run("check", 11);
+    // Assert
+    assert.equal(result.account, "replacement-account");
+    assert.equal(result.tabID, 11);
+    assert.equal(result.reusedDocument, undefined);
+    assert.deepEqual(chrome.events, ["sample 11", "sample 11"]);
 });
 
 test("disabled Chrome JavaScript and denied macOS Automation name their distinct settings", () => {

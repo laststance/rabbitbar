@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 
 /// Reads a fresh Personal Usage page inside the user's existing Chrome profile.
 /// Browser extensions, including the passkey provider, stay in charge of sign-in.
@@ -8,6 +9,7 @@ import AppKit
 
     private static let browserID = "com.google.Chrome"
     private static let dashboard = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!
+    private static let logger = Logger(subsystem: "io.laststance.RabbitBar", category: "Chrome")
     private let scripts: Bundle
 
     init() {
@@ -18,9 +20,12 @@ import AppKit
     func read(_ intent: DashboardRead, tabID: Int?) async throws -> PageResult {
         let data = try await invoke(intent.rawValue, tabID: tabID)
         guard let sample = try? JSONDecoder().decode(PageResult.self, from: data) else {
+            Self.logger.notice("The Chrome helper returned an unreadable result.")
             throw DashboardError.unavailable("Couldn’t read Personal Usage in Chrome. Open the dashboard and refresh.")
         }
         if sample.state == "unavailable" || sample.state == "loading" {
+            // Only locally defined recovery instructions are logged. Account and usage fields stay private.
+            Self.logger.notice("Chrome reading unavailable: \(sample.message ?? "loading", privacy: .private)")
             throw DashboardError.unavailable(sample.message ?? "Personal Usage is unavailable in Chrome.")
         }
         if sample.state == "ready", (sample.tabID ?? 0) <= 0 {
@@ -54,8 +59,10 @@ import AppKit
                 arguments: ["-l", "JavaScript", script.path, action, reader.path, String(tabID ?? 0)])
         } catch is CancellationError { throw CancellationError() }
         catch BrowserScriptProcess.Failure.timedOut {
+            Self.logger.notice("The Chrome helper exceeded its deadline.")
             throw DashboardError.unavailable("Google Chrome took too long to respond. Open Personal Usage and refresh.")
         } catch {
+            Self.logger.notice("The Chrome helper exited without a reading.")
             throw DashboardError.unavailable("Check Google Chrome access in System Settings → Privacy & Security → Automation.")
         }
     }

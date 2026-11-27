@@ -29,10 +29,12 @@ enum BrowserScriptProcess {
         }
     }
 
-    private static func collect(_ executable: URL, _ arguments: [String], deadline: TimeInterval,
-                                cancellation: Pipe) throws -> Data {
+    /// Executes a queued read after its worker starts. Its original deadline and cancellation signal travel with it.
+    static func collect(_ executable: URL, _ arguments: [String], deadline: TimeInterval,
+                        cancellation: Pipe) throws -> Data {
         let output = Pipe()
-        let pid = try launch(executable, arguments, stdout: output.fileHandleForWriting.fileDescriptor)
+        let pid = try launch(executable, arguments, stdout: output.fileHandleForWriting.fileDescriptor,
+                             deadline: deadline, cancellationFD: cancellation.fileHandleForReading.fileDescriptor)
         try? output.fileHandleForWriting.close()
         var reaped = false
         defer {
@@ -94,7 +96,8 @@ enum BrowserScriptProcess {
     }
 
     /// Starts the specified executable with a private output pipe, closed-over descriptors excluded.
-    private static func launch(_ executable: URL, _ arguments: [String], stdout: Int32) throws -> pid_t {
+    private static func launch(_ executable: URL, _ arguments: [String], stdout: Int32,
+                               deadline: TimeInterval, cancellationFD: Int32) throws -> pid_t {
         var actions: posix_spawn_file_actions_t?
         guard posix_spawn_file_actions_init(&actions) == 0 else { throw Failure.failed }
         defer { posix_spawn_file_actions_destroy(&actions) }
@@ -113,6 +116,14 @@ enum BrowserScriptProcess {
         guard !argv.contains(where: { $0 == nil }) else { throw Failure.failed }
         argv.append(nil)
         var pid: pid_t = 0
+        // A queued read can expire or be cancelled before its worker runs. Check at the spawn boundary.
+        var signal = pollfd(fd: cancellationFD, events: Int16(POLLIN), revents: 0)
+        while poll(&signal, 1, 0) < 0 {
+            guard errno == EINTR else { throw Failure.failed }
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw Failure.timedOut }
+        }
+        guard signal.revents == 0 else { throw CancellationError() }
+        guard ProcessInfo.processInfo.systemUptime < deadline else { throw Failure.timedOut }
         let result = posix_spawn(&pid, executable.path, &actions, &attributes, &argv, environ)
         guard result == 0 else { throw Failure.failed }
         return pid

@@ -3,6 +3,35 @@ import XCTest
 @testable import RabbitBar
 
 final class BrowserScriptProcessTests: XCTestCase {
+    func testAReadCancelledWhileQueuedNeverAttemptsToLaunchChromeAutomation() throws {
+        // Arrange
+        let cancelled = Pipe()
+        try cancelled.fileHandleForWriting.close()
+        let deadline = ProcessInfo.processInfo.systemUptime + 30
+        // Any attempted spawn of this missing executable would report Failure.failed.
+        let executable = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+
+        // Act
+        let result = Result { try BrowserScriptProcess.collect(executable, [], deadline: deadline, cancellation: cancelled) }
+
+        // Assert
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "Unexpected error: \($0)") }
+    }
+
+    func testAReadThatExpiresInTheQueueNeverAttemptsToLaunchChromeAutomation() {
+        // Arrange
+        let deadline = ProcessInfo.processInfo.systemUptime - 1
+        let executable = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+
+        // Act
+        let result = Result { try BrowserScriptProcess.collect(executable, [], deadline: deadline, cancellation: Pipe()) }
+
+        // Assert
+        XCTAssertThrowsError(try result.get()) { error in
+            guard case BrowserScriptProcess.Failure.timedOut = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+    }
+
     func testCompletedHelperDeliversAllOutputLargerThanAPipeBuffer() async throws {
         // Arrange
         let executable = URL(fileURLWithPath: "/usr/bin/head")

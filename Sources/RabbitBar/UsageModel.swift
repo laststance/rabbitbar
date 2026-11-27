@@ -14,6 +14,24 @@ enum DashboardRead: String {
     func openDashboard(tabID: Int?)
 }
 
+/// The settings switch reads registration and changes it only after an explicit user action.
+protocol LoginItemService {
+    var status: SMAppService.Status { get }
+    func register() throws
+    func unregister() throws
+}
+
+extension SMAppService: LoginItemService {}
+
+private extension PageResult {
+    /// Both displaying a reading and binding a Chrome tab require the same verified personal scope.
+    var verifiedIdentity: (account: String, organization: String)? {
+        guard state == "ready", let identity = account?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !identity.isEmpty, let organization, organization.lowercased() == "laststance" else { return nil }
+        return (identity, organization)
+    }
+}
+
 enum UsageBrowser: String {
     case chrome, app
 
@@ -49,6 +67,7 @@ enum UsageBrowser: String {
     private var source: UsageSource { browser == .chrome ? chromeSource ?? nativeSource : nativeSource }
     private let defaults: UserDefaults
     private let now: () -> Date
+    private let loginItem: LoginItemService
     private static let preference = "personal-usage-browser"
     private var record: SavedUsage?
     private var generation = 0
@@ -63,15 +82,20 @@ enum UsageBrowser: String {
     private static let chromeOwnerKey = "confirmed-chrome-personal-owner"
 
     init(source: UsageSource, chromeSource: UsageSource? = nil,
-         defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init) {
+         defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init,
+         loginItem: LoginItemService = SMAppService.mainApp) {
         nativeSource = source
         self.chromeSource = chromeSource
         self.defaults = defaults
         self.now = now
+        self.loginItem = loginItem
         // Preserve a working app-owned session on upgrade. New installations use the passkey-capable browser.
         let stored = defaults.string(forKey: Self.preference).flatMap(UsageBrowser.init(rawValue:))
         let firstBrowser: UsageBrowser = defaults.data(forKey: UsageBrowser.app.cacheKey) == nil ? .chrome : .app
         browser = chromeSource == nil ? .app : stored ?? firstBrowser
+        // An open browser window can sign out even while its usage is not on screen.
+        source.onIdentityInvalidated = { [weak self] in self?.invalidateSession(for: .app) }
+        chromeSource?.onIdentityInvalidated = { [weak self] in self?.invalidateSession(for: .chrome) }
         attachSource()
     }
 
@@ -84,14 +108,12 @@ enum UsageBrowser: String {
             record = saved
         }
         source.onDashboardReady = { [weak self] in self?.checkAfterSignIn() }
-        source.onIdentityInvalidated = { [weak self] in self?.invalidateSession() }
     }
 
     /// Switching profiles or browser stores must never publish a result left in flight by the old source.
     func chooseBrowser(_ choice: UsageBrowser) {
         guard choice != browser, choice == .app || canChooseBrowser else { return }
         source.onDashboardReady = nil
-        source.onIdentityInvalidated = nil
         generation += 1
         task?.cancel()
         task = nil
@@ -148,8 +170,8 @@ enum UsageBrowser: String {
         displayedRate = nil
     }
 
-    /// Coalesces popover-open, sign-in completion and manual refresh while one source load is active.
-    func refresh() { load(.read) }
+    /// Coalesces refresh requests. Await the returned task to observe when this read was applied or discarded.
+    @discardableResult func refresh() -> Task<Void, Never> { load(.read) }
 
     /// Settings and the source-recovery button let the owner explicitly bind the active official Chrome tab.
     func chooseCurrentChromeTab() {
@@ -157,13 +179,13 @@ enum UsageBrowser: String {
         load(.pick)
     }
 
-    private func load(_ intent: DashboardRead) {
-        guard task == nil else { return }
+    @discardableResult private func load(_ intent: DashboardRead) -> Task<Void, Never> {
+        if let task { return task }
         busy = true
         let owner = generation
         let chromeVisit = browser == .chrome ? visitID : nil
         let tabID = browser == .chrome ? boundChromeTab : nil
-        task = Task { [weak self, source] in
+        let started = Task { [weak self, source] in
             guard let self else { return }
             let observation: Result<PageResult, Error>
             do { observation = .success(try await source.read(intent, tabID: tabID)) }
@@ -172,14 +194,27 @@ enum UsageBrowser: String {
 
             // A reopened Chrome visit may belong to another profile even if the first load is still pending.
             let reopened = chromeVisit.map { $0 != self.visitID } ?? false
+            var recheckVisit = reopened
             defer {
-                let retry = reopened || (self.signInCompletedDuringRead && !self.verifiedThisRun)
+                let retry = recheckVisit || (self.signInCompletedDuringRead && !self.verifiedThisRun)
                 self.signInCompletedDuringRead = false
                 self.busy = false
                 self.task = nil
                 if retry { self.load(.check) }
             }
-            guard !reopened else { return }
+            if reopened {
+                // Keep the user's explicit tab choice, then sample that tab again for the new visit.
+                if intent == .pick {
+                    guard case .success(let result) = observation, let identity = result.verifiedIdentity,
+                          let tabID = result.tabID, tabID > 0 else {
+                        recheckVisit = false
+                        self.requestChromeTab("Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab.")
+                        return
+                    }
+                    self.bindChromeTab(tabID, account: identity.account)
+                }
+                return
+            }
             switch observation {
             case .success(let result):
                 self.receive(result, intent: intent)
@@ -198,6 +233,8 @@ enum UsageBrowser: String {
                 }
             }
         }
+        task = started
+        return started
     }
 
     func openDashboard() { source.openDashboard(tabID: browser == .chrome ? boundChromeTab : nil) }
@@ -206,8 +243,8 @@ enum UsageBrowser: String {
     /// Changes the login item only from the user's switch. Read back macOS's effective setting.
     func toggleLogin(_ enabled: Bool) {
         do {
-            if enabled { try SMAppService.mainApp.register() }
-            else { try SMAppService.mainApp.unregister() }
+            if enabled { try loginItem.register() }
+            else { try loginItem.unregister() }
             updateLoginState()
         } catch {
             updateLoginState()
@@ -216,8 +253,9 @@ enum UsageBrowser: String {
     }
 
     private func updateLoginState() {
-        let value = SMAppService.mainApp.status
-        loginEnabled = value == .enabled
+        let value = loginItem.status
+        // A pending login item is already registered and its switch must still allow cancellation.
+        loginEnabled = value == .enabled || value == .requiresApproval
         loginMessage = value == .requiresApproval
             ? "Allow this app in System Settings → General → Login Items & Extensions." : ""
     }
@@ -233,7 +271,12 @@ enum UsageBrowser: String {
         else if !isFresh { refresh() }
     }
 
-    private func invalidateSession() {
+    private func invalidateSession(for owner: UsageBrowser) {
+        // Discard a signed-out store's saved identity without disturbing another store's live read.
+        guard owner == browser else {
+            defaults.removeObject(forKey: owner.cacheKey)
+            return
+        }
         generation += 1
         task?.cancel()
         task = nil
@@ -243,14 +286,20 @@ enum UsageBrowser: String {
         status = "Confirm your laststance account in Personal Usage."
     }
 
+    /// A confirmed explicit selection may switch accounts before the reopened popover gets its own reading.
+    private func bindChromeTab(_ tabID: Int?, account: String) {
+        // A connection error on the next read must never bring the former owner's figures back.
+        if let record, record.account != account { forgetIdentity() }
+        boundChromeTab = tabID
+        defaults.set(account, forKey: Self.chromeOwnerKey)
+    }
+
     private func receive(_ result: PageResult, intent: DashboardRead) {
         if browser == .chrome, result.state == "chooseTab" {
             requestChromeTab(result.message ?? "Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab.")
             return
         }
-        guard result.state == "ready",
-              let identity = result.account?.trimmingCharacters(in: .whitespacesAndNewlines), !identity.isEmpty,
-              let org = result.organization, org.lowercased() == "laststance" else {
+        guard let (identity, org) = result.verifiedIdentity else {
             forgetIdentity()
             needsSignIn = result.state == "signin"
             status = result.message ?? (needsSignIn ? "Sign in to see your Personal Usage." : "Open Personal Usage and confirm your laststance account.")
@@ -263,8 +312,7 @@ enum UsageBrowser: String {
                 requestChromeTab("The Chrome account changed. Select your Personal Usage tab, then choose Use Current Chrome Tab.")
                 return
             }
-            boundChromeTab = result.tabID
-            defaults.set(identity, forKey: Self.chromeOwnerKey)
+            bindChromeTab(result.tabID, account: identity)
         }
         // Keep a prior-visit comparison only across observations of precisely the same person and organization.
         let same = record?.account == identity && record?.organization.lowercased() == org.lowercased()

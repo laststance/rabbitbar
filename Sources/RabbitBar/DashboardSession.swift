@@ -267,7 +267,8 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             installVisibleObserver(web)
             scheduleVisibleProbe()
         } else if resumePersonalView, Self.isApp(url), url.path.hasPrefix("/dashboard") {
-            // Providers often return to the dashboard home after authenticating.
+            // Some providers land on the dashboard home. Retry Personal Usage once per sign-in or explicit request.
+            resumePersonalView = false
             web.load(URLRequest(url: Self.dashboard))
         } else {
             let login = Self.isLogin(url)

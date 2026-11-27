@@ -1,3 +1,5 @@
+import Combine
+import ServiceManagement
 import XCTest
 @testable import RabbitBar
 
@@ -13,16 +15,33 @@ import XCTest
     }
 }
 
+private final class PendingLoginItem: LoginItemService {
+    var status: SMAppService.Status = .notRegistered
+    var registrations = 0
+    var cancellations = 0
+
+    func register() throws {
+        registrations += 1
+        status = .requiresApproval
+    }
+
+    func unregister() throws {
+        cancellations += 1
+        status = .notRegistered
+    }
+}
+
 @MainActor final class UsageModelTests: XCTestCase {
     private let source = ControlledDashboard()
     private var defaults: UserDefaults { UserDefaults(suiteName: "RabbitBarTests." + UUID().uuidString)! }
 
-    private func reading(_ hourly: Double, account: String = "fixture-A", chart: Bool = true) -> PageResult {
+    private func reading(_ hourly: Double, account: String = "fixture-A", chart: Bool = true,
+                         tabID: Int? = nil) -> PageResult {
         let day = UsageDay(date: "2026-11-27", within: 0, limited: 0, credits: 0)
         return PageResult(state: "ready", account: account, organization: "laststance",
                           rate: RateReading(hourly: hourly, used: 0, threshold: 50, percent: 0, observed: nil),
                           activity: chart ? ActivityReading(period: "Nov 27", timezone: "Asia/Tokyo", days: [day]) : nil,
-                          message: nil)
+                          message: nil, tabID: tabID)
     }
 
     private func waitUntil(_ condition: () -> Bool, line: UInt = #line) async throws {
@@ -83,17 +102,19 @@ import XCTest
         try await waitUntil { !self.source.reads.isEmpty }
         source.reads.removeFirst().resume(returning: reading(10))
         try await waitUntil { !model.busy }
-        model.refresh()
+        let oldRefresh = model.refresh()
         try await waitUntil { !self.source.reads.isEmpty }
         // Act
         source.onIdentityInvalidated?()
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.activity)
         let staleRead = source.reads.removeFirst()
         model.refresh()
         try await waitUntil { !self.source.reads.isEmpty }
         source.reads.removeFirst().resume(returning: reading(4, account: "fixture-B"))
         try await waitUntil { !model.busy }
         staleRead.resume(returning: reading(10))
-        await Task.yield()
+        await oldRefresh.value
         // Assert
         XCTAssertEqual(model.account, "fixture-B")
         XCTAssertEqual(model.rate?.hourly, 4)
@@ -224,7 +245,7 @@ import XCTest
         let chrome = ControlledDashboard()
         let upgrade = UsageModel(source: source, chromeSource: chrome, defaults: store)
         XCTAssertEqual(upgrade.browser, .app)
-        upgrade.refresh()
+        let oldAppRefresh = upgrade.refresh()
         try await waitUntil { self.source.reads.count == 1 }
 
         // Act
@@ -233,7 +254,7 @@ import XCTest
         chrome.reads.removeFirst().resume(returning: reading(3, account: "fixture-B"))
         try await waitUntil { !upgrade.busy }
         source.reads.removeFirst().resume(returning: reading(99))
-        await Task.yield()
+        await oldAppRefresh.value
         let relaunch = UsageModel(source: source, chromeSource: chrome, defaults: store)
 
         // Assert
@@ -244,5 +265,163 @@ import XCTest
         let chromeRecord = try JSONDecoder().decode(SavedUsage.self, from: XCTUnwrap(store.data(forKey: UsageBrowser.chrome.cacheKey)))
         XCTAssertEqual(appRecord.rate?.hourly, 8)
         XCTAssertEqual(chromeRecord.account, "fixture-B")
+    }
+
+    func testSigningOutOfInactiveAppWindowRemovesItsOfflineReadingAndKeepsChromeRefreshing() async throws {
+        // Arrange
+        let chrome = ControlledDashboard()
+        let store = defaults
+        let model = UsageModel(source: source, chromeSource: chrome, defaults: store)
+        model.chooseBrowser(.app)
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(returning: reading(8))
+        try await waitUntil { !model.busy }
+        model.chooseBrowser(.chrome)
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: reading(3, account: "fixture-B", tabID: 42))
+        try await waitUntil { !model.busy }
+        model.refresh()
+        try await waitUntil { chrome.reads.count == 1 }
+        XCTAssertNotNil(store.data(forKey: UsageBrowser.app.cacheKey))
+
+        // Act
+        source.onIdentityInvalidated?()
+
+        // Assert
+        XCTAssertNil(store.data(forKey: UsageBrowser.app.cacheKey))
+        XCTAssertTrue(model.busy)
+        XCTAssertEqual(model.account, "fixture-B")
+        XCTAssertEqual(model.rate?.hourly, 3)
+        chrome.reads.removeFirst().resume(returning: reading(4, account: "fixture-B", tabID: 42))
+        try await waitUntil { !model.busy }
+        XCTAssertEqual(model.rate?.hourly, 4)
+        XCTAssertNotNil(store.data(forKey: UsageBrowser.chrome.cacheKey))
+        model.chooseBrowser(.app)
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(throwing: DashboardError.transport("Offline"))
+        try await waitUntil { !model.busy }
+        XCTAssertNil(model.account)
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.activity)
+        XCTAssertEqual(model.status, "Offline")
+    }
+
+    func testReopeningDuringAnExplicitChromeTabChangeChecksTheChosenTabBeforeShowingItsUsage() async throws {
+        // Arrange
+        let chrome = ControlledDashboard()
+        let store = defaults
+        let model = UsageModel(source: source, chromeSource: chrome, defaults: store)
+        model.willOpen()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: reading(10, tabID: 41))
+        try await waitUntil { !model.busy }
+        model.didShow()
+        model.chooseCurrentChromeTab()
+        try await waitUntil { chrome.reads.count == 1 }
+        XCTAssertEqual(chrome.requests.last?.0, .pick)
+
+        // Act
+        model.willClose()
+        model.didClose()
+        model.willOpen()
+        var displayedRates: [Double] = []
+        let subscription = model.$rate.compactMap { $0?.hourly }.sink { displayedRates.append($0) }
+        defer { subscription.cancel() }
+        chrome.reads.removeFirst().resume(returning: reading(50, account: "fixture-B", tabID: 42))
+        try await waitUntil { chrome.reads.count == 1 }
+
+        // Assert
+        XCTAssertEqual(chrome.requests.last?.0, .check)
+        XCTAssertEqual(chrome.requests.last?.1, 42)
+        XCTAssertNil(store.data(forKey: UsageBrowser.chrome.cacheKey))
+        XCTAssertNil(model.account)
+        XCTAssertNil(model.rate)
+        chrome.reads.removeFirst().resume(returning: reading(4, account: "fixture-B", tabID: 42))
+        try await waitUntil { !model.busy }
+        XCTAssertEqual(model.account, "fixture-B")
+        XCTAssertEqual(model.rate?.hourly, 4)
+        XCTAssertEqual(displayedRates, [4])
+        XCTAssertNil(model.previousRate)
+        XCTAssertFalse(model.needsChromeTab)
+    }
+
+    func testReopeningAfterChromeLosesTheChosenTabAsksForAnotherChoice() async throws {
+        // Arrange
+        let chrome = ControlledDashboard()
+        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        model.willOpen()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: reading(10, tabID: 41))
+        try await waitUntil { !model.busy }
+        model.chooseCurrentChromeTab()
+        try await waitUntil { chrome.reads.count == 1 }
+
+        // Act
+        model.willClose()
+        model.didClose()
+        model.willOpen()
+        let closedTab = PageResult(state: "chooseTab", account: nil, organization: nil,
+                                   rate: nil, activity: nil, message: nil)
+        chrome.reads.removeFirst().resume(returning: closedTab)
+        try await waitUntil { !model.busy }
+
+        // Assert
+        XCTAssertEqual(chrome.requests.count, 2)
+        XCTAssertTrue(model.needsChromeTab)
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.account)
+    }
+
+    func testSwitchingToAppWindowDuringAChromeTabPickKeepsThePreviouslyConfirmedTab() async throws {
+        // Arrange
+        let chrome = ControlledDashboard()
+        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        model.willOpen()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: reading(10, tabID: 41))
+        try await waitUntil { !model.busy }
+        model.chooseCurrentChromeTab()
+        try await waitUntil { chrome.reads.count == 1 }
+        let pendingPick = model.refresh() // A refresh shares the running tab selection.
+        model.willClose()
+        model.didClose()
+        model.willOpen()
+
+        // Act
+        model.chooseBrowser(.app)
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(returning: reading(7, account: "fixture-App"))
+        try await waitUntil { !model.busy }
+        chrome.reads.removeFirst().resume(returning: reading(50, account: "fixture-B", tabID: 42))
+        await pendingPick.value
+
+        // Assert
+        XCTAssertEqual(model.account, "fixture-App")
+        XCTAssertEqual(model.rate?.hourly, 7)
+        model.chooseBrowser(.chrome)
+        try await waitUntil { chrome.reads.count == 1 }
+        XCTAssertEqual(chrome.requests.last?.1, 41)
+        chrome.reads.removeFirst().resume(returning: reading(11, tabID: 41))
+        try await waitUntil { !model.busy }
+        XCTAssertEqual(model.account, "fixture-A")
+        XCTAssertEqual(model.rate?.hourly, 11)
+    }
+
+    func testLaunchAtLoginCanBeCancelledWhileMacOSApprovalIsPending() {
+        // Arrange
+        let item = PendingLoginItem()
+        let model = UsageModel(source: source, defaults: defaults, loginItem: item)
+        model.toggleLogin(true)
+        XCTAssertTrue(model.loginEnabled)
+        XCTAssertTrue(model.loginMessage.contains("System Settings"))
+
+        // Act
+        model.toggleLogin(!model.loginEnabled)
+
+        // Assert
+        XCTAssertEqual(item.registrations, 1)
+        XCTAssertEqual(item.cancellations, 1)
+        XCTAssertFalse(model.loginEnabled)
+        XCTAssertEqual(model.loginMessage, "")
     }
 }

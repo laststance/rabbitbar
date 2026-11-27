@@ -13,6 +13,13 @@ function notice(state, message) {
     return JSON.stringify({ state, message });
 }
 
+/** Chrome may expose a decimal string through Apple Events. Swift and every binding comparison use its integer value. */
+function chromeTabID(value) {
+    if (typeof value !== "number" && (typeof value !== "string" || !/^[0-9]+$/.test(value))) return null;
+    const integer = Number(value);
+    return Number.isSafeInteger(integer) && integer > 0 ? integer : null;
+}
+
 /** Match only official Personal Usage URLs in normal windows. Chrome's filters keep other tabs' URLs private. */
 function dashboardTabs(windows) {
     const matches = [];
@@ -21,7 +28,9 @@ function dashboardTabs(windows) {
         for (const url of personalURLs) {
             const tabs = window.tabs.whose({ url })();
             for (const tab of tabs) {
-                const id = tab.id();
+                const id = chromeTabID(tab.id());
+                // Dropping an unidentifiable match could silently select a different person's only remaining tab.
+                if (id === null) throw new Error("Chrome reported an invalid tab ID.");
                 // A navigation between the three URL queries must not count one tab twice.
                 if (!seen.has(id)) { seen.add(id); matches.push({ window, tab, id }); }
             }
@@ -35,7 +44,7 @@ function openDashboard(chrome, windows, matches, bound) {
     let window = windows[0];
     if (bound) {
         window = bound.window;
-        const index = window.tabs.id().indexOf(bound.id);
+        const index = window.tabs.id().findIndex(value => chromeTabID(value) === bound.id);
         if (index >= 0) window.activeTabIndex = index + 1;
     } else if (!window) {
         window = chrome.Window();
@@ -78,7 +87,7 @@ function redirected(url) {
 /** Read a specific tab in place. Refresh waits for a new document; check can reuse a verified young one. */
 function readTab(source, reader, action) {
     const { tab, id } = source;
-    if (tab.id() !== id) return notice("chooseTab", chooseMessage);
+    if (chromeTabID(tab.id()) !== id) return notice("chooseTab", chooseMessage);
     const startRedirect = redirected(tab.url());
     if (startRedirect) return startRedirect;
 
@@ -88,7 +97,11 @@ function readTab(source, reader, action) {
     }
     const age = Date.now() - before;
     const reuse = action === "check" && age >= 0 && age < 60000 && !tab.loading();
-    if (!reuse) tab.reload();
+    if (!reuse) {
+        // A new site may occupy the tab since preflight. Check and reload within the same page execution.
+        const guardedReload = allowedInPage + " && performance.timeOrigin === " + before + " && (location.reload(), true)";
+        tab.execute({ javascript: guardedReload });
+    }
 
     // Guard again inside the page: the tab may navigate after its Apple Event URL check.
     const ignorePrevious = reuse ? "false" : "performance.timeOrigin === " + before;
@@ -98,15 +111,22 @@ function readTab(source, reader, action) {
     let previous;
     let stableSince = 0;
     do {
-        if (tab.id() !== id) return notice("chooseTab", chooseMessage);
+        if (chromeTabID(tab.id()) !== id) return notice("chooseTab", chooseMessage);
         const url = tab.url();
         const redirect = redirected(url);
         if (redirect) return redirect;
         if (!tab.loading()) {
             const raw = tab.execute({ javascript: script });
             // Only accept the document that was just sampled, in that same still-eligible tab.
-            if (raw && raw !== "missing value" && tab.id() === id && tab.url() === url && !tab.loading()) {
+            if (raw && raw !== "missing value" && chromeTabID(tab.id()) === id && tab.url() === url && !tab.loading()) {
                 const { documentTime, sample } = JSON.parse(raw);
+                // A second document can have the same URL but show a different signed-in account.
+                const readDocumentTime = "location.href === " + JSON.stringify(url) + " ? String(performance.timeOrigin) : ''";
+                if (Number(tab.execute({ javascript: readDocumentTime })) !== documentTime) {
+                    previous = undefined;
+                    delay(0.35);
+                    continue;
+                }
                 const signature = [documentTime, sample.state, sample.account, sample.organization, !!sample.rate, !!sample.activity].join("|");
                 if (previous !== signature) { previous = signature; stableSince = Date.now(); }
                 if (sample.state === "signin") return JSON.stringify(sample);
@@ -134,13 +154,14 @@ function run(args) {
         if (!chrome.running() && action !== "open") return notice("unavailable", openMessage);
         const windows = chrome.windows.whose({ mode: "normal" })();
         const matches = dashboardTabs(windows);
-        const pinned = Number(args[2] || 0);
-        if (!Number.isSafeInteger(pinned) || pinned < 0) return notice("chooseTab", chooseMessage);
+        const rawPin = args[2] || "0";
+        const pinned = rawPin === "0" ? 0 : chromeTabID(rawPin);
+        if (pinned === null) return notice("chooseTab", chooseMessage);
         let source = pinned ? matches.find(item => item.id === pinned) : matches.length === 1 ? matches[0] : null;
         if (action === "open") return openDashboard(chrome, windows, matches, source);
         if (action === "pick") {
             // Window order has meaning only when the owner explicitly chooses Chrome's front tab.
-            const activeID = windows[0] && windows[0].activeTab.id();
+            const activeID = windows[0] && chromeTabID(windows[0].activeTab.id());
             source = matches.find(item => item.id === activeID);
         }
         if (!source) {

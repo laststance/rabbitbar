@@ -332,7 +332,7 @@ private struct DailyActivityView: View {
 
     private func dayColumn(_ day: UsageDay, selected: Bool, height: CGFloat, width: CGFloat,
                            scale: Int, showLabel: Bool) -> some View {
-        let barWidth = min(20, max(2, width * 0.52))
+        let barWidth = min(width, 20, max(2, width * 0.52))
         return VStack(spacing: 2) {
             ZStack(alignment: .bottom) {
                 RoundedRectangle(cornerRadius: 3)
