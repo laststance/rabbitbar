@@ -4,6 +4,7 @@ ObjC.import("Foundation");
 const usagePage = "https://app.coderabbit.ai/dashboard/review-capacity";
 const personalPage = usagePage + "?view=my";
 const personalURLs = [personalPage, usagePage, usagePage + "/"];
+const signInURLPattern = /^https:\/\/(?:app\.coderabbit\.ai\/(?:login|sign-?in|auth)|github\.com\/(?:login|session))(?:[/?#]|$)/i;
 const chooseMessage = "Select the Personal Usage tab you want in Chrome, then choose Use Current Chrome Tab in RabbitBar.";
 const openMessage = "Open Personal Usage in your signed-in Chrome profile, leave its tab open, then reopen the rabbit.";
 const javascriptMessage = "Check View → Developer → Allow JavaScript from Apple Events in Google Chrome, then refresh.";
@@ -49,17 +50,26 @@ function boundTab(windows, id) {
     return null;
 }
 
-/** Only the explicit Open Personal Usage action brings Chrome forward or creates a tab. */
-function openDashboard(chrome, windows, matches, bound) {
+/**
+ * Opens the selected dashboard or its sign-in in place when RabbitBar brings Chrome forward.
+ * @param {number} pinned - A previously selected tab ID, or zero to find or create a dashboard.
+ */
+function openDashboard(chrome, windows, pinned) {
+    // A pinned sign-in no longer matches a dashboard URL. Look it up by ID and leave other profiles untouched.
+    const matches = pinned ? [] : dashboardTabs(windows);
+    const bound = pinned ? boundTab(windows, pinned) : matches.length === 1 ? matches[0] : null;
+    if (pinned && !bound) return notice("chooseTab", chooseMessage);
+    const canFocus = url => personalURLs.includes(url) || (pinned !== 0 && signInURLPattern.test(url));
     let window = bound?.window || windows[0];
     if (!window) {
         window = chrome.Window();
         chrome.windows.push(window);
         window.activeTab.url = personalPage;
-    } else if (!matches.length) {
+    } else if (!bound && !matches.length) {
         window.tabs.push(chrome.Tab({ url: personalPage }));
     } else {
         if (bound) {
+            if (!canFocus(bound.tab.url())) return notice("chooseTab", chooseMessage);
             const index = window.tabs.id().findIndex(value => chromeTabID(value) === bound.id);
             if (index < 0) return notice("chooseTab", chooseMessage);
             window.activeTabIndex = index + 1;
@@ -67,7 +77,7 @@ function openDashboard(chrome, windows, matches, bound) {
         const activeID = chromeTabID(window.activeTab.id());
         const target = bound || matches.find(item => item.id === activeID);
         // The native caller opens the official URL when the existing selection cannot be verified.
-        if (!target || target.id !== activeID || !personalURLs.includes(target.tab.url())) {
+        if (!target || target.id !== activeID || !canFocus(window.activeTab.url())) {
             return notice("chooseTab", chooseMessage);
         }
     }
@@ -95,7 +105,7 @@ function failure(error) {
 /** Return a recovery action when the tab's current URL leaves the self-scoped dashboard. */
 function redirected(url) {
     if (personalURLs.includes(url)) return null;
-    if (/^https:\/\/(?:app\.coderabbit\.ai\/(?:login|sign-?in|auth)|github\.com\/(?:login|session))(?:[/?#]|$)/i.test(url)) {
+    if (signInURLPattern.test(url)) {
         return notice("signin", "Sign in to CodeRabbit in Chrome with 1Password, then reopen the rabbit.");
     }
     return notice("chooseTab", chooseMessage);
@@ -192,13 +202,13 @@ function run(args) {
             windows = chrome.windows.whose({ mode: "normal" })();
         }
         if (pinned === null) return notice("chooseTab", chooseMessage);
+        if (action === "open") return openDashboard(chrome, windows, pinned);
         let source;
         if (pinned && (action === "read" || action === "check")) {
             source = boundTab(windows, pinned);
         } else {
             const matches = dashboardTabs(windows);
             source = pinned ? matches.find(item => item.id === pinned) : matches.length === 1 ? matches[0] : null;
-            if (action === "open") return openDashboard(chrome, windows, matches, source);
             if (!pinned && !matches.length) return notice("unavailable", openMessage);
         }
         if (!source) return notice("chooseTab", chooseMessage);

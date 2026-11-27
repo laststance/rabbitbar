@@ -41,6 +41,17 @@ import XCTest
                    rate: rate, activity: activity, message: nil)
     }
 
+    /// Creates a visible-source stand-in that records explicit loads without opening a window or making requests.
+    private func visibleSource(at url: URL? = nil) -> (DashboardSession, RecordingDashboardView) {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let web = RecordingDashboardView(frame: .zero, configuration: configuration)
+        web.currentURL = url
+        let session = DashboardSession()
+        session.attachVisibleSource(web)
+        return (session, web)
+    }
+
     func testVisibleDashboard401ClearsOnlyTheAppWindowCacheWhileChromeIsActive() async throws {
         // Arrange
         let suite = "DashboardSessionTests." + UUID().uuidString
@@ -190,5 +201,54 @@ import XCTest
         document.observe(partial, at: dashboard)
         document.observe(signin, at: dashboard)
         XCTAssertNil(document.result(at: dashboard, confirmedIdentity: identity))
+    }
+
+    func testOpenRetriesTheFirstOfflineNavigationAndPreservesANewerProviderSignIn() throws {
+        // Arrange
+        let (session, web) = visibleSource()
+        let failed = try XCTUnwrap(web.loadHTMLString("<p>First navigation</p>", baseURL: nil))
+        session.webView(web, didStartProvisionalNavigation: failed)
+        session.webView(web, didFailProvisionalNavigation: failed, withError: URLError(.notConnectedToInternet))
+        XCTAssertTrue(web.requestedURLs.isEmpty)
+
+        // Act
+        session.prepareExistingWindowForOpen()
+
+        // Assert
+        XCTAssertEqual(web.requestedURLs, [dashboard])
+        let provider = try XCTUnwrap(web.loadHTMLString("<p>Provider sign-in</p>", baseURL: nil))
+        session.webView(web, didStartProvisionalNavigation: provider)
+        web.currentURL = URL(string: "https://github.com/login")!
+        session.webView(web, didCommit: provider)
+        // An old failure or cancellation must not send a healthy sign-in window back to the dashboard.
+        session.webView(web, didFail: failed, withError: URLError(.networkConnectionLost))
+        session.webView(web, didFailProvisionalNavigation: provider, withError: URLError(.cancelled))
+        session.prepareExistingWindowForOpen()
+        XCTAssertEqual(web.requestedURLs, [dashboard])
+    }
+
+    func testOpenReloadsAVisibleDashboardHTTPFailureButLeavesAHealthyDashboardInPlace() throws {
+        // Arrange
+        let (session, web) = visibleSource(at: dashboard)
+        let failed = try XCTUnwrap(web.loadHTMLString("<p>Service unavailable</p>", baseURL: nil))
+        session.webView(web, didStartProvisionalNavigation: failed)
+        session.observeVisibleResponse(response(503, at: dashboard), isMainFrame: true)
+        // An HTTP error page can still commit and finish successfully from WebKit's perspective.
+        session.webView(web, didCommit: failed)
+        session.webView(web, didFinish: failed)
+        XCTAssertTrue(web.requestedURLs.isEmpty)
+
+        // Act
+        session.prepareExistingWindowForOpen()
+
+        // Assert
+        XCTAssertEqual(web.requestedURLs, [dashboard])
+        let recovered = try XCTUnwrap(web.loadHTMLString("<p>Dashboard</p>", baseURL: nil))
+        session.webView(web, didStartProvisionalNavigation: recovered)
+        session.observeVisibleResponse(response(200, at: dashboard), isMainFrame: true)
+        session.webView(web, didCommit: recovered)
+        session.observeVisibleResponse(response(503, at: dashboard), isMainFrame: false)
+        session.prepareExistingWindowForOpen()
+        XCTAssertEqual(web.requestedURLs, [dashboard])
     }
 }

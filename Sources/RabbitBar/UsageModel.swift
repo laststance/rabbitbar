@@ -53,7 +53,8 @@ enum UsageBrowser: String {
 /// One local event per source read. Its fields cannot contain dashboard text, identities or tab IDs.
 struct UsageReadDiagnostic {
     enum Outcome: String {
-        case ready, partial, unavailable, signIn, unverified, chooseTab, offline, cancelled, superseded, cacheWriteFailed
+        case ready, partial, unavailable, signIn, unverified, chooseTab, offline, cancelled, superseded
+        case cacheWriteFailed, cacheMarkerUnavailable
     }
 
     let browser: UsageBrowser
@@ -84,11 +85,13 @@ struct UsageReadDiagnostic {
     @Published private(set) var account: String?
     @Published private(set) var organization: String?
     @Published private var readStatus = ""
-    @Published private var cacheWriteFailed = false
+    @Published private var cacheFailure: UsageCache.Failure?
     private(set) var status: String {
         get {
-            guard cacheWriteFailed, account != nil else { return readStatus }
-            let warning = "Couldn’t save this reading for the next visit."
+            guard let cacheFailure, account != nil else { return readStatus }
+            let warning = cacheFailure == .markerUnavailable
+                ? "Couldn’t save this reading. Check that RabbitBar can write to its Application Support folder."
+                : "Couldn’t save this reading for the next visit."
             return readStatus.isEmpty ? warning : "\(readStatus) \(warning)"
         }
         set { readStatus = newValue }
@@ -153,7 +156,7 @@ struct UsageReadDiagnostic {
 
     private func attachSource() {
         record = nil
-        cacheWriteFailed = false
+        cacheFailure = nil
         if let data = cache.data(for: browser),
            let saved = try? JSONDecoder().decode(SavedUsage.self, from: data),
            !saved.account.isEmpty, saved.organization.lowercased() == "laststance",
@@ -433,7 +436,11 @@ struct UsageReadDiagnostic {
         // A failed commit clears the old comparison before the new reading becomes visible.
         persist()
         show(snapshot)
-        return cacheWriteFailed ? .cacheWriteFailed : outcome
+        switch cacheFailure {
+        case .markerUnavailable: return .cacheMarkerUnavailable
+        case .write: return .cacheWriteFailed
+        case nil: return outcome
+        }
     }
 
     private func show(_ snapshot: SavedUsage) {
@@ -457,7 +464,7 @@ struct UsageReadDiagnostic {
         previousRate = nil
         needsSignIn = false
         let cached = rate != nil || activity != nil
-        if cached, cacheWriteFailed { status = "Offline · Showing the last reading from this session. Refresh to retry." }
+        if cached, cacheFailure != nil { status = "Offline · Showing the last reading from this session. Refresh to retry." }
         else { status = cached ? "Offline · Showing the last saved reading. Refresh to retry." : reason }
     }
 
@@ -489,20 +496,20 @@ struct UsageReadDiagnostic {
         visitAnchor = nil
         displayedRate = nil
         cache.discard(browser)
-        cacheWriteFailed = false
+        cacheFailure = nil
     }
 
     private func persist() {
         guard let record else { return }
         do {
             try cache.save(record, for: browser)
-            cacheWriteFailed = false
+            cacheFailure = nil
         } catch {
             // Keep the verified live reading, but a failed save cannot vouch for the preceding visit.
             self.record?.previousVisitRate = nil
             visitAnchor = nil
             previousRate = nil
-            cacheWriteFailed = true
+            cacheFailure = error as? UsageCache.Failure ?? .write
         }
     }
 }

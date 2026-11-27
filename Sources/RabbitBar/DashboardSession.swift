@@ -33,8 +33,9 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     private var confirmedIdentity: [String]?
     private var sourceBlock: PageResult?
     private var visibleDocumentDenied = false
-    private enum VisibleProcess { case running, stopped, recovering }
-    private var visibleProcess = VisibleProcess.running
+    private enum VisibleLoad { case ready, failed, recovering }
+    private var visibleLoad = VisibleLoad.ready
+    private var visibleNavigation: WKNavigation?
 
     private var reader: WKWebView?
     private var pending: CheckedContinuation<PageResult, Error>?
@@ -82,16 +83,18 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
 
     /// Opens the visible source or returns focus to a provider sign-in flow already in progress.
     func openDashboard(tabID: Int?) {
+        let providerWindow = popups.values.first(where: \.isVisible)
         if sourceWindow == nil {
             let web = makeWebView()
             attachVisibleSource(web)
             sourceWindow = makeWindow(web, title: "CodeRabbit · Personal Usage")
             resumePersonalView = true
-            web.load(URLRequest(url: Self.dashboard))
-        } else { prepareExistingWindowForOpen() }
+            visibleNavigation = web.load(URLRequest(url: Self.dashboard))
+        } else if providerWindow == nil {
+            prepareExistingWindowForOpen()
+        }
         NSApp.activate(ignoringOtherApps: true)
-        let target = popups.values.first(where: \.isVisible) ?? sourceWindow
-        target?.makeKeyAndOrderFront(nil)
+        (providerWindow ?? sourceWindow)?.makeKeyAndOrderFront(nil)
     }
 
     /// Attach the DOM and URL observers as soon as the App Window creates its browsing view.
@@ -108,19 +111,19 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     /// A healthy dashboard or provider sign-in page only needs to regain focus on Open.
     func prepareExistingWindowForOpen() {
         guard let web = source else { return }
-        switch visibleProcess {
-        case .running:
+        switch visibleLoad {
+        case .ready:
             guard let url = web.url, Self.isApp(url), !Self.isLogin(url),
                   !Self.isDashboard(url) || sourceBlock != nil else { return }
-        case .stopped:
-            // A dead process can still report its old URL. Only the explicit Open action restarts it.
-            visibleProcess = .recovering
+        case .failed:
+            // An offline first navigation has no URL, and an HTTP error can retain the exact dashboard URL.
+            visibleLoad = .recovering
         case .recovering:
-            // A failed provisional navigation can be retried on Open once WebKit stops loading.
+            // Leave an in-progress recovery, including a provider redirect, in its current window.
             guard !web.isLoading else { return }
         }
         resumePersonalView = true
-        web.load(URLRequest(url: Self.dashboard))
+        visibleNavigation = web.load(URLRequest(url: Self.dashboard))
     }
 
     /// Loads a new official document only when the coordinator requests a reading.
@@ -308,7 +311,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     }
 
     private func visibleLocationChanged() {
-        guard let web = source, let url = web.url else { return }
+        guard visibleLoad != .failed, let web = source, let url = web.url else { return }
         cancelVisibleProbe()
         sourceWindow?.title = "CodeRabbit · " + (url.host ?? "Personal Usage")
         if Self.isDashboard(url) {
@@ -317,7 +320,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         } else if resumePersonalView, Self.isApp(url), url.path.hasPrefix("/dashboard") {
             // Some providers land on the dashboard home. Retry Personal Usage once per sign-in or explicit request.
             resumePersonalView = false
-            web.load(URLRequest(url: Self.dashboard))
+            visibleNavigation = web.load(URLRequest(url: Self.dashboard))
         } else {
             let login = Self.isLogin(url)
             if login { resumePersonalView = true }
@@ -351,7 +354,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     }
 
     fileprivate func scheduleVisibleProbe() {
-        guard visibleProcess == .running, !visibleDocumentDenied, let web = source, !web.isLoading,
+        guard visibleLoad == .ready, !visibleDocumentDenied, let web = source, !web.isLoading,
               let url = web.url, Self.isDashboard(url) else { return }
         guard sourceProbe == nil else { scopeChangedDuringProbe = true; return }
         let revision = sourceRevision
@@ -376,7 +379,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     /// Only the latest DOM observation can clear a scope block or start reading the account's usage.
     func receiveVisibleScope(_ value: PageResult, newerSignalPending: Bool) {
         // The running probe's defer starts the new one after dropping an out-of-date result.
-        guard visibleProcess == .running, !newerSignalPending, !visibleDocumentDenied else { return }
+        guard visibleLoad == .ready, !newerSignalPending, !visibleDocumentDenied else { return }
         if value.state == "ready", let account = value.account, let org = value.organization {
             let key = [account, org]
             let changed = confirmedIdentity.map { $0 != key } ?? false
@@ -402,12 +405,14 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             pendingDocument.discard()
         } else if webView === source {
             cancelVisibleProbe()
+            visibleNavigation = navigation
+            if visibleLoad == .failed { visibleLoad = .recovering }
         }
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         // A newly committed recovery document can produce fresh scope observations again.
-        if webView === source, visibleProcess == .recovering { visibleProcess = .running }
+        if webView === source, navigation === visibleNavigation, visibleLoad == .recovering { visibleLoad = .ready }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -455,6 +460,9 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             visibleDocumentDenied = true
             cancelVisibleProbe()
             blockVisible(denial)
+        } else if http.statusCode >= 400 {
+            // Error pages can still reach didCommit and didFinish. Only a new navigation can recover.
+            markVisibleLoadFailed()
         } else if (200...299).contains(http.statusCode) || http.statusCode == 304 {
             // Only a new successful dashboard response can be probed to confirm access again.
             visibleDocumentDenied = false
@@ -469,12 +477,24 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         }
     }
 
-    private func failedNavigation(_ web: WKWebView, _ error: Error) {
-        guard web === reader else { return }
+    /// Failed visible documents wait for Open before retrying and cannot publish a stale scope observation.
+    private func markVisibleLoadFailed() {
+        cancelVisibleProbe()
+        visibleLoad = .failed
+        needsInitialRead = true
+    }
+
+    private func failedNavigation(_ web: WKWebView, navigation: WKNavigation?, error: Error) {
         let ns = error as NSError
+        if ns.domain == NSURLErrorDomain, ns.code == NSURLErrorCancelled { return }
+        if web === source {
+            // WebKit may deliver the failure of an older load after its replacement has started.
+            if navigation === visibleNavigation { markVisibleLoadFailed() }
+            return
+        }
+        guard web === reader else { return }
         if ns.domain == NSURLErrorDomain {
             switch URLError.Code(rawValue: ns.code) {
-            case .cancelled: return
             case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
                 finish(.failure(DashboardError.transport("Unable to reach CodeRabbit. Check your connection and refresh."))); return
             case .timedOut:
@@ -486,20 +506,18 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        failedNavigation(webView, error)
+        failedNavigation(webView, navigation: navigation, error: error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        failedNavigation(webView, error)
+        failedNavigation(webView, navigation: navigation, error: error)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         if webView === reader {
             finish(.failure(DashboardError.unavailable("The dashboard closed unexpectedly. Refresh to try again.")))
         } else if webView === source {
-            cancelVisibleProbe()
-            visibleProcess = .stopped
-            needsInitialRead = true
+            markVisibleLoadFailed()
         }
     }
 
@@ -524,7 +542,8 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             visibleURLObservation = nil
             cancelVisibleProbe()
             visibleDocumentDenied = false
-            visibleProcess = .running
+            visibleLoad = .ready
+            visibleNavigation = nil
             source?.configuration.userContentController.removeScriptMessageHandler(forName: "usageScopeChanged", contentWorld: .defaultClient)
             source = nil; sourceWindow = nil; sourceBlock = nil
             Array(popups.values).forEach { $0.close() }

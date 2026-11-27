@@ -11,14 +11,15 @@ const start = 1_000_000;
 /** Run the actual JXA entry point with synthetic Chrome windows; page-side JavaScript executes in a second VM. */
 function browser(profiles, modes = []) {
     let now = start;
+    let nextCreatedTabID = 100_000;
     const events = [];
     const urlReads = [];
     const scriptExecutions = [];
     const windows = profiles.map((entries, windowIndex) => {
         let selected = 0;
         const mode = modes[windowIndex] || "normal";
-        const tabs = entries.map(({ id, url = personal, age = 1000, afterPreflight, restoredAge, afterSample, replaceAfterSample, error,
-            readings = [{ state: "ready", rate: { hourly: 10 }, activity: { days: [] } }] }) => {
+        function makeTab({ id, url = personal, age = 1000, afterPreflight, restoredAge, afterSample, replaceAfterSample, error,
+            readings = [{ state: "ready", rate: { hourly: 10 }, activity: { days: [] } }] }) {
             let address = url;
             let timeOrigin = now - age;
             let newDocumentPending = false;
@@ -33,6 +34,7 @@ function browser(profiles, modes = []) {
             const tab = {
                 id: () => id,
                 matchesURL: expected => address === expected,
+                navigate(url) { address = url; timeOrigin = ++now; },
                 url() { urlReads.push(id); return address; },
                 loading: () => false,
                 reload,
@@ -69,7 +71,8 @@ function browser(profiles, modes = []) {
                 },
             };
             return tab;
-        });
+        }
+        const tabs = entries.map(makeTab);
         return {
             mode: () => mode,
             tabs: {
@@ -83,6 +86,11 @@ function browser(profiles, modes = []) {
                     return () => tabs.filter(tab => tab.matchesURL(url));
                 },
                 id: () => tabs.map(tab => tab.id()),
+                push(properties) {
+                    tabs.push(makeTab({ ...properties, id: nextCreatedTabID++ }));
+                    selected = tabs.length - 1;
+                    events.push("new tab " + properties.url);
+                },
             },
             get activeTab() {
                 assert.equal(mode, "normal", "never inspect an incognito window's active tab");
@@ -94,6 +102,7 @@ function browser(profiles, modes = []) {
     });
     const chrome = {
         running: () => true,
+        Tab: properties => properties,
         windows: {
             whose(filter) {
                 if (filter.index === 1) return () => windows.slice(0, 1);
@@ -189,12 +198,38 @@ test("a closed bound tab cannot fall back to the only other profile", () => {
     const chrome = browser([[{ id: 22 }]]);
     // Act
     const missing = chrome.run("check", 11);
+    const opened = chrome.run("open", 11);
     // Assert
     assert.equal(missing.state, "chooseTab");
+    assert.equal(opened.state, "chooseTab");
     assert.deepEqual(chrome.events, []);
     assert.deepEqual(chrome.urlReads, []);
     assert.deepEqual(chrome.scriptExecutions, []);
 });
+
+for (const [description, frontURL] of [["another profile is signed in", personal], ["no dashboard tab is open", other]]) {
+    test("Open Personal Usage resumes the bound sign-in when " + description, () => {
+        // Arrange
+        const chrome = browser([[{ id: 7, url: frontURL }],
+            [{ id: 20, url: other }, { id: "11", url: "https://github.com/login" }]]);
+
+        // Act
+        const check = chrome.run("check", 11);
+        const opened = chrome.run("open", 11);
+
+        // Assert
+        assert.equal(check.state, "signin");
+        assert.equal(opened, "opened");
+        assert.deepEqual(chrome.events, ["select 11", "front 1 1", "activate"]);
+        assert.deepEqual([...new Set(chrome.urlReads)], ["11"]);
+        assert.deepEqual(chrome.scriptExecutions, []);
+        // Once the provider returns, the next check reads the same tab without a new selection.
+        chrome.windows[1].activeTab.navigate(personal);
+        const signedIn = chrome.run("check", 11);
+        assert.equal(signedIn.tabID, 11);
+        assert.equal(signedIn.account, "fixture-11");
+    });
+}
 
 for (const [action, address] of [
     ["read", "https://app.coderabbit.ai/login?next=personal"],
@@ -223,6 +258,9 @@ test("an unrelated site in the bound tab requests a new selection without inspec
     assert.equal(result.state, "chooseTab");
     assert.deepEqual(chrome.urlReads, [11]);
     assert.deepEqual(chrome.scriptExecutions, []);
+    const opened = chrome.run("open", 11);
+    assert.equal(opened.state, "chooseTab");
+    assert.deepEqual(chrome.events, []);
 });
 
 test("opening a closed binding with an unrelated front tab requests the official URL fallback", () => {
