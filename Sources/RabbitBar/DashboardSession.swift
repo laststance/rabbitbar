@@ -21,7 +21,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
 
     private static let dashboard = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!
     private let store = WKWebsiteDataStore.default()
-    private let newWebView: (WKWebViewConfiguration) -> WKWebView
+    private let newWebView: @MainActor (WKWebViewConfiguration) -> WKWebView
     private var source: WKWebView?
     private var sourceWindow: NSWindow?
     private var popups: [ObjectIdentifier: NSWindow] = [:]
@@ -45,7 +45,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     private var deadline: Task<Void, Never>?
     private var pendingDocument = PendingDocumentReading()
 
-    init(newWebView: @escaping (WKWebViewConfiguration) -> WKWebView = {
+    init(newWebView: @escaping @MainActor (WKWebViewConfiguration) -> WKWebView = {
         WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 850), configuration: $0)
     }) {
         self.newWebView = newWebView
