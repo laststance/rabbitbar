@@ -4,7 +4,7 @@ import XCTest
 @MainActor final class ChromeDashboardSourceTests: XCTestCase {
     func testMissingChromeIdentifiesTheAppWindowOptionBeforeAttemptingAutomation() async {
         // Arrange
-        let source = ChromeDashboardSource(locateBrowser: { _ in nil })
+        let source = ChromeDashboardSource(locateBrowser: { _ in nil }, browserInstance: { _ in nil })
 
         // Act
         do {
@@ -25,7 +25,7 @@ import XCTest
             var fallbackCount = 0
             var openPins: [String] = []
             let chrome = ChromeDashboardSource(locateBrowser: { _ in URL(fileURLWithPath: "/fixture/Chrome.app") },
-                browserIsRunning: { _ in true }, runScript: { arguments in
+                browserIsRunning: { _ in true }, browserInstance: { _ in "same fixture launch" }, runScript: { arguments in
                     if arguments[3] == "open" {
                         openPins.append(arguments[5])
                         return Data(#"{"state":"chooseTab","message":"Select the intended Personal Usage tab."}"#.utf8)
@@ -68,7 +68,7 @@ import XCTest
             var destinations: [URL] = []
             var applications: [URL?] = []
             let chrome = ChromeDashboardSource(locateBrowser: { _ in installed ? browser : nil },
-                browserIsRunning: { _ in true }, runScript: { _ in
+                browserIsRunning: { _ in true }, browserInstance: { _ in "fixture launch" }, runScript: { _ in
                     Data(#"{"state":"unavailable","message":"Allow Chrome access in System Settings."}"#.utf8)
                 }, openURL: { url, application in
                     destinations.append(url)
@@ -82,6 +82,146 @@ import XCTest
             XCTAssertEqual(destinations, [URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!])
             XCTAssertEqual(applications, [installed ? browser : nil])
         }
+    }
+
+    func testRemovingChromeOpensTheOfficialURLInTheDefaultBrowserForSavedAndLegacyAccounts() async throws {
+        // Arrange
+        for legacy in [false, true] {
+            let suite = "RabbitBarMissingChrome-" + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            var installed = true
+            var actions: [String] = []
+            var destinations: [URL] = []
+            let chrome = ChromeDashboardSource(
+                locateBrowser: { _ in installed ? URL(filePath: "/fixture/Chrome.app") : nil },
+                browserIsRunning: { _ in installed }, browserInstance: { _ in installed ? "known launch" : nil },
+                runScript: { arguments in
+                    actions.append(arguments[3])
+                    return Data(#"{"state":"ready","account":"fixture","organization":"laststance","tabID":7}"#.utf8)
+                }, openURL: { url, application in destinations.append(url); XCTAssertNil(application) })
+            let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults)
+            if legacy {
+                defaults.set("fixture", forKey: UsageModel.chromeOwnerKey)
+            } else {
+                model.chooseCurrentChromeTab()
+                await model.refresh().value
+                XCTAssertEqual(model.account, "fixture")
+            }
+
+            // Act
+            installed = false
+            await model.openDashboard().value
+
+            // Assert
+            XCTAssertEqual(destinations, [URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!])
+            XCTAssertEqual(actions, legacy ? [] : ["pick"])
+            XCTAssertFalse(model.needsChromeTab)
+            XCTAssertEqual(defaults.string(forKey: UsageModel.chromeOwnerKey), "fixture")
+        }
+    }
+
+    func testAnUnidentifiedLaunchCannotRebindARecycledTabAndFreshlyPickedReadsRequireItsOwner() async throws {
+        // Arrange an explicitly selected tab whose Chrome launch could not be identified.
+        let suite = "RabbitBarUnidentifiedChrome-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var instance: String?
+        var account = "first-owner"
+        var commands: [[String]] = []
+        let chrome = ChromeDashboardSource(locateBrowser: { _ in URL(filePath: "/fixture/Chrome.app") },
+            browserIsRunning: { _ in true }, browserInstance: { _ in instance }, runScript: { arguments in
+                commands.append([arguments[3], arguments[5]] + Array(arguments.dropFirst(6)))
+                if arguments[3] == "open" { return Data("opened".utf8) }
+                // This fake can deliberately return the wrong owner despite the requested filter.
+                return try JSONEncoder().encode(PageResult(state: "ready", account: account, organization: "laststance",
+                    rate: RateReading(hourly: 7, used: 1, threshold: 4, percent: 25, observed: nil),
+                    activity: nil, message: nil, tabID: 7))
+            }, openURL: { _, _ in XCTFail("Unexpected URL fallback") })
+        let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults)
+        model.chooseCurrentChromeTab()
+        await model.refresh().value
+        XCTAssertNil(model.account)
+        XCTAssertTrue(model.needsChromeTab)
+
+        // Act and assert the same number in a now-identifiable Chrome process is never reused.
+        instance = "another launch"
+        await model.refresh().value
+        await model.openDashboard().value
+        XCTAssertTrue(model.needsChromeTab)
+        XCTAssertNil(model.account)
+        XCTAssertEqual(commands, [])
+
+        // A fresh pick binds this process. Its next read sends the owner and checks the returned identity again.
+        model.chooseCurrentChromeTab()
+        await model.refresh().value
+        account = "different-owner"
+        await model.refresh().value
+        XCTAssertEqual(commands.suffix(2), [["pick", "0"], ["read", "7", "first-owner"]])
+        XCTAssertTrue(model.needsChromeTab)
+        XCTAssertNil(model.rate)
+    }
+
+    func testAnUndeliverableOfficialURLReportsMacOSLaunchFailure() async {
+        // Arrange
+        for browser in [nil, URL(filePath: "/fixture/Chrome.app")] as [URL?] {
+            let source = ChromeDashboardSource(locateBrowser: { _ in browser }, browserIsRunning: { _ in false },
+                browserInstance: { _ in nil }, runScript: { _ in XCTFail("Unexpected helper run"); return Data() },
+                openURL: { url, application in
+                    XCTAssertEqual(url.absoluteString, "https://app.coderabbit.ai/dashboard/review-capacity?view=my")
+                    XCTAssertEqual(application, browser)
+                    throw CocoaError(.fileReadNoSuchFile)
+                })
+            // Act
+            let result = await source.openDashboard(tabID: nil)
+            // Assert
+            guard case .failed(let message) = result else { XCTFail("Expected launch failure"); continue }
+            XCTAssertEqual(message, "Couldn’t open Personal Usage. Check your browser and try again.")
+        }
+    }
+
+    func testOpenStartsStoppedChromeAndKeepsThePinnedBrowsersPermissionInstructions() async throws {
+        // Arrange a valid binding in an installed Chrome.
+        let suite = "RabbitBarStoppedChrome-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let browser = URL(filePath: "/fixture/Chrome.app")
+        var instance: String? = "first launch"
+        var handoffs: [URL?] = []
+        var actions: [String] = []
+        let chrome = ChromeDashboardSource(locateBrowser: { _ in browser }, browserIsRunning: { _ in instance != nil },
+            browserInstance: { _ in instance }, runScript: { arguments in
+                actions.append(arguments[3])
+                if arguments[3] == "open" {
+                    return Data(#"{"state":"unavailable","message":"Allow Chrome in System Settings → Privacy & Security → Automation."}"#.utf8)
+                }
+                return Data(#"{"state":"ready","account":"fixture","organization":"laststance","tabID":7}"#.utf8)
+            }, openURL: { url, application in
+                XCTAssertEqual(url.absoluteString, "https://app.coderabbit.ai/dashboard/review-capacity?view=my")
+                handoffs.append(application)
+            })
+        let model = UsageModel(source: DashboardSession(), chromeSource: chrome, defaults: defaults)
+        model.chooseCurrentChromeTab()
+        await model.refresh().value
+
+        // Act and assert that an active bound tab retains its actionable permission failure.
+        let denied = await chrome.openDashboard(tabID: 7)
+        if case .failed(let message) = denied {
+            XCTAssertEqual(message, "Allow Chrome in System Settings → Privacy & Security → Automation.")
+        } else { XCTFail("Expected the helper's permission diagnosis") }
+        XCTAssertEqual(handoffs.count, 0)
+        XCTAssertEqual(model.account, "fixture")
+
+        // Act and assert that explicit Open starts stopped Chrome, then requires a new selection in its next launch.
+        instance = nil
+        let launched = await chrome.openDashboard(tabID: 7)
+        if case .opened = launched {} else { XCTFail("Expected the official Chrome launch") }
+        XCTAssertEqual(handoffs, [browser])
+        instance = "second launch"
+        await model.refresh().value
+        XCTAssertTrue(model.needsChromeTab)
+        XCTAssertNil(model.account)
+        XCTAssertEqual(actions, ["pick", "open"])
     }
 
     func testLegacyChromeCacheRequiresAnExplicitChoiceWhileAFreshInstallCanReadOneTab() async throws {

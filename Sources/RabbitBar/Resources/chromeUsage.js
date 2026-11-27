@@ -4,7 +4,6 @@ ObjC.import("Foundation");
 const usagePage = "https://app.coderabbit.ai/dashboard/review-capacity";
 const personalPage = usagePage + "?view=my";
 const personalURLs = [personalPage, usagePage, usagePage + "/", usagePage + "/?view=my"];
-const signInURLPattern = /^https:\/\/(?:app\.coderabbit\.ai\/(?:login|sign-?in|auth)|github\.com\/(?:login|sessions?))(?:[/?#]|$)/i;
 const chooseMessage = "Select the Personal Usage tab you want in Chrome, then choose Use Current Chrome Tab in RabbitBar.";
 const openMessage = "Open Personal Usage in your signed-in Chrome profile, leave its tab open, then reopen the rabbit.";
 const javascriptMessage = "Check View → Developer → Allow JavaScript from Apple Events in Google Chrome, then refresh.";
@@ -12,6 +11,15 @@ const allowedInPage = JSON.stringify(personalURLs) + ".includes(location.href)";
 
 function notice(state, message) {
     return JSON.stringify({ state, message });
+}
+
+/** Match the official CodeRabbit and GitHub sign-in routes also recognized by the App Window. */
+function isSignInDestination(address) {
+    const match = /^https:\/\/(app\.coderabbit\.ai|github\.com)(?::443)?(\/[^?#]*)?(?:[?#].*)?$/i.exec(address);
+    if (!match) return false;
+    const path = (match[2] || "/").toLowerCase();
+    if (match[1].toLowerCase() === "github.com") return /^\/(?:login|sessions?)(?:\/|$)/.test(path);
+    return path === "/" || /^\/(?:login|sign-?in|auth)(?:\/|$)/.test(path) || /^\/api\/auth\/(?:signin|callback)\//.test(path);
 }
 
 /** Chrome may expose a decimal string through Apple Events. Swift and every binding comparison use its integer value. */
@@ -59,7 +67,7 @@ function openDashboard(chrome, windows, pinned, expectedOwner, readerPath) {
     const matches = pinned ? [] : dashboardTabs(windows);
     const bound = pinned ? boundTab(windows, pinned) : matches.length === 1 ? matches[0] : null;
     if (pinned && !bound) return notice("chooseTab", chooseMessage);
-    const canFocus = url => personalURLs.includes(url) || (pinned !== 0 && signInURLPattern.test(url));
+    const canFocus = url => personalURLs.includes(url) || (pinned !== 0 && isSignInDestination(url));
     let window = bound?.window || windows[0];
     if (!window) {
         window = chrome.Window();
@@ -68,27 +76,43 @@ function openDashboard(chrome, windows, pinned, expectedOwner, readerPath) {
     } else if (!bound && !matches.length) {
         window.tabs.push(chrome.Tab({ url: personalPage }));
     } else {
+        let scopeScript;
+        let verifiedDocument;
         if (bound) {
             const url = bound.tab.url();
             if (!canFocus(url)) return notice("chooseTab", chooseMessage);
-            const index = window.tabs.id().findIndex(value => chromeTabID(value) === bound.id);
-            if (index < 0) return notice("chooseTab", chooseMessage);
             // A restored tab may now belong to someone else. Verify its own dashboard before selecting it.
             if (expectedOwner && personalURLs.includes(url)) {
                 const reader = loadReader(readerPath);
-                const scope = reader && bound.tab.execute({ javascript:
-                    "(() => { if (!(" + allowedInPage + ")) return ''; const scopeOnly = true; const value = " + reader +
-                    "; return value.state === 'ready' && value.organization === 'laststance' ? value.account : ''; })()"
-                });
-                if (scope !== expectedOwner || bound.tab.url() !== url) return notice("chooseTab", chooseMessage);
+                if (!reader) return notice("chooseTab", chooseMessage);
+                scopeScript = "(() => { if (location.href !== " + JSON.stringify(url) + ") return ''; " +
+                    "const scopeOnly = true; const expectedAccount = " + JSON.stringify(expectedOwner) + "; const value = " + reader +
+                    "; const verified = value.state === 'signin' || (value.state === 'ready' && " +
+                    "value.organization === 'laststance' && value.account === expectedAccount); const time = performance.timeOrigin; " +
+                    "return verified && Number.isFinite(time) && time > 0 ? JSON.stringify([value.state, time]) : ''; })()";
+                verifiedDocument = bound.tab.execute({ javascript: scopeScript });
+                if (typeof verifiedDocument !== "string" || !verifiedDocument || verifiedDocument === "missing value" || bound.tab.url() !== url) {
+                    return notice("chooseTab", chooseMessage);
+                }
             }
+            // Tabs may be reordered while the page confirms its owner. Resolve the chosen ID immediately before selection.
+            const index = window.tabs.id().findIndex(value => chromeTabID(value) === bound.id);
+            if (index < 0) return notice("chooseTab", chooseMessage);
             window.activeTabIndex = index + 1;
         }
         const activeID = chromeTabID(window.activeTab.id());
         const target = bound || matches.find(item => item.id === activeID);
         // Chrome can change activeTab between Apple Events. Inspect only the chosen ID, then confirm it still has focus.
         const selected = target?.id === activeID ? boundTab([window], target.id) : null;
-        if (!selected || !canFocus(selected.tab.url()) || chromeTabID(window.activeTab.id()) !== selected.id) {
+        if (!selected) return notice("chooseTab", chooseMessage);
+        const finalURL = selected.tab.url();
+        if (!canFocus(finalURL)) return notice("chooseTab", chooseMessage);
+        // The same tab can finish another navigation or switch owners between selection and foregrounding.
+        if (expectedOwner && (scopeScript || personalURLs.includes(finalURL))) {
+            if (!scopeScript || !personalURLs.includes(finalURL) ||
+                selected.tab.execute({ javascript: scopeScript }) !== verifiedDocument) return notice("chooseTab", chooseMessage);
+        }
+        if (chromeTabID(window.activeTab.id()) !== selected.id) {
             return notice("chooseTab", chooseMessage);
         }
     }
@@ -116,14 +140,14 @@ function failure(error) {
 /** Return a recovery action when the tab's current URL leaves the self-scoped dashboard. */
 function redirected(url) {
     if (personalURLs.includes(url)) return null;
-    if (signInURLPattern.test(url)) {
+    if (isSignInDestination(url)) {
         return notice("signin", "Sign in to CodeRabbit in Chrome with 1Password, then reopen the rabbit.");
     }
     return notice("chooseTab", chooseMessage);
 }
 
 /** Read a specific tab in place. Refresh waits for a new document; check can reuse a verified young one. */
-function readTab(source, reader, action) {
+function readTab(source, reader, action, expectedOwner) {
     const { tab, id } = source;
     if (chromeTabID(tab.id()) !== id) return notice("chooseTab", chooseMessage);
     const startRedirect = redirected(tab.url());
@@ -149,6 +173,7 @@ function readTab(source, reader, action) {
             location.reload();
             return JSON.stringify({ reloading: documentTime });
         }
+        const expectedAccount = ${JSON.stringify(expectedOwner || null)};
         return JSON.stringify({ documentTime, sample: ${reader} });
     })`;
     let lastReloaded = null;
@@ -179,7 +204,7 @@ function readTab(source, reader, action) {
                 }
                 const signature = [documentTime, sample.state, sample.account, sample.organization, !!sample.rate, !!sample.activity].join("|");
                 if (previous !== signature) { previous = signature; stableSince = Date.now(); }
-                if (sample.state === "signin") return JSON.stringify(sample);
+                if (sample.state === "signin" || sample.state === "chooseTab") return JSON.stringify(sample);
                 const complete = sample.state === "ready" && sample.rate && sample.activity;
                 const settled = sample.state !== "loading" && Date.now() - stableSince >= 4500;
                 const verifiedPartial = finalPoll && sample.state === "ready" && (sample.rate || sample.activity);
@@ -235,7 +260,7 @@ function run(args) {
         if (!source) return notice("chooseTab", chooseMessage);
         const reader = loadReader(args[1]);
         if (!reader) return notice("unavailable", "The Chrome reader is missing. Reinstall RabbitBar.");
-        return readTab(source, reader, action);
+        return readTab(source, reader, action, action === "pick" ? null : args[3]);
     } catch (error) {
         return failure(error);
     }

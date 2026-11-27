@@ -191,6 +191,74 @@ private final class ControlledLoginItem: LoginItemService {
         XCTAssertEqual(model.status, "Choose the current tab")
     }
 
+    func testReopeningDuringATimedOutChromeTabPickShowsTheTimeoutRecovery() async throws {
+        // Arrange
+        let chrome = ControlledDashboard()
+        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        model.chooseCurrentChromeTab()
+        try await waitUntil { chrome.reads.count == 1 }
+        let pendingPick = model.refresh()
+
+        // Act
+        model.willClose()
+        model.didClose()
+        model.willOpen()
+        chrome.reads.removeFirst().resume(throwing: DashboardError.unavailable("Chrome timed out. Refresh to retry."))
+        await pendingPick.value
+
+        // Assert
+        XCTAssertEqual(model.status, "Chrome timed out. Refresh to retry.")
+        XCTAssertFalse(model.needsChromeTab)
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(chrome.requests.count, 1)
+    }
+
+    func testAnOlderOpenCannotClearANewerVerifiedRefreshOfTheSameChromeTab() async throws {
+        // Arrange
+        let chrome = ControlledDashboard()
+        var pendingOpen: CheckedContinuation<DashboardOpen, Never>?
+        chrome.open = { _ in await withCheckedContinuation { pendingOpen = $0 } }
+        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        let first = model.refresh()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: reading(10, tabID: 42))
+        await first.value
+        let open = model.openDashboard()
+        try await waitUntil { pendingOpen != nil }
+
+        // Act
+        let refresh = model.refresh()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: reading(7, tabID: 42))
+        await refresh.value
+        try XCTUnwrap(pendingOpen).resume(returning: .chooseTab("Previously unavailable tab"))
+        await open.value
+
+        // Assert
+        XCTAssertEqual(model.rate?.hourly, 7)
+        XCTAssertEqual(model.status, "")
+        XCTAssertFalse(model.needsChromeTab)
+    }
+
+    func testFailedOpenPreservesTheVerifiedReadingAndShowsTheBrowserRecovery() async throws {
+        // Arrange
+        let chrome = ControlledDashboard()
+        let model = UsageModel(source: source, chromeSource: chrome, defaults: defaults)
+        let first = model.refresh()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: reading(7, tabID: 42))
+        await first.value
+        chrome.open = { _ in .failed("Chrome could not open the dashboard.") }
+
+        // Act
+        await model.openDashboard().value
+
+        // Assert
+        XCTAssertEqual(model.rate?.hourly, 7)
+        XCTAssertEqual(model.status, "Chrome could not open the dashboard.")
+        XCTAssertFalse(model.needsChromeTab)
+    }
+
     func testAccountChangeHidesBothPanelsAndAnOldResponseCannotRestoreThem() async throws {
         // Arrange
         let model = UsageModel(source: source, defaults: defaults)
@@ -226,12 +294,14 @@ private final class ControlledLoginItem: LoginItemService {
         // Arrange
         let store = defaults
         let observed = Date(timeIntervalSince1970: 12345)
-        let first = UsageModel(source: source, defaults: store, now: { observed })
+        let markers = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: markers) }
+        let first = UsageModel(source: source, defaults: store, now: { observed }, cacheFailureDirectory: markers)
         first.refresh()
         try await waitUntil { !self.source.reads.isEmpty }
         source.reads.removeFirst().resume(returning: reading(10))
         try await waitUntil { !first.busy }
-        let second = UsageModel(source: source, defaults: store)
+        let second = UsageModel(source: source, defaults: store, cacheFailureDirectory: markers)
         XCTAssertNil(second.rate)
         // Act
         second.refresh()
@@ -257,7 +327,7 @@ private final class ControlledLoginItem: LoginItemService {
                                  previousVisitRate: nil)
         for invalidData: Data? in [nil, Data("invalid-json".utf8), try JSONEncoder().encode(foreign)] {
             store.set(invalidData, forKey: UsageBrowser.app.cacheKey)
-            let relaunch = UsageModel(source: source, defaults: store)
+            let relaunch = UsageModel(source: source, defaults: store, cacheFailureDirectory: markers)
 
             // Act
             let pending = relaunch.refresh()

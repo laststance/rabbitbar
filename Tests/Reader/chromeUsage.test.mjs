@@ -15,10 +15,12 @@ function browser(profiles, modes = []) {
     const events = [];
     const urlReads = [];
     const scriptExecutions = [];
+    const panelReads = [];
     const windows = profiles.map((entries, windowIndex) => {
         let selected = 0;
         const mode = modes[windowIndex] || "normal";
-        function makeTab({ id, url = personal, age = 1000, afterPreflight, restoredAge, afterSample, replaceAfterSample, error,
+        function makeTab({ id, url = personal, age = 1000, afterPreflight, restoredAge, afterSample, replaceAfterSample,
+            sameDocument = false, reorderAfterSample = false, error,
             readings = [{ state: "ready", rate: { hourly: 10 }, activity: { days: [] } }] }) {
             let address = url;
             let timeOrigin = now - age;
@@ -46,13 +48,20 @@ function browser(profiles, modes = []) {
                         location: { href: address, reload },
                         performance: { timeOrigin },
                         Date: { now: () => now },
-                        fixtureReading() {
+                        fixtureReading(expectedAccount, scopeOnly) {
                             const sampleAccount = account;
+                            if (expectedAccount && expectedAccount !== sampleAccount) return { state: "chooseTab" };
+                            if (!scopeOnly) panelReads.push(id);
                             events.push("sample " + id);
                             if (afterSample) address = afterSample;
+                            if (reorderAfterSample && !sampled) {
+                                const active = tabs[selected];
+                                tabs.reverse();
+                                selected = tabs.indexOf(active);
+                            }
                             if (replaceAfterSample && !sampled) {
                                 account = replaceAfterSample;
-                                timeOrigin = ++now;
+                                if (!sameDocument) timeOrigin = ++now;
                             }
                             sampled = true;
                             // Keep returning the last rendered state when hydration stops advancing.
@@ -115,7 +124,8 @@ function browser(profiles, modes = []) {
     const context = vm.createContext({
         Application: () => chrome,
         ObjC: { import() {}, unwrap: value => value },
-        $: { NSString: { stringWithContentsOfFileEncodingError: () => "fixtureReading()" } },
+        $: { NSString: { stringWithContentsOfFileEncodingError: () =>
+            "fixtureReading(typeof expectedAccount === 'string' ? expectedAccount : '', typeof scopeOnly !== 'undefined' && scopeOnly)" } },
         Date: { now: () => now },
         delay: seconds => { now += seconds * 1000; },
     });
@@ -124,6 +134,7 @@ function browser(profiles, modes = []) {
         events,
         urlReads,
         scriptExecutions,
+        panelReads,
         windows,
         run(action, pin = 0, owner = "") {
             const result = context.run([action, "fixture-reader.js", String(pin), owner]);
@@ -209,6 +220,87 @@ test("a tab ID larger than the safe integer range cannot be published or silentl
     assert.equal(result.state, "unavailable");
     assert.equal(result.tabID, undefined);
     assert.deepEqual(chrome.events, []);
+});
+
+test("a restored Open withholds focus if the selected document or account changes during selection", () => {
+    for (const [nextOwner, sameDocument] of [["fixture-7", false], ["changed-owner", true]]) {
+        // Arrange a confirmed dashboard behind another tab. Only the selected document is inspected.
+        const chrome = browser([[{ id: 9 }], [{ id: 6, url: other }, { id: 7, replaceAfterSample: nextOwner, sameDocument }]]);
+
+        // Act
+        const opened = chrome.run("open", 7, "fixture-7");
+
+        // Assert
+        assert.equal(opened.state, "chooseTab");
+        assert.deepEqual([...new Set(chrome.scriptExecutions)], [7]);
+        assert.deepEqual(chrome.panelReads, []);
+        assert.equal(chrome.events.some(event => event === "activate" || event.startsWith("front ")), false);
+    }
+});
+
+test("Open selects the chosen tab by its latest index after the owner check", () => {
+    // Arrange a two-tab window that is reordered while the owner is being checked.
+    const chrome = browser([[{ id: 9 }], [{ id: 6, url: other }, { id: 7, reorderAfterSample: true }]]);
+    // Act
+    const result = chrome.run("open", 7, "fixture-7");
+    // Assert
+    assert.equal(result, "opened");
+    assert.deepEqual(chrome.events.filter(event => !event.startsWith("sample")), ["select 7", "front 1 1", "activate"]);
+    assert.deepEqual([...new Set(chrome.scriptExecutions)], [7]);
+});
+
+test("Open resumes a stable inline sign-in on the pinned official document and withholds changed or unverified states", () => {
+    const signin = { state: "signin" };
+    const scope = { state: "scope" };
+    const ready = { state: "ready" };
+    for (const [readings, succeeds] of [[[signin], true], [[signin, scope], false], [[signin, ready], false], [[scope], false]]) {
+        const chrome = browser([[{ id: 9 }], [{ id: 6, url: other }, { id: 7, readings }]]);
+        const result = chrome.run("open", 7, "fixture-7");
+        assert.equal(result.state || result, succeeds ? "opened" : "chooseTab");
+        assert.equal(chrome.events.includes("activate"), succeeds);
+        assert.deepEqual(chrome.panelReads, []);
+        assert.deepEqual([...new Set(chrome.scriptExecutions)], [7]);
+    }
+});
+
+test("bound reads send the selected owner into every document and an explicit pick can select a new owner", () => {
+    for (const action of ["read", "check"]) {
+        // Arrange and act
+        const chrome = browser([[{ id: 7 }]]);
+        const changed = chrome.run(action, 7, "different-owner");
+
+        // Assert
+        assert.equal(changed.state, "chooseTab");
+        assert.deepEqual(chrome.panelReads, []);
+        assert.equal(chrome.run(action, 7, "fixture-7").rate.hourly, 10);
+        assert.equal(chrome.run("pick", 7, "different-owner").account, "fixture-7");
+    }
+});
+
+test("the bound tab resumes only supported CodeRabbit and GitHub sign-in destinations without reading their contents", () => {
+    const supported = [
+        "https://app.coderabbit.ai", "https://app.coderabbit.ai/?next=usage",
+        "https://app.coderabbit.ai/login", "https://app.coderabbit.ai/sign-in", "https://app.coderabbit.ai/signin",
+        "https://app.coderabbit.ai/auth/github/callback", "https://app.coderabbit.ai/api/auth/signin/github",
+        "https://app.coderabbit.ai/api/auth/callback/github", "https://github.com/login/oauth/authorize",
+        "https://github.com/session", "https://github.com:443/sessions/two-factor/app"
+    ];
+    const unrelated = [
+        "https://docs.coderabbit.ai/", "https://app.coderabbit.ai.evil.invalid/login",
+        "https://app.coderabbit.ai/not-signin", "https://app.coderabbit.ai/logins",
+        "https://app.coderabbit.ai/api/auth/callback-helper/github", "https://app.coderabbit.ai/api/auth/signin",
+        "https://github.com:8443/login", "https://github.com/settings", "https://github.com/sessions-extra",
+        "https://app.coderabbit.ai@other.invalid/login"
+    ];
+    for (const [addresses, accepted] of [[supported, true], [unrelated, false]]) {
+        for (const url of addresses) {
+            const chrome = browser([[{ id: 8 }], [{ id: 7, url }]]);
+            assert.equal(chrome.run("check", 7, "fixture-7").state, accepted ? "signin" : "chooseTab", url);
+            const opened = chrome.run("open", 7, "fixture-7");
+            assert.equal(opened.state || opened, accepted ? "opened" : "chooseTab", url);
+            assert.deepEqual(chrome.scriptExecutions, [], url);
+        }
+    }
 });
 
 test("a closed bound tab cannot fall back to the only other profile", () => {

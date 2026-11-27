@@ -15,7 +15,7 @@ import OSLog
     private let browserIsRunning: (String) -> Bool
     private let browserInstance: (String) -> String?
     private let runScript: ([String]) async throws -> Data
-    private let openURL: (URL, URL?) async -> Void
+    private let openURL: (URL, URL?) async throws -> Void
     var selectionDefaults: UserDefaults?
     private struct Selection: Codable {
         let instance: String
@@ -25,6 +25,8 @@ import OSLog
     private enum Target { case tab(Int?, owner: String?), choose }
     private static let selectionKey = "confirmed-chrome-personal-tab-v1"
     private static let chooseMessage = "Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab."
+    private static let openFailure = "Couldn’t open Personal Usage. Check your browser and try again."
+    private var requiresFreshPick = false
 
     init(locateBrowser: @escaping (String) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) },
          browserIsRunning: @escaping (String) -> Bool = { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty },
@@ -34,10 +36,12 @@ import OSLog
              return "\(app.processIdentifier):\(launch.timeIntervalSinceReferenceDate.bitPattern)"
          }, runScript: @escaping ([String]) async throws -> Data = { arguments in
              try await BrowserScriptProcess.run(executable: URL(fileURLWithPath: "/usr/bin/osascript"), arguments: arguments)
-         }, openURL: @escaping (URL, URL?) async -> Void = { url, browser in
+         }, openURL: @escaping (URL, URL?) async throws -> Void = { url, browser in
              if let browser {
-                 _ = try? await NSWorkspace.shared.open([url], withApplicationAt: browser, configuration: .init())
-             } else { NSWorkspace.shared.open(url) }
+                 _ = try await NSWorkspace.shared.open([url], withApplicationAt: browser, configuration: .init())
+             } else if !NSWorkspace.shared.open(url) {
+                 throw DashboardError.unavailable("macOS could not open the URL.")
+             }
          }) {
         self.locateBrowser = locateBrowser
         self.browserIsRunning = browserIsRunning
@@ -52,11 +56,18 @@ import OSLog
         guard locateBrowser(Self.browserID) != nil else {
             throw DashboardError.unavailable("Google Chrome isn’t installed. Choose … → Read Usage From → App Window in RabbitBar, or install Google Chrome.")
         }
-        let instance = browserInstance(Self.browserID)
+        guard let instance = browserInstance(Self.browserID) else {
+            // A stopped browser has no document. A running browser with no unique launch cannot establish a tab binding.
+            guard browserIsRunning(Self.browserID) else {
+                throw DashboardError.unavailable("Open Personal Usage in your signed-in Chrome profile, leave its tab open, then reopen the rabbit.")
+            }
+            requiresFreshPick = true
+            return chooseTab()
+        }
         // An explicit selection can replace a closed tab or a binding from an earlier Chrome launch.
         let candidate = intent == .pick ? Target.tab(nil, owner: nil) : target(for: tabID, instance: instance)
         guard case .tab(let pin, let owner) = candidate else { return chooseTab() }
-        let data = try await invoke(intent.rawValue, tabID: pin)
+        let data = try await invoke(intent.rawValue, tabID: pin, owner: owner)
         guard var sample = try? JSONDecoder().decode(PageResult.self, from: data) else {
             Self.logger.notice("The Chrome helper returned an unreadable result.")
             throw DashboardError.unavailable("Couldn’t read Personal Usage in Chrome. Open the dashboard and refresh.")
@@ -67,9 +78,12 @@ import OSLog
         if sample.state == "ready", (sample.tabID ?? 0) <= 0 {
             throw DashboardError.unavailable("Couldn’t verify the source tab. Open Personal Usage and refresh.")
         }
-        guard instance == browserInstance(Self.browserID) else { return chooseTab() }
-        if sample.state == "ready", let id = sample.tabID, let account = sample.account {
-            guard pin == nil || pin == id, owner == nil || owner == account else { return chooseTab() }
+        guard instance == browserInstance(Self.browserID) else {
+            requiresFreshPick = true
+            return chooseTab()
+        }
+        if sample.state == "ready" {
+            guard pin == nil || pin == sample.tabID, owner == nil || owner == sample.account else { return chooseTab() }
             // Carry the launch with this exact read, even if an older request completes out of order.
             sample.chromeInstance = instance
         }
@@ -83,11 +97,13 @@ import OSLog
         let selection = Selection(instance: instance, tabID: id, account: account)
         guard let bytes = try? JSONEncoder().encode(selection) else { return }
         selectionDefaults?.set(bytes, forKey: Self.selectionKey)
+        requiresFreshPick = false
     }
 
     /// A persisted tab ID belongs only to its original Chrome process. Legacy accounts require a fresh choice.
     private func target(for tabID: Int?, instance: String?) -> Target {
-        guard let defaults = selectionDefaults else { return .tab(tabID, owner: nil) }
+        guard !requiresFreshPick else { return .choose }
+        guard let defaults = selectionDefaults else { return tabID == nil ? .tab(nil, owner: nil) : .choose }
         let owner = defaults.string(forKey: UsageModel.chromeOwnerKey)
         if defaults.object(forKey: Self.selectionKey) != nil {
             guard let bytes = defaults.data(forKey: Self.selectionKey),
@@ -97,8 +113,9 @@ import OSLog
                   tabID == nil || tabID == selected.tabID else { return .choose }
             return .tab(selected.tabID, owner: selected.account)
         }
-        if tabID == nil, owner != nil || defaults.data(forKey: UsageBrowser.chrome.cacheKey) != nil { return .choose }
-        return .tab(tabID, owner: owner)
+        // A tab number without its original Chrome launch cannot be carried into another process.
+        guard tabID == nil, owner == nil, defaults.data(forKey: UsageBrowser.chrome.cacheKey) == nil else { return .choose }
+        return .tab(nil, owner: nil)
     }
 
     private func chooseTab() -> PageResult {
@@ -109,22 +126,37 @@ import OSLog
     /// Open the source in the same profile. The normal URL handler also works before Automation is granted.
     func openDashboard(tabID: Int?) async -> DashboardOpen {
         let browser = locateBrowser(Self.browserID)
+        // Explicit Open starts the installed browser or hands the official URL to the default browser when absent.
+        guard browser != nil, browserIsRunning(Self.browserID) else {
+            return await openOfficialURL(in: browser)
+        }
         guard case .tab(let pin, let owner) = target(for: tabID, instance: browserInstance(Self.browserID)) else {
             return .chooseTab(Self.chooseMessage)
         }
-        if browser != nil, browserIsRunning(Self.browserID), let data = try? await invoke("open", tabID: pin, owner: owner) {
+        do {
+            let data = try await invoke("open", tabID: pin, owner: owner)
             if String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "opened" {
                 return .opened
             }
             // An explicit choice belongs in RabbitBar. A generic URL launch could select another Chrome profile.
-            if let result = try? JSONDecoder().decode(PageResult.self, from: data), result.state == "chooseTab" {
-                return .chooseTab(result.message ?? "Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab.")
+            if let result = try? JSONDecoder().decode(PageResult.self, from: data) {
+                if result.state == "chooseTab" { return .chooseTab(result.message ?? Self.chooseMessage) }
+                if result.state == "unavailable", pin != nil { return .failed(result.message ?? Self.openFailure) }
             }
+        } catch {
+            if pin != nil { return .failed(error.localizedDescription) }
         }
         // A generic URL may foreground an unrelated profile when the confirmed tab cannot be verified.
-        if pin != nil { return .chooseTab(Self.chooseMessage) }
-        await openURL(Self.dashboard, browser)
-        return .opened
+        if pin != nil { return .failed(Self.openFailure) }
+        return await openOfficialURL(in: browser)
+    }
+
+    /// Report whether macOS accepted the explicit URL handoff, including a stopped browser's first launch.
+    private func openOfficialURL(in browser: URL?) async -> DashboardOpen {
+        do {
+            try await openURL(Self.dashboard, browser)
+            return .opened
+        } catch { return .failed(Self.openFailure) }
     }
 
     private func invoke(_ action: String, tabID: Int?, owner: String? = nil) async throws -> Data {

@@ -32,6 +32,9 @@ const ownHref = `href="${dashboard}?view=my"`;
 const fixtures = {
   own: {},
   scopeOnly: { scopeOnly: true },
+  matchingOwner: { expectedAccount: "github:222" },
+  differentOwner: { expectedAccount: "github:333" },
+  inlineSignIn: { scopeOnly: true, expectedAccount: "github:222", html: "<main><button>Sign in</button></main>" },
   zeroDocumentOrigin: { timeOrigin: 0 },
   missingDocumentOrigin: { timeOrigin: null },
   wrongOrg: { html: markup.replace("laststance avatar", "another-team avatar") },
@@ -75,13 +78,20 @@ try {
     const fixtures = ${JSON.stringify(fixtures)};
     const original = ${JSON.stringify(markup)};
     const dashboard = ${JSON.stringify(dashboard)};
-    const read = new Function("location", "scopeOnly", "performance", "return " + ${JSON.stringify(reader)});
+    const read = new Function("location", "scopeOnly", "performance", "expectedAccount", "return " + ${JSON.stringify(reader)});
     const results = { documentTimeOrigin: performance.timeOrigin };
     for (const [id, fixture] of Object.entries(fixtures)) {
       document.querySelector("base").href = fixture.url || dashboard;
       document.body.innerHTML = fixture.html || original;
       const timing = "timeOrigin" in fixture ? { timeOrigin: fixture.timeOrigin } : performance;
-      results[id] = read(new URL(fixture.url || dashboard), fixture.scopeOnly || false, timing);
+      let panelQueries = 0;
+      const main = document.querySelector("main");
+      if (main && fixture.expectedAccount) {
+        const query = main.querySelectorAll.bind(main);
+        main.querySelectorAll = selector => { panelQueries++; return query(selector); };
+      }
+      results[id] = read(new URL(fixture.url || dashboard), fixture.scopeOnly || false, timing, fixture.expectedAccount);
+      if (fixture.expectedAccount) results[id].panelQueries = panelQueries;
     }
     document.body.textContent = "RESULT=" + btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(results))));
   `;
@@ -114,6 +124,21 @@ test("verified personal figures expose the reported rate, daily bounds and three
     { date: "2026-11-23", within: 2, limited: 1, credits: 3 },
     { date: "2026-11-24", within: 0, limited: 0, credits: 0 },
   ]);
+});
+
+test("a bound dashboard reads panels only after its current document identifies the expected owner", () => {
+  // Assert the headless Chrome fixture actually reads both panels for the selected owner.
+  assert.ok(results.matchingOwner.panelQueries > 0);
+  assert.equal(results.matchingOwner.rate.hourly, 10);
+  assert.equal(results.matchingOwner.activity.days.length, 3);
+  // The different owner is detected before either figure is queried or returned.
+  assert.equal(results.differentOwner.panelQueries, 0);
+  assert.equal(results.differentOwner.state, "chooseTab");
+  assert.equal(results.differentOwner.rate, null);
+  assert.equal(results.differentOwner.activity, null);
+  assert.equal(results.inlineSignIn.state, "signin");
+  assert.equal(results.inlineSignIn.panelQueries, 0);
+  assert.equal(results.inlineSignIn.rate, null);
 });
 
 test("a legitimate zero rate or empty final day remains visible", () => {

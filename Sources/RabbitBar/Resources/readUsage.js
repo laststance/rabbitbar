@@ -56,7 +56,12 @@
   if (!Number.isFinite(documentTimeOrigin) || documentTimeOrigin <= 0) {
     return result("unavailable", "The dashboard document could not be verified. Refresh to try again.");
   }
-  output.account = "github:" + avatar;
+  const account = "github:" + avatar;
+  // A pinned Chrome read must confirm its owner in this document before querying either personal figure.
+  if (typeof expectedAccount === "string" && expectedAccount !== account) {
+    return result("chooseTab", "The Chrome account changed. Select your Personal Usage tab, then choose Use Current Chrome Tab.");
+  }
+  output.account = account;
   output.organization = "laststance";
   if (typeof scopeOnly !== "undefined" && scopeOnly) return result("ready", "");
 

@@ -10,6 +10,7 @@ enum DashboardRead: String {
 enum DashboardOpen {
     case opened
     case chooseTab(String)
+    case failed(String)
 }
 
 /// Both browser sources return the same verified dashboard reading.
@@ -144,6 +145,7 @@ struct UsageReadDiagnostic {
     private var signInCompletedDuringRead = false
     private var boundChromeTab: Int?
     private var latestOpen: UUID?
+    private var verifiedChromeReadRevision = 0
     static let chromeOwnerKey = "confirmed-chrome-personal-owner"
 
     /// The installed app reuses a source-only failure marker across launches alongside its existing preferences.
@@ -178,8 +180,7 @@ struct UsageReadDiagnostic {
     private func attachSource() {
         record = nil
         cacheFailure = nil
-        if let data = cache.data(for: browser),
-           var saved = try? JSONDecoder().decode(SavedUsage.self, from: data),
+        if var saved = cache.snapshot(for: browser),
            !saved.account.isEmpty, saved.organization.lowercased() == "laststance" {
             saved.discardPanelsWithoutValidDates(asOf: now())
             if saved.rate?.isValid != false, saved.activity?.isValid != false { record = saved }
@@ -295,9 +296,10 @@ struct UsageReadDiagnostic {
                 if retry { self.load(.check) }
             }
             if reopened {
-                // Keep the user's explicit tab choice, then sample that tab again for the new visit.
-                if intent == .pick {
-                    guard case .success(let result) = observation, let identity = result.verifiedIdentity,
+                guard intent == .pick else { return }
+                // Only a completed selection can bind a tab for the new visit. Preserve errors from the attempted pick.
+                if case .success(let result) = observation {
+                    guard let identity = result.verifiedIdentity,
                           let tabID = result.tabID, tabID > 0 else {
                         recheckVisit = false
                         self.requestChromeTab("Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab.")
@@ -305,8 +307,9 @@ struct UsageReadDiagnostic {
                         return
                     }
                     self.bindChromeTab(result, account: identity.account)
+                    return
                 }
-                return
+                recheckVisit = false
             }
             switch observation {
             case .success(let result):
@@ -339,18 +342,25 @@ struct UsageReadDiagnostic {
         latestOpen = request
         let owner = generation
         let visit = visitID
+        let revision = verifiedChromeReadRevision
         let tab = browser == .chrome ? boundChromeTab : nil
         return Task { [weak self, source] in
             let result = await source.openDashboard(tabID: tab)
-            guard let self, case .chooseTab(let message) = result, latestOpen == request,
-                  generation == owner, visitID == visit, browser == .chrome, boundChromeTab == tab else { return }
-            // A reading already in flight for that missing or ambiguous tab can no longer restore its figures.
-            generation += 1
-            task?.cancel()
-            task = nil
-            busy = false
-            signInCompletedDuringRead = false
-            requestChromeTab(message)
+            guard let self, latestOpen == request, generation == owner, visitID == visit,
+                  verifiedChromeReadRevision == revision, browser == .chrome, boundChromeTab == tab else { return }
+            switch result {
+            case .opened: return
+            case .failed(let message):
+                status = message
+            case .chooseTab(let message):
+                // A reading already in flight for that missing or ambiguous tab can no longer restore its figures.
+                generation += 1
+                task?.cancel()
+                task = nil
+                busy = false
+                signInCompletedDuringRead = false
+                requestChromeTab(message)
+            }
         }
     }
     func quit() { NSApp.terminate(nil) }
@@ -430,6 +440,7 @@ struct UsageReadDiagnostic {
                 return .chooseTab
             }
             bindChromeTab(result, account: identity)
+            verifiedChromeReadRevision += 1
         }
         // Keep a prior-visit comparison only across observations of precisely the same person and organization.
         let same = record?.account == identity && record?.organization.lowercased() == org.lowercased()

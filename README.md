@@ -26,7 +26,7 @@ If several Personal Usage tabs are open, bring the intended tab forward in Chrom
 
 New installations use **Google Chrome**. The Chrome reader gets the usage figures from the rendered official page while Chrome retains its own credentials. RabbitBar checks the signed-in GitHub identity and organization, then saves the verified usage on this Mac. Each browser source has a separate local cache.
 
-Upgrades retain an existing verified **App Window** session. To use a Chrome passkey with that setup, choose **… → Read Usage From → Google Chrome**. The optional **App Window** uses WebKit's own session, reuses verified readings for up to a minute, and labels cached offline readings with their retrieval time.
+Upgrades retain an existing verified **App Window** session. To use a Chrome passkey with that setup, choose **… → Read Usage From → Google Chrome**. The optional **App Window** uses WebKit's own session, reuses verified readings for up to a minute, and labels cached offline readings with their retrieval time. After a Mac restart or an upgrade from an older cache, open Personal Usage online once before using saved figures offline.
 
 If Chrome is missing, choose **… → Read Usage From → App Window** to read through WebKit. While Google Chrome is selected, **Open Personal Usage** opens the official site in your default browser when Chrome is unavailable.
 

@@ -1,6 +1,18 @@
 import XCTest
 @testable import RabbitBar
 
+/// Forces the failed preference commit even when the platform has no further buffered writes.
+private final class RevocationPreferences: UserDefaults {
+    var rejectWrites = false
+    private(set) var rejectedCommits = 0
+
+    override func synchronize() -> Bool {
+        guard rejectWrites else { return super.synchronize() }
+        rejectedCommits += 1
+        return false
+    }
+}
+
 /// Supplies an isolated browser result for the coordinator's real read and persistence paths.
 @MainActor private final class FixtureUsageSource: UsageSource {
     var onDashboardReady: (() -> Void)?
@@ -33,13 +45,19 @@ import XCTest
                           now: @escaping () -> Date = { Date(timeIntervalSince1970: 300) }) throws -> UsageModel {
         let suite = "RabbitBarPanelDates-" + UUID().uuidString
         let store = try XCTUnwrap(UserDefaults(suiteName: suite))
-        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let markers = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cache = UsageCache(defaults: store, failureDirectory: markers)
+        addTeardownBlock {
+            cache.discard(.app)
+            store.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: markers)
+        }
         let sample = reading(7)
         let saved = SavedUsage(account: "fixture-private-handle", organization: "laststance", rate: sample.rate,
             rateRetrieved: rateTime.map(Date.init(timeIntervalSince1970:)), activity: sample.activity,
             activityRetrieved: chartTime.map(Date.init(timeIntervalSince1970:)), previousVisitRate: 6)
-        store.set(try JSONEncoder().encode(saved), forKey: UsageBrowser.app.cacheKey)
-        return UsageModel(source: source, defaults: store, now: now)
+        try cache.save(saved, for: .app)
+        return UsageModel(source: source, defaults: store, now: now, cacheFailureDirectory: markers)
     }
 
     func testOfflineRelaunchKeepsDatedActivityWhenTheRateDateIsMissingOrInTheFuture() async throws {
@@ -164,8 +182,9 @@ import XCTest
         let oldRecord = SavedUsage(account: "fixture-private-handle", organization: "laststance", rate: previous.rate,
                                    rateRetrieved: Date(timeIntervalSince1970: 100), activity: previous.activity,
                                    activityRetrieved: Date(timeIntervalSince1970: 100), previousVisitRate: 10)
-        store.set(try JSONEncoder().encode(oldRecord), forKey: UsageBrowser.app.cacheKey)
-        XCTAssertTrue(store.synchronize())
+        try UsageCache(defaults: store, failureDirectory: markers).save(oldRecord, for: .app)
+        XCTAssertTrue(files.fileExists(atPath: preferences.appendingPathComponent("original.plist").path),
+                      "The write-failure fixture requires the original preference file at the directory being moved.")
         let source = FixtureUsageSource(.success(reading(7)))
         var events: [UsageReadDiagnostic] = []
         let model = UsageModel(source: source, defaults: store, now: { Date(timeIntervalSince1970: 300) },
@@ -199,12 +218,12 @@ import XCTest
 
         // Arrange a fresh domain from the actual surviving plist, bypassing the old domain's in-process cache.
         let diskPlist = try Data(contentsOf: archived.appendingPathComponent("original.plist"))
-        let diskValues = try XCTUnwrap(PropertyListSerialization.propertyList(from: diskPlist, format: nil) as? [String: Data])
-        let survivingData = try XCTUnwrap(diskValues[UsageBrowser.app.cacheKey])
+        let diskValues = try XCTUnwrap(PropertyListSerialization.propertyList(from: diskPlist, format: nil) as? [String: Any])
+        let survivingData = try XCTUnwrap(diskValues[UsageBrowser.app.cacheKey] as? Data)
         XCTAssertEqual(try JSONDecoder().decode(SavedUsage.self, from: survivingData).previousVisitRate, 10)
         let restored = root.appendingPathComponent("relaunched")
         let reopened = try XCTUnwrap(UserDefaults(suiteName: restored.path))
-        reopened.set(survivingData, forKey: UsageBrowser.app.cacheKey)
+        for (key, value) in diskValues { reopened.set(value, forKey: key) }
         XCTAssertTrue(reopened.synchronize())
         let relaunch = UsageModel(source: source, defaults: reopened, cacheFailureDirectory: markers)
 
@@ -233,7 +252,7 @@ import XCTest
         XCTAssertEqual(nextLaunch.rate?.hourly, 9)
     }
 
-    func testUnmarkedLegacyCacheRequiresAWritableMarkerDirectoryEvenWhenTheDirectoryIsMissing() throws {
+    func testUnmarkedLegacyUsageNeedsALiveReadingAfterMarkerPermissionsRecover() throws {
         // Arrange
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent("RabbitBarLegacy-" + UUID().uuidString)
@@ -246,25 +265,30 @@ import XCTest
             try? files.removeItem(at: root)
         }
         let store = try XCTUnwrap(UserDefaults(suiteName: root.appendingPathComponent("preferences").path))
-        let existing = Data("existing preference bytes".utf8)
-        store.set(existing, forKey: UsageBrowser.app.cacheKey)
+        let sample = reading(7)
+        let saved = SavedUsage(account: "fixture-private-handle", organization: "laststance", rate: sample.rate,
+                               rateRetrieved: Date(timeIntervalSince1970: 100), activity: nil,
+                               activityRetrieved: nil, previousVisitRate: nil)
+        store.set(try JSONEncoder().encode(saved), forKey: UsageBrowser.app.cacheKey)
         XCTAssertTrue(store.synchronize())
         let cache = UsageCache(defaults: store, failureDirectory: markers)
 
         // Act and assert that a missing directory under an unwritable parent cannot establish trust.
         try files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parent.path)
-        XCTAssertNil(cache.data(for: .app))
+        XCTAssertNil(cache.snapshot(for: .app))
 
-        // Act and assert that a healthy first launch can adopt the original preferences.
+        // Repaired permissions alone cannot attest to this legacy account.
         try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
-        XCTAssertEqual(cache.data(for: .app), existing)
-        try files.createDirectory(at: markers, withIntermediateDirectories: true)
+        XCTAssertNil(cache.snapshot(for: .app)?.rate)
+        try cache.save(saved, for: .app)
+        defer { cache.discard(.app) }
+        XCTAssertEqual(cache.snapshot(for: .app)?.rate?.hourly, 7)
         try files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: markers.path)
 
-        // Assert the empty, readable 0555 directory cannot establish trust either.
-        XCTAssertEqual(try files.contentsOfDirectory(atPath: markers.path), [])
+        // The receipt in a readable 0555 directory cannot override the inability to record a storage fault.
+        XCTAssertFalse(files.fileExists(atPath: markers.appendingPathComponent("app").path))
         XCTAssertThrowsError(try Data().write(to: markers.appendingPathComponent("probe")))
-        XCTAssertNil(cache.data(for: .app))
+        XCTAssertNil(cache.snapshot(for: .app))
     }
 
     func testFailedPreferencesAndReadOnlyMarkersHideTheSurvivingOldRateBeforeAndAfterPermissionsRecover() async throws {
@@ -285,8 +309,9 @@ import XCTest
         let old = SavedUsage(account: "fixture-private-handle", organization: "laststance", rate: earlier.rate,
                              rateRetrieved: Date(timeIntervalSince1970: 100), activity: earlier.activity,
                              activityRetrieved: Date(timeIntervalSince1970: 100), previousVisitRate: 10)
-        store.set(try JSONEncoder().encode(old), forKey: UsageBrowser.app.cacheKey)
-        XCTAssertTrue(store.synchronize())
+        try UsageCache(defaults: store, failureDirectory: markers).save(old, for: .app)
+        XCTAssertTrue(files.fileExists(atPath: preferences.appendingPathComponent("original.plist").path),
+                      "The double-failure fixture requires its saved preference file in the directory being moved.")
         let source = FixtureUsageSource(.success(reading(7)))
         var events: [UsageReadDiagnostic] = []
         let model = UsageModel(source: source, defaults: store, cacheFailureDirectory: markers,
@@ -304,13 +329,13 @@ import XCTest
         XCTAssertNil(model.previousRate)
         XCTAssertEqual(model.status, "Couldn’t save this reading. Check that RabbitBar can write to its Application Support folder.")
         XCTAssertEqual(events.map(\.outcome), [.cacheMarkerUnavailable])
-        XCTAssertEqual(try files.contentsOfDirectory(atPath: markers.path), [])
+        XCTAssertFalse(files.fileExists(atPath: markers.appendingPathComponent("app").path))
         let disk = try Data(contentsOf: archived.appendingPathComponent("original.plist"))
-        let oldValues = try XCTUnwrap(PropertyListSerialization.propertyList(from: disk, format: nil) as? [String: Data])
-        let surviving = try XCTUnwrap(oldValues[UsageBrowser.app.cacheKey])
+        let oldValues = try XCTUnwrap(PropertyListSerialization.propertyList(from: disk, format: nil) as? [String: Any])
+        let surviving = try XCTUnwrap(oldValues[UsageBrowser.app.cacheKey] as? Data)
         XCTAssertEqual(try JSONDecoder().decode(SavedUsage.self, from: surviving).previousVisitRate, 10)
         let restored = try XCTUnwrap(UserDefaults(suiteName: root.appendingPathComponent("restored").path))
-        restored.set(surviving, forKey: UsageBrowser.app.cacheKey)
+        for (key, value) in oldValues { restored.set(value, forKey: key) }
         XCTAssertTrue(restored.synchronize())
         source.result = .failure(DashboardError.transport("Dashboard offline"))
 
@@ -338,6 +363,89 @@ import XCTest
         let nextLaunch = UsageModel(source: source, defaults: restored, cacheFailureDirectory: markers)
         await nextLaunch.refresh().value
         XCTAssertEqual(nextLaunch.rate?.hourly, 9)
+    }
+
+    func testSignOutWithUnwritablePreferencesAndBothMarkerLocationsCannotRestoreTheFormerAccount() async throws {
+        // Arrange a genuinely committed reading, then make every filesystem revocation path fail.
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent("RabbitBarRevocation-" + UUID().uuidString)
+        let preferences = root.appendingPathComponent("preferences")
+        let archived = root.appendingPathComponent("surviving-preferences")
+        let support = root.appendingPathComponent("support")
+        let markers = support.appendingPathComponent("markers")
+        try files.createDirectory(at: preferences, withIntermediateDirectories: true)
+        try files.createDirectory(at: markers, withIntermediateDirectories: true)
+        defer {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: markers.path)
+            try? files.removeItem(at: root)
+        }
+        let defaults = try XCTUnwrap(RevocationPreferences(suiteName: preferences.appendingPathComponent("before").path))
+        let source = FixtureUsageSource(.success(reading(12)))
+        let before = UsageModel(source: source, defaults: defaults, cacheFailureDirectory: markers)
+        await before.refresh().value
+        XCTAssertEqual(before.rate?.hourly, 12)
+        let plist = preferences.appendingPathComponent("before.plist")
+        XCTAssertTrue(files.fileExists(atPath: plist.path), "The fixture needs the physical preference snapshot before the fault.")
+        try files.moveItem(at: preferences, to: archived)
+        try Data().write(to: preferences)
+        try files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: markers.path)
+        try files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: support.path)
+        XCTAssertThrowsError(try Data().write(to: markers.appendingPathComponent("probe")))
+        XCTAssertThrowsError(try Data().write(to: support.appendingPathComponent("probe")))
+
+        // Act from a new process's empty preference view. Revocation cannot rely on reading the former snapshot.
+        let disconnected = try XCTUnwrap(RevocationPreferences(suiteName: preferences.appendingPathComponent("disconnected").path))
+        disconnected.rejectWrites = true
+        XCTAssertNil(disconnected.data(forKey: UsageBrowser.app.cacheKey))
+        let signedOut = UsageModel(source: source, defaults: disconnected, cacheFailureDirectory: markers)
+        source.result = .success(PageResult(state: "signin", account: nil, organization: nil, rate: nil, activity: nil, message: nil))
+        await signedOut.refresh().value
+        XCTAssertTrue(signedOut.needsSignIn)
+        XCTAssertNil(signedOut.rate)
+        XCTAssertGreaterThan(disconnected.rejectedCommits, 0)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: support.path)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: markers.path)
+        let bytes = try Data(contentsOf: archived.appendingPathComponent("before.plist"))
+        let surviving = try XCTUnwrap(PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any])
+        XCTAssertNotNil(surviving[UsageBrowser.app.cacheKey])
+        let next = try XCTUnwrap(UserDefaults(suiteName: root.appendingPathComponent("after").path))
+        for (key, value) in surviving { next.set(value, forKey: key) }
+        XCTAssertTrue(next.synchronize())
+        source.result = .failure(DashboardError.transport("Offline"))
+        let after = UsageModel(source: source, defaults: next, cacheFailureDirectory: markers)
+        await after.refresh().value
+
+        // Assert
+        XCTAssertNil(after.account)
+        XCTAssertNil(after.rate)
+        XCTAssertNil(after.activity)
+        XCTAssertEqual(after.status, "Offline")
+    }
+
+    func testANewerVerifiedSaveCannotAuthorizeThePreviousPreferenceSnapshot() throws {
+        // Arrange
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("RabbitBarGrant-" + UUID().uuidString)
+        let store = try XCTUnwrap(UserDefaults(suiteName: root.appendingPathComponent("preferences").path))
+        let cache = UsageCache(defaults: store, failureDirectory: root.appendingPathComponent("markers"))
+        defer { cache.discard(.app); try? FileManager.default.removeItem(at: root) }
+        var saved = SavedUsage(account: "fixture", organization: "laststance", rate: reading(12).rate,
+                               rateRetrieved: Date(timeIntervalSince1970: 100), activity: nil,
+                               activityRetrieved: nil, previousVisitRate: nil)
+        try cache.save(saved, for: .app)
+        let earlier = try XCTUnwrap(store.data(forKey: UsageBrowser.app.cacheKey))
+        let evidenceKey = UsageBrowser.app.cacheKey + "-offline-grant-v1"
+        let earlierNonce = try XCTUnwrap(store.string(forKey: evidenceKey))
+        saved.rate = reading(7).rate
+        try cache.save(saved, for: .app)
+        XCTAssertEqual(cache.snapshot(for: .app)?.rate?.hourly, 7)
+
+        // Act
+        store.set(earlier, forKey: UsageBrowser.app.cacheKey)
+        store.set(earlierNonce, forKey: evidenceKey)
+
+        // Assert
+        XCTAssertNil(cache.snapshot(for: .app))
     }
 
     func testBothBrowsersReportOneTimedDiagnosticPerReadWithFreshRequestIDs() async throws {
