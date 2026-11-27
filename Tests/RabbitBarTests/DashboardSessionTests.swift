@@ -8,12 +8,33 @@ import XCTest
     var fixtureIsLoading = false
     override var isLoading: Bool { fixtureIsLoading }
     var requestedURLs: [URL] = []
+    var onLoad: (() -> Void)?
+    var documentSample: PageResult?
     override var url: URL? { currentURL }
 
     override func load(_ request: URLRequest) -> WKNavigation? {
         if let url = request.url { requestedURLs.append(url) }
+        onLoad?()
         return nil
     }
+
+    override func __callAsyncJavaScript(_ functionBody: String, arguments: [String: Any]?,
+                                        inFrame frame: WKFrameInfo?, in contentWorld: WKContentWorld,
+                                        completionHandler: (@MainActor @Sendable (Any?, Error?) -> Void)?) {
+        guard let sample = documentSample, arguments?["scopeOnly"] != nil else {
+            super.__callAsyncJavaScript(functionBody, arguments: arguments, inFrame: frame,
+                                        in: contentWorld, completionHandler: completionHandler)
+            return
+        }
+        do {
+            completionHandler?(String(decoding: try JSONEncoder().encode(sample), as: UTF8.self), nil)
+        } catch { completionHandler?(nil, error) }
+    }
+}
+
+@MainActor private final class RecordingPopupWindow: NSWindow {
+    var presented = true
+    override var isVisible: Bool { presented }
 }
 
 @MainActor private final class SignedInChrome: UsageSource {
@@ -31,7 +52,6 @@ import XCTest
 
 @MainActor final class DashboardSessionTests: XCTestCase {
     private let dashboard = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!
-    private let identity = ["app-owner", "laststance"]
     private let rate = RateReading(hourly: 10, used: 29, threshold: 50, percent: 58, observed: nil)
 
     private func response(_ status: Int, at url: URL) -> HTTPURLResponse {
@@ -108,24 +128,49 @@ import XCTest
         XCTAssertEqual(awaitingIdentity.state, "scope")
     }
 
-    func testDeadlineReturnsTheVerifiedRateOrActivityWhenItsSiblingIsStillLoading() {
+    /// Supplies the current document's reply at the WebKit boundary without network access.
+    private func scriptedReader(_ sample: PageResult) -> RecordingDashboardView {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let web = RecordingDashboardView(frame: .zero, configuration: configuration)
+        web.currentURL = dashboard
+        web.documentSample = sample
+        return web
+    }
+
+    /// A fixture load starts the same extraction loop as a committed WebKit navigation.
+    private func reportNavigation(in web: RecordingDashboardView, to session: DashboardSession) {
+        web.onLoad = { [weak session, weak web] in
+            if let session, let web { session.webView(web, didFinish: nil) }
+        }
+    }
+
+    func testPollingPublishesEitherFreshPanelAfterWaitingForItsSibling() async throws {
         // Arrange
         let day = UsageDay(date: "2026-11-27", within: 3, limited: 2, credits: 0)
         let chart = ActivityReading(period: "Nov 27", timezone: "Asia/Tokyo", days: [day])
-        var document = DashboardSession.PendingDocumentReading()
+        let rateWeb = scriptedReader(reading(rate: rate))
+        let chartWeb = scriptedReader(reading(activity: chart))
+        func session(for web: RecordingDashboardView) -> DashboardSession {
+            let session = DashboardSession(newWebView: { _ in web }, sleep: { duration in
+                if duration == .seconds(30) { try await Task.sleep(for: .seconds(4)) }
+                else { await Task.yield() }
+            })
+            reportNavigation(in: web, to: session)
+            return session
+        }
+        let rateSession = session(for: rateWeb)
+        let chartSession = session(for: chartWeb)
 
         // Act
-        document.observe(reading(rate: rate), at: dashboard)
-        let rateOnly = document.result(at: dashboard, confirmedIdentity: identity)
-        document.beginVerification()
-        document.observe(reading(activity: chart), at: dashboard)
-        let chartOnly = document.result(at: dashboard, confirmedIdentity: identity)
+        let rateOnly = try await rateSession.read(.check, tabID: nil)
+        let chartOnly = try await chartSession.read(.check, tabID: nil)
 
         // Assert
-        XCTAssertEqual(rateOnly?.rate?.hourly, 10)
-        XCTAssertNil(rateOnly?.activity)
-        XCTAssertNil(chartOnly?.rate)
-        XCTAssertEqual(chartOnly?.activity?.days.first?.total, 5)
+        XCTAssertEqual(rateOnly.rate?.hourly, 10)
+        XCTAssertNil(rateOnly.activity)
+        XCTAssertNil(chartOnly.rate)
+        XCTAssertEqual(chartOnly.activity?.days.first?.total, 5)
     }
 
     func testAReadyVisibleSnapshotCannotRestartUsageWhileANewerScopeSignalIsPending() async throws {
@@ -183,26 +228,124 @@ import XCTest
         XCTAssertEqual(web.requestedURLs.count, 1)
     }
 
-    func testReloadingTheSameURLOrLosingScopeDiscardsThePreviousPartialReading() {
-        // Arrange
-        var document = DashboardSession.PendingDocumentReading()
-        let moved = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=team")!
-        let signin = PageResult(state: "signin", account: nil, organization: nil,
-                                rate: nil, activity: nil, message: nil)
-        let partial = reading(rate: rate)
-        document.observe(partial, at: dashboard)
+    /// Expires the real read between two polls, after WebKit delivered a sample but before another
+    /// snapshot can verify either document. The outer timer bounds a broken test fixture as well.
+    private func readAtDeadline(after sample: PageResult,
+                                change: @escaping (RecordingDashboardView, RecordingDashboardView) -> Void)
+        async -> Result<PageResult, Error> {
+        let hidden = scriptedReader(sample)
+        let visible = scriptedReader(reading(rate: rate))
+        let expiry = AsyncStream<Void>.makeStream()
+        let safety = Task {
+            try await Task.sleep(for: .seconds(4))
+            expiry.continuation.finish()
+        }
+        defer { safety.cancel(); expiry.continuation.finish() }
+        var ticks = 0
+        let session = DashboardSession(newWebView: { _ in hidden }, sleep: { duration in
+            if duration == .seconds(30) {
+                for await _ in expiry.stream { break }
+            } else {
+                ticks += 1
+                change(hidden, visible)
+                expiry.continuation.yield(())
+                try await Task.sleep(for: .seconds(4))
+            }
+        })
+        session.attachVisibleSource(visible)
+        session.receiveVisibleScope(reading(rate: rate), newerSignalPending: false)
+        reportNavigation(in: hidden, to: session)
+        let result = await Task { try await session.read(.read, tabID: nil) }.result
+        XCTAssertEqual(ticks, 1)
+        return result
+    }
 
-        // Act and assert each way a previously observed panel can lose its verification.
-        XCTAssertNil(document.result(at: moved, confirmedIdentity: identity))
-        XCTAssertNil(document.result(at: dashboard, confirmedIdentity: ["new-owner", "laststance"]))
-        document.beginVerification()
-        XCTAssertNil(document.result(at: dashboard, confirmedIdentity: identity))
-        document.observe(partial, at: dashboard)
-        document.discard()
-        XCTAssertNil(document.result(at: dashboard, confirmedIdentity: identity))
-        document.observe(partial, at: dashboard)
-        document.observe(signin, at: dashboard)
-        XCTAssertNil(document.result(at: dashboard, confirmedIdentity: identity))
+    func testDeadlineWithholdsTheEarlierPanelWhenEitherDashboardSilentlyChangesAtTheSameURL() async throws {
+        // Arrange
+        let signin = PageResult(state: "signin", account: nil, organization: nil, rate: nil, activity: nil, message: nil)
+        let other = PageResult(state: "ready", account: "other-owner", organization: "laststance",
+                               rate: nil, activity: nil, message: nil)
+
+        // Act
+        let hiddenChanged = await readAtDeadline(after: reading(rate: rate)) { hidden, _ in hidden.documentSample = signin }
+        let visibleChanged = await readAtDeadline(after: reading(rate: rate)) { _, visible in visible.documentSample = other }
+
+        // Assert
+        for result in [hiddenChanged, visibleChanged] {
+            guard case .failure(DashboardError.unavailable) = result else {
+                XCTFail("A timed-out read must withhold the earlier owner's panel")
+                continue
+            }
+        }
+    }
+
+    func testCancellingWhileAnotherPanelLoadsLetsTheNextReadUseItsOwnDocument() async throws {
+        // Arrange
+        let web = scriptedReader(reading(rate: rate))
+        let firstPanel = expectation(description: "The first read is waiting for its other panel")
+        var waitingForFirstPanel = true
+        let session = DashboardSession(newWebView: { _ in web }, sleep: { duration in
+            if duration == .seconds(30) { try await Task.sleep(for: .seconds(4)) }
+            else if waitingForFirstPanel {
+                waitingForFirstPanel = false
+                firstPanel.fulfill()
+                try await Task.sleep(for: .seconds(4))
+            } else { await Task.yield() }
+        })
+        reportNavigation(in: web, to: session)
+        let first = Task { try await session.read(.read, tabID: nil) }
+        await fulfillment(of: [firstPanel], timeout: 2)
+
+        // Act
+        first.cancel()
+        let cancelled = await first.result
+        web.documentSample = reading(rate: RateReading(hourly: 21, used: 2, threshold: 10, percent: 20, observed: nil))
+        let next = try await session.read(.read, tabID: nil)
+
+        // Assert
+        guard case .failure(is CancellationError) = cancelled else { return XCTFail("The first read must cancel") }
+        XCTAssertEqual(next.rate?.hourly, 21)
+    }
+
+    func testDeadlinePreservesAnExplicitScopeDenialForTheCurrentDashboard() async throws {
+        // Arrange
+        let denied = PageResult(state: "scope", account: nil, organization: nil, rate: nil, activity: nil,
+                                message: "Select your own Personal Usage view.")
+
+        // Act
+        let result = try await readAtDeadline(after: denied) { _, _ in }.get()
+
+        // Assert
+        XCTAssertEqual(result.state, "scope")
+        XCTAssertNil(result.rate)
+        XCTAssertNil(result.activity)
+    }
+
+    func testOpenReturnsToPersonalUsageUnlessAVisiblePopupIsStillASupportedSignIn() throws {
+        // Arrange
+        _ = NSApplication.shared
+        let source = scriptedReader(reading(rate: rate))
+        let session = DashboardSession(newWebView: { _ in source })
+        let main = session.windowForOpen(among: [])
+        let popup = RecordingPopupWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+        let page = scriptedReader(reading(rate: rate))
+        popup.contentView = page
+        page.currentURL = try XCTUnwrap(URL(string: "https://docs.coderabbit.ai/"))
+
+        // Act and assert each Open as the same popup navigates and closes.
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
+        page.currentURL = try XCTUnwrap(URL(string: "https://github.com/login/oauth/authorize"))
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === popup)
+        let documentation = RecordingPopupWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+        let docs = scriptedReader(reading(rate: rate))
+        docs.currentURL = try XCTUnwrap(URL(string: "https://docs.coderabbit.ai/"))
+        documentation.contentView = docs
+        XCTAssertTrue(session.windowForOpen(among: [documentation, popup]) === popup)
+        page.currentURL = try XCTUnwrap(URL(string: "https://docs.coderabbit.ai/"))
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
+        page.currentURL = try XCTUnwrap(URL(string: "https://github.com/sessions/two-factor/app"))
+        popup.presented = false
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
     }
 
     func testOpenRetriesTheFirstOfflineNavigationAndPreservesANewerProviderSignIn() throws {

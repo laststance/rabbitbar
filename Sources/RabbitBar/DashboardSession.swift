@@ -22,6 +22,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     private static let dashboard = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!
     private let store = WKWebsiteDataStore.default()
     private let newWebView: @MainActor (WKWebViewConfiguration) -> WKWebView
+    private let sleep: @MainActor (Duration) async throws -> Void
     private var source: WKWebView?
     private var sourceWindow: NSWindow?
     private var popups: [ObjectIdentifier: NSWindow] = [:]
@@ -43,41 +44,14 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     private var readID: UUID?
     private var extraction: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
-    private var pendingDocument = PendingDocumentReading()
+    private var pendingScopeDenial: (url: URL, value: PageResult)?
 
     init(newWebView: @escaping @MainActor (WKWebViewConfiguration) -> WKWebView = {
         WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 850), configuration: $0)
-    }) {
+    }, sleep: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.newWebView = newWebView
+        self.sleep = sleep
         super.init()
-    }
-
-    /// Holds the current document's last observation while the reader waits for a second panel.
-    struct PendingDocumentReading {
-        private var latest: (url: URL, value: PageResult)?
-
-        mutating func observe(_ value: PageResult, at url: URL) {
-            latest = (url, value)
-        }
-
-        /// A new verification may be suspended when the deadline fires. Keep an explicit scope denial.
-        mutating func beginVerification() {
-            if latest?.value.state == "ready" { latest = nil }
-        }
-
-        mutating func discard() { latest = nil }
-
-        /// A deadline may return one panel only while the document and verified owner still match.
-        func result(at url: URL?, confirmedIdentity: [String]?) -> PageResult? {
-            guard let latest, latest.url == url else { return nil }
-            let value = latest.value
-            if value.state == "scope" { return value }
-            guard value.state == "ready", let account = value.account, !account.isEmpty,
-                  let org = value.organization, org.lowercased() == "laststance",
-                  confirmedIdentity == [account, org],
-                  value.rate?.isValid == true || value.activity?.isValid == true else { return nil }
-            return value
-        }
     }
 
     private lazy var readerScript: String? = {
@@ -91,19 +65,30 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
 
     /// Opens the visible source or returns focus to a provider sign-in flow already in progress.
     func openDashboard(tabID: Int?) async -> DashboardOpen {
-        let providerWindow = popups.values.first(where: \.isVisible)
-        if sourceWindow == nil {
-            let web = makeWebView()
-            attachVisibleSource(web)
-            sourceWindow = makeWindow(web, title: "CodeRabbit · Personal Usage")
-            resumePersonalView = true
-            visibleNavigation = web.load(URLRequest(url: Self.dashboard))
-        } else if providerWindow == nil {
-            prepareExistingWindowForOpen()
-        }
+        let window = windowForOpen(among: popups.values)
         NSApp.activate(ignoringOtherApps: true)
-        (providerWindow ?? sourceWindow)?.makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
         return .opened
+    }
+
+    /// Resolves the owner's explicit Open request. An active provider keeps focus while other popups
+    /// leave the Personal Usage window available, even when a popup has navigated to another site.
+    func windowForOpen(among popupWindows: some Sequence<NSWindow>) -> NSWindow {
+        if let sourceWindow {
+            if let provider = popupWindows.first(where: { window in
+                guard window.isVisible, let url = (window.contentView as? WKWebView)?.url else { return false }
+                return Self.isSignInDestination(url)
+            }) { return provider }
+            prepareExistingWindowForOpen()
+            return sourceWindow
+        }
+        let web = makeWebView()
+        attachVisibleSource(web)
+        let window = makeWindow(web, title: "CodeRabbit · Personal Usage")
+        sourceWindow = window
+        resumePersonalView = true
+        visibleNavigation = web.load(URLRequest(url: Self.dashboard))
+        return window
     }
 
     /// Attach the DOM and URL observers as soon as the App Window creates its browsing view.
@@ -148,8 +133,8 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             try await withCheckedThrowingContinuation { continuation in
                 pending = continuation
                 guard !Task.isCancelled else { finish(.failure(CancellationError())); return }
-                deadline = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 30_000_000_000)
+                deadline = Task { [weak self, sleep] in
+                    try? await sleep(.seconds(30))
                     guard !Task.isCancelled, let self, readID == id else { return }
                     finishWaiting(in: web, message: "The dashboard did not finish loading. Open Personal Usage or refresh.")
                 }
@@ -236,15 +221,17 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         let web = reader
         reader = nil
         readID = nil
-        pendingDocument.discard()
+        pendingScopeDenial = nil
         web?.navigationDelegate = nil
         web?.stopLoading()
         pending.resume(with: result)
     }
 
-    /// Both polling and the wall-clock limit use the most recent verified reading for this navigation.
+    /// A timeout cannot vouch for an earlier panel after a silent DOM change. Preserve an explicit
+    /// scope denial so the coordinator also revokes offline history for the affected account.
     private func finishWaiting(in web: WKWebView, message: String) {
-        if let value = sourceBlock ?? pendingDocument.result(at: web.url, confirmedIdentity: confirmedIdentity) {
+        let denial = pendingScopeDenial.flatMap { $0.url == web.url ? $0.value : nil }
+        if let value = sourceBlock ?? denial {
             finish(.success(value))
         } else {
             finish(.failure(DashboardError.unavailable(message)))
@@ -271,7 +258,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
 
     private func beginExtraction(_ web: WKWebView) {
         extraction?.cancel()
-        pendingDocument.discard()
+        pendingScopeDenial = nil
         guard let url = web.url else { return }
         guard Self.isDashboard(url) else {
             finishRedirect(url)
@@ -283,9 +270,8 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             for attempt in 0..<32 {
                 guard !Task.isCancelled, reader === web else { return }
                 // A client-side login redirect can change the URL without another didFinish callback.
-                guard let location = web.url else { pendingDocument.discard(); return }
+                guard let location = web.url else { pendingScopeDenial = nil; return }
                 if !Self.isDashboard(location) { finishRedirect(location); return }
-                pendingDocument.beginVerification()
                 do {
                     let value = try await snapshot(web, scopeOnly: false)
                     guard !Task.isCancelled, reader === web else { return }
@@ -311,14 +297,14 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
                         if attempt >= 7 { finish(.success(value)); return }
                     default: break
                     }
-                    pendingDocument.observe(value, at: location)
+                    pendingScopeDenial = value.state == "scope" ? (location, value) : nil
                 } catch {
                     guard !Task.isCancelled, reader === web else { return }
                     if !web.isLoading, attempt >= 7 {
                         finish(.failure(DashboardError.unavailable("The dashboard data could not be read. Open Personal Usage."))); return
                     }
                 }
-                try? await Task.sleep(nanoseconds: 400_000_000)
+                try? await sleep(.milliseconds(400))
             }
             guard !Task.isCancelled, reader === web else { return }
             finishWaiting(in: web, message: "Personal Usage did not provide a verified reading.")
@@ -426,7 +412,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if webView === reader {
             extraction?.cancel()
-            pendingDocument.discard()
+            pendingScopeDenial = nil
         } else if webView === source {
             cancelVisibleProbe()
             visibleNavigation = navigation

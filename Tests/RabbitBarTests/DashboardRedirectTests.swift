@@ -49,12 +49,16 @@ import XCTest
     private func readWithCache(_ event: @escaping (DashboardSession, RedirectReader) -> Void) async throws -> (UsageModel, Bool) {
         let suite = "RabbitBarRedirect-" + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let markers = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: markers)
+        }
         let rate = RateReading(hourly: 7, used: 1, threshold: 4, percent: 25, observed: nil)
         let saved = SavedUsage(account: "fixture", organization: "laststance", rate: rate,
                                rateRetrieved: Date(timeIntervalSince1970: 100), activity: nil,
                                activityRetrieved: nil, previousVisitRate: 5)
-        defaults.set(try JSONEncoder().encode(saved), forKey: UsageBrowser.app.cacheKey)
+        try UsageCache(defaults: defaults, failureDirectory: markers).save(saved, for: .app)
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         let web = RedirectReader(frame: .zero, configuration: configuration)
@@ -63,7 +67,7 @@ import XCTest
         web.onLoad = { [weak session, weak web] in
             if let session, let web { event(session, web) }
         }
-        let model = UsageModel(source: session, defaults: defaults)
+        let model = UsageModel(source: session, defaults: defaults, cacheFailureDirectory: markers)
         await model.refresh().value
         XCTAssertEqual(web.requests, [personal])
         return (model, defaults.data(forKey: UsageBrowser.app.cacheKey) != nil)
