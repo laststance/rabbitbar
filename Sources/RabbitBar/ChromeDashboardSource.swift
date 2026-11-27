@@ -29,8 +29,6 @@ import OSLog
             throw DashboardError.unavailable("Couldn’t read Personal Usage in Chrome. Open the dashboard and refresh.")
         }
         if sample.state == "unavailable" || sample.state == "loading" {
-            // Only locally defined recovery instructions are logged. Account and usage fields stay private.
-            Self.logger.notice("Chrome reading unavailable: \(sample.message ?? "loading", privacy: .private)")
             throw DashboardError.unavailable(sample.message ?? "Personal Usage is unavailable in Chrome.")
         }
         if sample.state == "ready", (sample.tabID ?? 0) <= 0 {

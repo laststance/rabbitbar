@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import OSLog
 import ServiceManagement
 
 enum DashboardRead: String {
@@ -49,6 +50,30 @@ enum UsageBrowser: String {
     }
 }
 
+/// One local event per source read. Its fields cannot contain dashboard text, identities or tab IDs.
+struct UsageReadDiagnostic {
+    enum Outcome: String {
+        case ready, partial, unavailable, signIn, unverified, chooseTab, offline, cancelled, superseded, cacheWriteFailed
+    }
+
+    let browser: UsageBrowser
+    let operation: DashboardRead
+    let outcome: Outcome
+    let durationMilliseconds: UInt64
+    let requestID: UUID
+
+    private static let logger = Logger(subsystem: "io.laststance.RabbitBar", category: "UsageRead")
+
+    /// Emits the coordinator's final outcome once a real browser read completes.
+    func log() {
+        Self.logger.notice("""
+            source=\(browser.rawValue, privacy: .public) operation=\(operation.rawValue, privacy: .public) \
+            outcome=\(outcome.rawValue, privacy: .public) duration_ms=\(durationMilliseconds) \
+            request_id=\(requestID.uuidString, privacy: .public)
+            """)
+    }
+}
+
 /// Coordinates verified readings, local cache and the rate actually seen on the previous visit.
 @MainActor final class UsageModel: ObservableObject {
     @Published private(set) var rate: RateReading?
@@ -58,7 +83,16 @@ enum UsageBrowser: String {
     @Published private(set) var previousRate: Double?
     @Published private(set) var account: String?
     @Published private(set) var organization: String?
-    @Published private(set) var status = ""
+    @Published private var readStatus = ""
+    @Published private var cacheWriteFailed = false
+    private(set) var status: String {
+        get {
+            guard cacheWriteFailed, account != nil else { return readStatus }
+            let warning = "Couldn’t save this reading for the next visit."
+            return readStatus.isEmpty ? warning : "\(readStatus) \(warning)"
+        }
+        set { readStatus = newValue }
+    }
     @Published private(set) var needsSignIn = false
     @Published private(set) var needsChromeTab = false
     @Published private(set) var busy = false
@@ -72,6 +106,8 @@ enum UsageBrowser: String {
     var canChooseBrowser: Bool { chromeSource != nil }
     private var source: UsageSource { browser == .chrome ? chromeSource ?? nativeSource : nativeSource }
     private let defaults: UserDefaults
+    private let cache: UsageCache
+    private let recordDiagnostic: (UsageReadDiagnostic) -> Void
     private let now: () -> Date
     private let loginItem: LoginItemService
     private static let preference = "personal-usage-browser"
@@ -87,12 +123,22 @@ enum UsageBrowser: String {
     private var boundChromeTab: Int?
     private static let chromeOwnerKey = "confirmed-chrome-personal-owner"
 
-    init(source: UsageSource, chromeSource: UsageSource? = nil,
-         defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init,
-         loginItem: LoginItemService = SMAppService.mainApp) {
+    /// The installed app reuses a source-only failure marker across launches alongside its existing preferences.
+    convenience init(source: UsageSource, chromeSource: UsageSource? = nil) {
+        self.init(source: source, chromeSource: chromeSource, defaults: .standard,
+                  cacheFailureDirectory: URL.applicationSupportDirectory.appending(path: "io.laststance.RabbitBar/FailedCacheWrites"))
+    }
+
+    /// An injected preferences suite stays isolated. Reopen it with the same marker directory to model a relaunch.
+    init(source: UsageSource, chromeSource: UsageSource? = nil, defaults: UserDefaults,
+         now: @escaping () -> Date = Date.init, loginItem: LoginItemService = SMAppService.mainApp,
+         cacheFailureDirectory: URL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+         recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { $0.log() }) {
         nativeSource = source
         self.chromeSource = chromeSource
         self.defaults = defaults
+        self.cache = UsageCache(defaults: defaults, failureDirectory: cacheFailureDirectory)
+        self.recordDiagnostic = recordDiagnostic
         self.now = now
         self.loginItem = loginItem
         // Preserve a working app-owned session on upgrade. New installations use the passkey-capable browser.
@@ -107,7 +153,8 @@ enum UsageBrowser: String {
 
     private func attachSource() {
         record = nil
-        if let data = defaults.data(forKey: browser.cacheKey),
+        cacheWriteFailed = false
+        if let data = cache.data(for: browser),
            let saved = try? JSONDecoder().decode(SavedUsage.self, from: data),
            !saved.account.isEmpty, saved.organization.lowercased() == "laststance",
            saved.rate?.isValid != false, saved.activity?.isValid != false {
@@ -192,10 +239,20 @@ enum UsageBrowser: String {
         if let task { return task }
         busy = true
         let owner = generation
+        let readingBrowser = browser
         let chromeVisit = browser == .chrome ? visitID : nil
         let tabID = browser == .chrome ? boundChromeTab : nil
         let started = Task { [weak self, source] in
             guard let self else { return }
+            let requestID = UUID()
+            let start = DispatchTime.now().uptimeNanoseconds
+            var outcome = UsageReadDiagnostic.Outcome.superseded
+            // Discarded generations still performed a read. Coalesced callers never create another event.
+            defer {
+                let elapsed = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                self.recordDiagnostic(UsageReadDiagnostic(browser: readingBrowser, operation: intent,
+                    outcome: outcome, durationMilliseconds: elapsed, requestID: requestID))
+            }
             let observation: Result<PageResult, Error>
             do { observation = .success(try await source.read(intent, tabID: tabID)) }
             catch { observation = .failure(error) }
@@ -218,6 +275,7 @@ enum UsageBrowser: String {
                           let tabID = result.tabID, tabID > 0 else {
                         recheckVisit = false
                         self.requestChromeTab("Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab.")
+                        outcome = .chooseTab
                         return
                     }
                     self.bindChromeTab(tabID, account: identity.account)
@@ -226,19 +284,22 @@ enum UsageBrowser: String {
             }
             switch observation {
             case .success(let result):
-                self.receive(result, intent: intent)
+                outcome = self.receive(result, intent: intent)
             case .failure(let error):
                 switch error {
                 case DashboardError.transport(let reason):
                     self.showOffline(reason)
+                    outcome = .offline
                 case DashboardError.unavailable(let reason):
                     self.clearPresentation()
                     self.needsSignIn = false
                     self.needsChromeTab = false
                     self.status = reason
+                    outcome = .unavailable
                 default:
                     self.clearPresentation()
                     self.status = "Couldn’t read Personal Usage. Open the dashboard or refresh to try again."
+                    outcome = error is CancellationError ? .cancelled : .unavailable
                 }
             }
         }
@@ -283,7 +344,7 @@ enum UsageBrowser: String {
     private func invalidateSession(for owner: UsageBrowser) {
         // Discard a signed-out store's saved identity without disturbing another store's live read.
         guard owner == browser else {
-            defaults.removeObject(forKey: owner.cacheKey)
+            cache.discard(owner)
             return
         }
         generation += 1
@@ -303,23 +364,24 @@ enum UsageBrowser: String {
         defaults.set(account, forKey: Self.chromeOwnerKey)
     }
 
-    private func receive(_ result: PageResult, intent: DashboardRead) {
+    private func receive(_ result: PageResult, intent: DashboardRead) -> UsageReadDiagnostic.Outcome {
         if browser == .chrome, result.state == "chooseTab" {
             requestChromeTab(result.message ?? "Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab.")
-            return
+            return .chooseTab
         }
         guard let (identity, org) = result.verifiedIdentity else {
             forgetIdentity()
             needsSignIn = result.state == "signin"
             status = result.message ?? (needsSignIn ? "Sign in to see your Personal Usage." : "Open Personal Usage and confirm your laststance account.")
-            return
+            if needsSignIn { return .signIn }
+            return result.state == "scope" || result.state == "ready" ? .unverified : .unavailable
         }
         if browser == .chrome {
             // A browser may reuse a tab after a profile change. Only an explicit choice can replace its owner.
             let expected = defaults.string(forKey: Self.chromeOwnerKey) ?? record?.account
             if let expected, expected != identity, intent != .pick {
                 requestChromeTab("The Chrome account changed. Select your Personal Usage tab, then choose Use Current Chrome Tab.")
-                return
+                return .chooseTab
             }
             bindChromeTab(result.tabID, account: identity)
         }
@@ -353,14 +415,25 @@ enum UsageBrowser: String {
         canRecordVisibleRate = validRate != nil
         needsSignIn = false
         needsChromeTab = false
-        show(snapshot)
+        let outcome: UsageReadDiagnostic.Outcome
         switch (validRate, validActivity) {
-        case (nil, nil): status = result.message ?? "Refill rate and daily activity are unavailable."
-        case (nil, _): status = "Refill rate unavailable. You can inspect the official dashboard."
-        case (_, nil): status = "Daily activity unavailable. You can inspect the official dashboard."
-        default: status = ""
+        case (nil, nil):
+            status = result.message ?? "Refill rate and daily activity are unavailable."
+            outcome = .unavailable
+        case (nil, _):
+            status = "Refill rate unavailable. You can inspect the official dashboard."
+            outcome = .partial
+        case (_, nil):
+            status = "Daily activity unavailable. You can inspect the official dashboard."
+            outcome = .partial
+        default:
+            status = ""
+            outcome = .ready
         }
+        // A failed commit clears the old comparison before the new reading becomes visible.
         persist()
+        show(snapshot)
+        return cacheWriteFailed ? .cacheWriteFailed : outcome
     }
 
     private func show(_ snapshot: SavedUsage) {
@@ -384,7 +457,8 @@ enum UsageBrowser: String {
         previousRate = nil
         needsSignIn = false
         let cached = rate != nil || activity != nil
-        status = cached ? "Offline · Showing the last saved reading. Refresh to retry." : reason
+        if cached, cacheWriteFailed { status = "Offline · Showing the last reading from this session. Refresh to retry." }
+        else { status = cached ? "Offline · Showing the last saved reading. Refresh to retry." : reason }
     }
 
     private func clearPresentation() {
@@ -414,14 +488,21 @@ enum UsageBrowser: String {
         record = nil
         visitAnchor = nil
         displayedRate = nil
-        defaults.removeObject(forKey: browser.cacheKey)
+        cache.discard(browser)
+        cacheWriteFailed = false
     }
 
     private func persist() {
-        guard let record, let data = try? JSONEncoder().encode(record) else {
-            status = "Couldn’t save this reading for the next visit."
-            return
+        guard let record else { return }
+        do {
+            try cache.save(record, for: browser)
+            cacheWriteFailed = false
+        } catch {
+            // Keep the verified live reading, but a failed save cannot vouch for the preceding visit.
+            self.record?.previousVisitRate = nil
+            visitAnchor = nil
+            previousRate = nil
+            cacheWriteFailed = true
         }
-        defaults.set(data, forKey: browser.cacheKey)
     }
 }
