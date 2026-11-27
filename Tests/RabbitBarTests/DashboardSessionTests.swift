@@ -24,7 +24,7 @@ import XCTest
                    activity: nil, message: nil, tabID: 42)
     }
 
-    func openDashboard(tabID: Int?) {}
+    func openDashboard(tabID: Int?) async -> DashboardOpen { .opened }
 }
 
 @MainActor final class DashboardSessionTests: XCTestCase {

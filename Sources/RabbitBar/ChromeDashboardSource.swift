@@ -12,9 +12,23 @@ import OSLog
     private static let logger = Logger(subsystem: "io.laststance.RabbitBar", category: "Chrome")
     private let scripts: Bundle
     private let locateBrowser: (String) -> URL?
+    private let browserIsRunning: (String) -> Bool
+    private let runScript: ([String]) async throws -> Data
+    private let openURL: (URL, URL?) async -> Void
 
-    init(locateBrowser: @escaping (String) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }) {
+    init(locateBrowser: @escaping (String) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) },
+         browserIsRunning: @escaping (String) -> Bool = { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty },
+         runScript: @escaping ([String]) async throws -> Data = { arguments in
+             try await BrowserScriptProcess.run(executable: URL(fileURLWithPath: "/usr/bin/osascript"), arguments: arguments)
+         }, openURL: @escaping (URL, URL?) async -> Void = { url, browser in
+             if let browser {
+                 _ = try? await NSWorkspace.shared.open([url], withApplicationAt: browser, configuration: .init())
+             } else { NSWorkspace.shared.open(url) }
+         }) {
         self.locateBrowser = locateBrowser
+        self.browserIsRunning = browserIsRunning
+        self.runScript = runScript
+        self.openURL = openURL
         scripts = Bundle.main.url(forResource: "RabbitBar_RabbitBar", withExtension: "bundle")
             .flatMap(Bundle.init(url:)) ?? Bundle.module
     }
@@ -38,21 +52,19 @@ import OSLog
     }
 
     /// Open the source in the same profile. The normal URL handler also works before Automation is granted.
-    func openDashboard(tabID: Int?) {
-        Task {
-            guard let browser = locateBrowser(Self.browserID) else {
-                // An explicit request to visit the official page still works in the default browser.
-                NSWorkspace.shared.open(Self.dashboard)
-                return
+    func openDashboard(tabID: Int?) async -> DashboardOpen {
+        let browser = locateBrowser(Self.browserID)
+        if browser != nil, browserIsRunning(Self.browserID), let data = try? await invoke("open", tabID: tabID) {
+            if String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "opened" {
+                return .opened
             }
-            if !NSRunningApplication.runningApplications(withBundleIdentifier: Self.browserID).isEmpty,
-               let data = try? await invoke("open", tabID: tabID),
-               String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "opened" {
-                return
+            // An explicit choice belongs in RabbitBar. A generic URL launch could select another Chrome profile.
+            if let result = try? JSONDecoder().decode(PageResult.self, from: data), result.state == "chooseTab" {
+                return .chooseTab(result.message ?? "Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab.")
             }
-            let configuration = NSWorkspace.OpenConfiguration()
-            _ = try? await NSWorkspace.shared.open([Self.dashboard], withApplicationAt: browser, configuration: configuration)
         }
+        await openURL(Self.dashboard, browser)
+        return .opened
     }
 
     private func invoke(_ action: String, tabID: Int?) async throws -> Data {
@@ -62,8 +74,7 @@ import OSLog
         }
         // Waiting for Chrome or macOS consent must never stall the popover's main thread.
         do {
-            return try await BrowserScriptProcess.run(executable: URL(fileURLWithPath: "/usr/bin/osascript"),
-                arguments: ["-l", "JavaScript", script.path, action, reader.path, String(tabID ?? 0)])
+            return try await runScript(["-l", "JavaScript", script.path, action, reader.path, String(tabID ?? 0)])
         } catch is CancellationError { throw CancellationError() }
         catch BrowserScriptProcess.Failure.timedOut {
             Self.logger.notice("The Chrome helper exceeded its deadline.")

@@ -8,7 +8,7 @@ import XCTest
     var onIdentityInvalidated: (() -> Void)?
     var reads: [CheckedContinuation<PageResult, Error>] = []
     var requests: [(DashboardRead, Int?)] = []
-    func openDashboard(tabID: Int?) {}
+    func openDashboard(tabID: Int?) async -> DashboardOpen { .opened }
     func read(_ intent: DashboardRead, tabID: Int?) async throws -> PageResult {
         requests.append((intent, tabID))
         return try await withCheckedThrowingContinuation { reads.append($0) }
@@ -72,6 +72,55 @@ private final class ControlledLoginItem: LoginItemService {
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.activity?.days.last?.total, 0)
         XCTAssertNil(model.previousRate)
+    }
+
+    func testExpiredAppWindowUsageStaysHiddenUntilTheCurrentAccountIsVerified() async throws {
+        // Arrange
+        var clock = Date(timeIntervalSince1970: 1_000)
+        let model = UsageModel(source: source, defaults: defaults, now: { clock })
+        model.willOpen()
+        try await waitUntil { !self.source.reads.isEmpty }
+        source.reads.removeFirst().resume(returning: reading(10))
+        try await waitUntil { !model.busy }
+        model.didShow()
+        model.willClose()
+        model.didClose()
+
+        // Act and assert: an authenticated reading still within the minute is immediately available.
+        clock = Date(timeIntervalSince1970: 1_060)
+        model.willOpen()
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertFalse(model.busy)
+        model.didShow()
+        model.willClose()
+        model.didClose()
+
+        // Act and assert: the next visit crosses the freshness limit while its session check is pending.
+        clock = Date(timeIntervalSince1970: 1_061)
+        model.willOpen()
+        try await waitUntil { !self.source.reads.isEmpty }
+        XCTAssertNil(model.account)
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.activity)
+        model.didShow()
+        source.reads.removeFirst().resume(returning: reading(8))
+        try await waitUntil { !model.busy }
+        XCTAssertEqual(model.rate?.hourly, 8)
+        XCTAssertEqual(model.previousRate, 10)
+        model.willClose()
+        model.didClose()
+
+        // Act and assert: a later expired session never restores the last verified person's numbers.
+        clock = Date(timeIntervalSince1970: 2_000)
+        model.willOpen()
+        try await waitUntil { !self.source.reads.isEmpty }
+        XCTAssertNil(model.rate)
+        source.reads.removeFirst().resume(returning: PageResult(state: "signin", account: nil, organization: nil,
+                                                               rate: nil, activity: nil, message: nil))
+        try await waitUntil { !model.busy }
+        XCTAssertTrue(model.needsSignIn)
+        XCTAssertNil(model.previousRate)
+        XCTAssertNil(model.activity)
     }
 
     func testRefreshFinishingAfterCloseKeepsTheActuallyViewedComparisonRate() async throws {

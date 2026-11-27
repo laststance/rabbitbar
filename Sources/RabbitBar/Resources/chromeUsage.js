@@ -3,7 +3,7 @@ ObjC.import("Foundation");
 
 const usagePage = "https://app.coderabbit.ai/dashboard/review-capacity";
 const personalPage = usagePage + "?view=my";
-const personalURLs = [personalPage, usagePage, usagePage + "/"];
+const personalURLs = [personalPage, usagePage, usagePage + "/", usagePage + "/?view=my"];
 const signInURLPattern = /^https:\/\/(?:app\.coderabbit\.ai\/(?:login|sign-?in|auth)|github\.com\/(?:login|session))(?:[/?#]|$)/i;
 const chooseMessage = "Select the Personal Usage tab you want in Chrome, then choose Use Current Chrome Tab in RabbitBar.";
 const openMessage = "Open Personal Usage in your signed-in Chrome profile, leave its tab open, then reopen the rabbit.";
@@ -32,7 +32,7 @@ function dashboardTabs(windows) {
                 const id = chromeTabID(tab.id());
                 // Dropping an unidentifiable match could silently select a different person's only remaining tab.
                 if (id === null) throw new Error("Chrome reported an invalid tab ID.");
-                // A navigation between the three URL queries must not count one tab twice.
+                // A navigation between URL queries must not count one tab twice.
                 if (!seen.has(id)) { seen.add(id); matches.push({ window, tab, id }); }
             }
         }
@@ -76,8 +76,9 @@ function openDashboard(chrome, windows, pinned) {
         }
         const activeID = chromeTabID(window.activeTab.id());
         const target = bound || matches.find(item => item.id === activeID);
-        // The native caller opens the official URL when the existing selection cannot be verified.
-        if (!target || target.id !== activeID || !canFocus(window.activeTab.url())) {
+        // Chrome can change activeTab between Apple Events. Inspect only the chosen ID, then confirm it still has focus.
+        const selected = target?.id === activeID ? boundTab([window], target.id) : null;
+        if (!selected || !canFocus(selected.tab.url()) || chromeTabID(window.activeTab.id()) !== selected.id) {
             return notice("chooseTab", chooseMessage);
         }
     }

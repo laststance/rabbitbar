@@ -7,12 +7,17 @@ enum DashboardRead: String {
     case read, check, pick
 }
 
+enum DashboardOpen {
+    case opened
+    case chooseTab(String)
+}
+
 /// Both browser sources return the same verified dashboard reading.
 @MainActor protocol UsageSource: AnyObject {
     var onDashboardReady: (() -> Void)? { get set }
     var onIdentityInvalidated: (() -> Void)? { get set }
     func read(_ intent: DashboardRead, tabID: Int?) async throws -> PageResult
-    func openDashboard(tabID: Int?)
+    func openDashboard(tabID: Int?) async -> DashboardOpen
 }
 
 /// The settings switch reads registration and changes it only after an explicit user action.
@@ -124,6 +129,7 @@ struct UsageReadDiagnostic {
     private var canRecordVisibleRate = false
     private var signInCompletedDuringRead = false
     private var boundChromeTab: Int?
+    private var latestOpen: UUID?
     private static let chromeOwnerKey = "confirmed-chrome-personal-owner"
 
     /// The installed app reuses a source-only failure marker across launches alongside its existing preferences.
@@ -192,8 +198,9 @@ struct UsageReadDiagnostic {
         visitID += 1
         visitAnchor = record?.previousVisitRate
         displayedRate = nil
-        // Chrome can switch accounts outside RabbitBar. Revalidate before revealing values on a new visit.
-        if browser == .chrome {
+        // Chrome can change accounts externally. The App Window may reuse a verified reading for one minute.
+        let expiredReading = (rate != nil || activity != nil) && !isFresh
+        if browser == .chrome || expiredReading {
             clearPresentation()
             needsSignIn = false
             needsChromeTab = false
@@ -235,6 +242,7 @@ struct UsageReadDiagnostic {
     /// Settings and the source-recovery button let the owner explicitly bind the active official Chrome tab.
     func chooseCurrentChromeTab() {
         guard browser == .chrome, !busy else { return }
+        latestOpen = nil
         load(.pick)
     }
 
@@ -310,7 +318,25 @@ struct UsageReadDiagnostic {
         return started
     }
 
-    func openDashboard() { source.openDashboard(tabID: browser == .chrome ? boundChromeTab : nil) }
+    /// Opens the active source and presents an explicit Chrome tab choice in the requesting session.
+    @discardableResult func openDashboard() -> Task<Void, Never> {
+        let request = UUID()
+        latestOpen = request
+        let owner = generation
+        let tab = browser == .chrome ? boundChromeTab : nil
+        return Task { [weak self, source] in
+            let result = await source.openDashboard(tabID: tab)
+            guard let self, case .chooseTab(let message) = result, latestOpen == request,
+                  generation == owner, browser == .chrome, boundChromeTab == tab else { return }
+            // A reading already in flight for that missing or ambiguous tab can no longer restore its figures.
+            generation += 1
+            task?.cancel()
+            task = nil
+            busy = false
+            signInCompletedDuringRead = false
+            requestChromeTab(message)
+        }
+    }
     func quit() { NSApp.terminate(nil) }
 
     /// Changes the login item only from the user's switch. Read back macOS's effective setting.

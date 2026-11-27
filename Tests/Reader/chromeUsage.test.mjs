@@ -263,7 +263,7 @@ test("an unrelated site in the bound tab requests a new selection without inspec
     assert.deepEqual(chrome.events, []);
 });
 
-test("opening a closed binding with an unrelated front tab requests the official URL fallback", () => {
+test("opening a closed binding requests tab selection without activating the unrelated front tab", () => {
     // Arrange
     const chrome = browser([[{ id: 7, url: other }], [{ id: 22 }]]);
     // Act
@@ -273,6 +273,44 @@ test("opening a closed binding with an unrelated front tab requests the official
     assert.equal(open.state, "chooseTab");
     assert.equal(nextRead.state, "chooseTab");
     assert.deepEqual(chrome.events, []);
+});
+
+test("a different active tab during Open cannot be inspected or confirmed as the selected sign-in", () => {
+    // Arrange
+    const chrome = browser([[{ id: 20, url: "https://github.com/login" }, { id: 11 }]]);
+    const window = chrome.windows[0];
+    const active = Object.getOwnPropertyDescriptor(window, "activeTab").get;
+    let first = true;
+    Object.defineProperty(window, "activeTab", { get() {
+        const tab = active.call(window);
+        if (first) {
+            first = false;
+            window.activeTabIndex = 1;
+        }
+        return tab;
+    } });
+
+    // Act
+    const result = chrome.run("open", 11);
+
+    // Assert
+    assert.equal(result.state, "chooseTab");
+    assert.equal(chrome.urlReads.includes(20), false);
+    assert.equal(chrome.events.includes("activate"), false);
+});
+
+test("the personal URL with both trailing slash and self query is readable without admitting other views", () => {
+    // Arrange
+    const url = "https://app.coderabbit.ai/dashboard/review-capacity/?view=my";
+    const chrome = browser([[{ id: 12, url: url + "&user=other" }, { id: 13, url }, { id: 14, url: url + "#other" }]]);
+
+    // Act
+    const result = chrome.run("check");
+
+    // Assert
+    assert.equal(result.state, "ready");
+    assert.equal(result.tabID, 13);
+    assert.deepEqual([...new Set(chrome.urlReads)], [13]);
 });
 
 test("choosing an unrelated front tab cannot select a personal page in a different window", () => {

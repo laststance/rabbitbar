@@ -15,7 +15,7 @@ import XCTest
         return try result.get()
     }
 
-    func openDashboard(tabID: Int?) {}
+    func openDashboard(tabID: Int?) async -> DashboardOpen { .opened }
 }
 
 @MainActor final class UsagePersistenceTests: XCTestCase {

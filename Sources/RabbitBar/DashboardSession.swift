@@ -21,6 +21,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
 
     private static let dashboard = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!
     private let store = WKWebsiteDataStore.default()
+    private let newWebView: (WKWebViewConfiguration) -> WKWebView
     private var source: WKWebView?
     private var sourceWindow: NSWindow?
     private var popups: [ObjectIdentifier: NSWindow] = [:]
@@ -43,6 +44,13 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     private var extraction: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
     private var pendingDocument = PendingDocumentReading()
+
+    init(newWebView: @escaping (WKWebViewConfiguration) -> WKWebView = {
+        WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 850), configuration: $0)
+    }) {
+        self.newWebView = newWebView
+        super.init()
+    }
 
     /// Holds the current document's last observation while the reader waits for a second panel.
     struct PendingDocumentReading {
@@ -82,7 +90,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     }()
 
     /// Opens the visible source or returns focus to a provider sign-in flow already in progress.
-    func openDashboard(tabID: Int?) {
+    func openDashboard(tabID: Int?) async -> DashboardOpen {
         let providerWindow = popups.values.first(where: \.isVisible)
         if sourceWindow == nil {
             let web = makeWebView()
@@ -95,6 +103,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         }
         NSApp.activate(ignoringOtherApps: true)
         (providerWindow ?? sourceWindow)?.makeKeyAndOrderFront(nil)
+        return .opened
     }
 
     /// Attach the DOM and URL observers as soon as the App Window creates its browsing view.
@@ -158,7 +167,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     private func makeWebView() -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
-        return configure(WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 850), configuration: config))
+        return configure(newWebView(config))
     }
 
     private func configure(_ web: WKWebView) -> WKWebView {
@@ -194,12 +203,31 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             || path.contains("sign-in") || path.contains("signin") || path.hasPrefix("/auth")
     }
 
+    /// Recognizes only CodeRabbit sign-in and the GitHub sign-in destinations supported by RabbitBar.
+    private static func isSignInDestination(_ url: URL) -> Bool {
+        let first = url.pathComponents.dropFirst().first?.lowercased()
+        if isApp(url) {
+            return first == nil || ["login", "sign-in", "signin", "auth"].contains(first ?? "")
+        }
+        guard url.scheme?.lowercased() == "https", url.host?.lowercased() == "github.com",
+              url.port == nil || url.port == 443, url.user == nil, url.password == nil else { return false }
+        return ["login", "session", "sessions"].contains(first ?? "")
+    }
+
+    /// A hidden read can retain offline history only while it is still navigating to a personal dashboard.
+    private static func outsidePersonalView(_ url: URL?) -> URL? {
+        guard let url, url.absoluteString != "about:blank" else { return nil }
+        if isDashboard(url), let parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
+           parts.fragment == nil, (parts.queryItems ?? []).allSatisfy({ $0.name == "view" && $0.value == "my" }) { return nil }
+        return url
+    }
+
     private func notice(_ state: String, _ message: String) -> PageResult {
         PageResult(state: state, account: nil, organization: nil, rate: nil, activity: nil, message: message)
     }
 
     private func finishRedirect(_ url: URL) {
-        let login = Self.isLogin(url)
+        let login = Self.isSignInDestination(url)
         needsInitialRead = true
         finish(.success(notice(login ? "signin" : "scope", login ? "Sign in to CodeRabbit." : "Open your Personal Usage dashboard.")))
     }
@@ -421,8 +449,19 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         else { webView.window?.title = "CodeRabbit Sign In · " + (webView.url?.host ?? "") }
     }
 
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        if webView === reader, let destination = Self.outsidePersonalView(webView.url) { finishRedirect(destination) }
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        // A subframe or a requested popup does not change the hidden reader's main document.
+        if webView === reader, action.targetFrame?.isMainFrame == true,
+           let destination = Self.outsidePersonalView(action.request.url) {
+            decisionHandler(.cancel)
+            finishRedirect(destination)
+            return
+        }
         // Keep top-level document navigation in the official HTTPS sign-in flow and the views it opens.
         let scheme = action.request.url?.scheme?.lowercased()
         let isTopLevel = action.targetFrame?.isMainFrame ?? true
@@ -432,13 +471,31 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        decideResponse(in: webView, response: response.response, isMainFrame: response.isForMainFrame, decisionHandler: decisionHandler)
+    }
+
+    /// WebKit supplies the response and frame scope before it displays or follows the dashboard document.
+    func decideResponse(in webView: WKWebView, response: URLResponse, isMainFrame: Bool,
+                        decisionHandler: (WKNavigationResponsePolicy) -> Void) {
         if webView === source {
-            observeVisibleResponse(response.response, isMainFrame: response.isForMainFrame)
+            observeVisibleResponse(response, isMainFrame: isMainFrame)
             decisionHandler(.allow)
             return
         }
-        guard webView === reader, response.isForMainFrame,
-              let http = response.response as? HTTPURLResponse, http.statusCode >= 400 else {
+        guard webView === reader, isMainFrame else { decisionHandler(.allow); return }
+        let http = response as? HTTPURLResponse
+        var destination = Self.outsidePersonalView(response.url)
+        // WebKit may expose Location before the redirect target has a committed document or a network connection.
+        if destination == nil, let http, [301, 302, 303, 307, 308].contains(http.statusCode),
+           let location = http.value(forHTTPHeaderField: "Location"), let url = http.url {
+            destination = Self.outsidePersonalView(URL(string: location, relativeTo: url)?.absoluteURL)
+        }
+        if let destination {
+            decisionHandler(.cancel)
+            finishRedirect(destination)
+            return
+        }
+        guard let http, http.statusCode >= 400 else {
             decisionHandler(.allow); return
         }
         decisionHandler(.cancel)
@@ -454,8 +511,12 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
 
     /// The visible window can lose its account while Chrome is selected or a hidden read is suspended.
     func observeVisibleResponse(_ response: URLResponse, isMainFrame: Bool) {
-        guard isMainFrame, let http = response as? HTTPURLResponse,
-              let url = http.url, Self.isDashboard(url) else { return }
+        guard isMainFrame, let http = response as? HTTPURLResponse, let url = http.url else { return }
+        guard Self.isDashboard(url) else {
+            // A failed provider document can commit successfully. Open retraces the official sign-in entry point.
+            if http.statusCode >= 500, Self.isSignInDestination(url) { markVisibleLoadFailed() }
+            return
+        }
         if let denial = accessDenial(status: http.statusCode) {
             visibleDocumentDenied = true
             cancelVisibleProbe()
@@ -493,6 +554,13 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             return
         }
         guard web === reader else { return }
+        // A failed redirect can leave web.url pointing to the original dashboard. The URL error identifies its destination.
+        let failedURL = (ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL)
+            ?? (ns.userInfo[NSURLErrorFailingURLStringErrorKey] as? String).flatMap(URL.init(string:))
+        if let destination = Self.outsidePersonalView(failedURL) ?? Self.outsidePersonalView(web.url) {
+            finishRedirect(destination)
+            return
+        }
         if ns.domain == NSURLErrorDomain {
             switch URLError.Code(rawValue: ns.code) {
             case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
