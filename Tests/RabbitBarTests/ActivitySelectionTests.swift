@@ -7,7 +7,8 @@ final class ActivitySelectionTests: XCTestCase {
         func period(_ first: String, _ last: String) -> String {
             let days = [first, last].map { UsageDay(date: $0, within: 1, limited: 0, credits: 0) }
             let activity = ActivityReading(period: "", timezone: "Asia/Tokyo", days: days)
-            return DailyActivityView(activity: activity, showsPeriod: .constant(false)).shortPeriod
+            return DailyActivityView(activity: activity, showsPeriod: .constant(false))
+                .shortPeriod(locale: Locale(identifier: "en_US@calendar=gregorian"))
         }
 
         // Act
@@ -15,9 +16,22 @@ final class ActivitySelectionTests: XCTestCase {
         let withinOneYear = period("2026-01-01", "2026-01-02")
 
         // Assert
-        XCTAssertTrue(acrossNewYear.contains("2025"))
-        XCTAssertTrue(acrossNewYear.contains("2026"))
-        XCTAssertEqual(withinOneYear.components(separatedBy: "2026").count - 1, 1)
+        XCTAssertEqual(acrossNewYear, "Dec 31, 2025 – Jan 1, 2026 · Asia/Tokyo")
+        XCTAssertEqual(withinOneYear, "Jan 1 – Jan 2, 2026 · Asia/Tokyo")
+    }
+
+    @MainActor func testHijriNewYearShowsBothYearsEvenWhenBothDashboardDatesAreInJune() {
+        // Arrange
+        let days = ["2025-06-25", "2025-06-27"].map { UsageDay(date: $0, within: 1, limited: 0, credits: 0) }
+        let activity = ActivityReading(period: "", timezone: "Asia/Tokyo", days: days)
+        let view = DailyActivityView(activity: activity, showsPeriod: .constant(false))
+
+        // Act
+        let label = view.shortPeriod(locale: Locale(identifier: "en_US@calendar=islamic-umalqura"))
+
+        // Assert
+        XCTAssertTrue(label.contains("1446"))
+        XCTAssertTrue(label.contains("1447"))
     }
 
     @MainActor func testLongDateAxisKeepsTheFinalLabelClearOfItsNeighbor() {

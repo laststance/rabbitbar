@@ -61,6 +61,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     }
 
     private var reader: WKWebView?
+    private var readerHasDocument = false
     private var pending: CheckedContinuation<PageResult, Error>?
     private var readID: UUID?
     private var extraction: Task<Void, Never>?
@@ -252,11 +253,20 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         deadline?.cancel(); deadline = nil
         extraction?.cancel(); extraction = nil
         let web = reader
+        // After a new document commits, an unreadable identity revokes the preceding owner's offline panels.
+        let outcome: Result<PageResult, Error>
+        if readerHasDocument, case .failure(let error) = result, !(error is CancellationError) {
+            needsInitialRead = true
+            outcome = .success(notice("scope", "Confirm your signed-in account in Personal Usage."))
+        } else {
+            outcome = result
+        }
         reader = nil
+        readerHasDocument = false
         readID = nil
         web?.navigationDelegate = nil
         web?.stopLoading()
-        pending.resume(with: result)
+        pending.resume(with: outcome)
     }
 
     /// An overdue read can return an active access block or a timeout. It never publishes earlier figures.
@@ -302,12 +312,18 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
                 guard let location = web.url else { return }
                 if !Self.isDashboard(location) { finishRedirect(location); return }
                 do {
-                    let value = try await snapshot(web, scopeOnly: false)
+                    var value = try await snapshot(web, scopeOnly: false)
                     guard !Task.isCancelled, reader === web else { return }
                     if let sourceBlock { finish(.success(sourceBlock)); return }
+                    // The official reader checks the owner before either panel. Keep that identity once hydration ends.
+                    if (value.state == "unavailable" && attempt >= 7) || (value.state == "loading" && attempt == 31) {
+                        value = PageResult(state: "ready", account: value.account, organization: value.organization,
+                                           rate: nil, activity: nil, message: "Refill rate and daily activity are unavailable.")
+                    }
                     switch value.state {
                     case "ready":
-                        guard let account = value.account, let org = value.organization else {
+                        guard let (account, org) = value.verifiedIdentity else {
+                            needsInitialRead = true
                             finish(.success(notice("scope", "The dashboard identity is unclear."))); return
                         }
                         if let confirmedIdentity, source != nil, confirmedIdentity != [account, org] {
@@ -324,9 +340,8 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
                         finish(.success(value)); return
                     case "scope":
                         // Revoke a rejected personal view before a loading or offline result can reuse its cache.
+                        needsInitialRead = true
                         finish(.success(value)); return
-                    case "unavailable":
-                        if attempt >= 7 { finish(.success(value)); return }
                     default: break
                     }
                 } catch {
@@ -458,6 +473,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if webView === reader { readerHasDocument = true }
         // A newly committed recovery document can produce fresh scope observations again.
         if webView === source, navigation === visibleNavigation, visibleLoad == .recovering { visibleLoad = .ready }
         if let tracked = popupLoads.object(forKey: webView), navigation === tracked.navigation,
@@ -465,7 +481,10 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if webView === reader { beginExtraction(webView) }
+        if webView === reader {
+            readerHasDocument = true
+            beginExtraction(webView)
+        }
         else if webView === source { visibleLocationChanged() }
         else { webView.window?.title = "CodeRabbit Sign In · " + (webView.url?.host ?? "") }
     }

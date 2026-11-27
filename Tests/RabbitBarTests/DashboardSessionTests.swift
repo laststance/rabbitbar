@@ -147,20 +147,22 @@ import XCTest
         }
     }
 
+    /// Lets fixtures finish all DOM polling immediately while keeping a bounded deadline for a stalled read.
+    private func session(for web: RecordingDashboardView) -> DashboardSession {
+        let session = DashboardSession(newWebView: { _ in web }, sleep: { duration in
+            if duration == .seconds(30) { try await Task.sleep(for: .seconds(4)) }
+            else { await Task.yield() }
+        })
+        reportNavigation(in: web, to: session)
+        return session
+    }
+
     func testPollingPublishesEitherFreshPanelAfterWaitingForItsSibling() async throws {
         // Arrange
         let day = UsageDay(date: "2026-11-27", within: 3, limited: 2, credits: 0)
         let chart = ActivityReading(period: "Nov 27", timezone: "Asia/Tokyo", days: [day])
         let rateWeb = scriptedReader(reading(rate: rate))
         let chartWeb = scriptedReader(reading(activity: chart))
-        func session(for web: RecordingDashboardView) -> DashboardSession {
-            let session = DashboardSession(newWebView: { _ in web }, sleep: { duration in
-                if duration == .seconds(30) { try await Task.sleep(for: .seconds(4)) }
-                else { await Task.yield() }
-            })
-            reportNavigation(in: web, to: session)
-            return session
-        }
         let rateSession = session(for: rateWeb)
         let chartSession = session(for: chartWeb)
 
@@ -173,6 +175,71 @@ import XCTest
         XCTAssertNil(rateOnly.activity)
         XCTAssertNil(chartOnly.rate)
         XCTAssertEqual(chartOnly.activity?.days.first?.total, 5)
+    }
+
+    func testOfflineRefreshCannotRestoreUsageAfterACompletedDashboardLosesItsOwner() async throws {
+        // Arrange
+        let suite = "DashboardSessionTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let markers = testCacheDirectory(for: defaults)
+        let web = scriptedReader(reading(rate: rate))
+        let source = session(for: web)
+        let model = UsageModel(source: source, defaults: defaults, cacheFailureDirectory: markers)
+        await model.refresh().value
+        XCTAssertEqual(model.rate?.hourly, 10)
+
+        // Act
+        web.documentSample = PageResult(state: "loading", account: "", organization: "",
+                                        rate: nil, activity: nil, message: nil)
+        await model.refresh().value
+        web.onLoad = { [weak web, weak source] in
+            if let web { source?.webView(web, didFailProvisionalNavigation: nil, withError: URLError(.notConnectedToInternet)) }
+        }
+        await model.refresh().value
+
+        // Assert
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.activity)
+        XCTAssertNil(model.account)
+        XCTAssertNil(UsageCache(defaults: defaults, failureDirectory: markers).snapshot(for: .app))
+    }
+
+    func testVerifiedAppWindowWithMissingPanelsRetainsOnlyThatOwnersPreviousVisit() async throws {
+        // Arrange
+        let suite = "DashboardSessionTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let markers = testCacheDirectory(for: defaults)
+        let cache = UsageCache(defaults: defaults, failureDirectory: markers)
+        let web = scriptedReader(reading(rate: rate))
+        let model = UsageModel(source: session(for: web), defaults: defaults, cacheFailureDirectory: markers)
+        model.willOpen()
+        await model.refresh().value
+        model.didShow()
+        model.willClose()
+        model.didClose()
+        model.willOpen()
+
+        // Act
+        for state in ["unavailable", "loading"] {
+            web.documentSample = PageResult(state: state, account: "app-owner", organization: "laststance",
+                                            rate: nil, activity: nil, message: nil)
+            await model.refresh().value
+            XCTAssertNil(model.rate)
+            XCTAssertNil(model.activity)
+            XCTAssertEqual(cache.snapshot(for: .app)?.previousVisitRate, 10)
+        }
+        web.documentSample = reading(rate: RateReading(hourly: 8, used: 2, threshold: 50, percent: 4, observed: nil))
+        await model.refresh().value
+
+        // Assert
+        XCTAssertEqual(model.rate?.hourly, 8)
+        XCTAssertEqual(model.previousRate, 10)
+        web.documentSample = PageResult(state: "unavailable", account: "new-owner", organization: "laststance",
+                                        rate: nil, activity: nil, message: nil)
+        await model.refresh().value
+        XCTAssertNil(cache.snapshot(for: .app)?.previousVisitRate)
     }
 
     func testAReadyVisibleSnapshotCannotRestartUsageWhileANewerScopeSignalIsPending() async throws {
@@ -274,10 +341,10 @@ import XCTest
 
         // Assert
         for result in [hiddenChanged, visibleChanged] {
-            guard case .failure(DashboardError.unavailable) = result else {
-                XCTFail("A timed-out read must withhold the earlier owner's panel")
-                continue
-            }
+            let denied = try result.get()
+            XCTAssertEqual(denied.state, "scope")
+            XCTAssertNil(denied.rate)
+            XCTAssertNil(denied.activity)
         }
     }
 

@@ -91,14 +91,18 @@ import OSLog
         return sample
     }
 
-    /// Persist only the running browser and tab whose owner the coordinator accepted for this visit.
-    func confirmSelection(_ sample: PageResult, account: String) {
+    /// The coordinator may present a sample only if its Chrome process still owns the selected tab.
+    func confirmSelection(_ sample: PageResult, account: String) -> Bool {
         guard let instance = sample.chromeInstance, instance == browserInstance(Self.browserID),
-              let id = sample.tabID, id > 0 else { return }
+              let id = sample.tabID, id > 0 else {
+            requiresFreshPick = true
+            return false
+        }
         let selection = Selection(instance: instance, tabID: id, account: account)
-        guard let bytes = try? JSONEncoder().encode(selection) else { return }
+        guard let bytes = try? JSONEncoder().encode(selection) else { return false }
         selectionDefaults?.set(bytes, forKey: Self.selectionKey)
         requiresFreshPick = false
+        return true
     }
 
     /// A persisted tab ID belongs only to its original Chrome process. Legacy accounts require a fresh choice.

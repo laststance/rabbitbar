@@ -2,6 +2,47 @@ import XCTest
 @testable import RabbitBar
 
 @MainActor final class ChromeDashboardSourceTests: XCTestCase {
+    func testChromeRelaunchAtFinalConfirmationWithholdsBothNewAndReopenedTabReadings() async throws {
+        for reopenDuringPick in [false, true] {
+            // Arrange
+            let suite = "RabbitBarChromeRelaunch-" + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let markers = testCacheDirectory(for: defaults)
+            var scriptReturned = false
+            var postReadChecks = 0
+            var reopen: (() -> Void)?
+            let source = ChromeDashboardSource(locateBrowser: { _ in URL(fileURLWithPath: "/fixture/Chrome.app") },
+                browserIsRunning: { _ in true }, browserInstance: { _ in
+                    if scriptReturned { postReadChecks += 1 }
+                    return postReadChecks < 2 ? "original launch" : "new launch"
+                }, runScript: { _ in
+                    reopen?()
+                    scriptReturned = true
+                    let sample = PageResult(state: "ready", account: "former-owner", organization: "laststance",
+                        rate: RateReading(hourly: 7, used: 1, threshold: 4, percent: 25, observed: nil),
+                        activity: nil, message: nil, tabID: 12)
+                    return try JSONEncoder().encode(sample)
+                })
+            let model = UsageModel(source: DashboardSession(), chromeSource: source, defaults: defaults,
+                                   cacheFailureDirectory: markers)
+
+            // Act
+            if reopenDuringPick {
+                reopen = { [weak model] in model?.willClose(); model?.didClose(); model?.willOpen() }
+                model.chooseCurrentChromeTab()
+            }
+            await model.refresh().value
+
+            // Assert
+            XCTAssertTrue(model.needsChromeTab)
+            XCTAssertNil(model.account)
+            XCTAssertNil(model.rate)
+            XCTAssertNil(defaults.string(forKey: UsageModel.chromeOwnerKey))
+            XCTAssertNil(UsageCache(defaults: defaults, failureDirectory: markers).snapshot(for: .chrome))
+        }
+    }
+
     func testMissingChromeIdentifiesTheAppWindowOptionBeforeAttemptingAutomation() async {
         // Arrange
         let source = ChromeDashboardSource(locateBrowser: { _ in nil }, browserInstance: { _ in nil })

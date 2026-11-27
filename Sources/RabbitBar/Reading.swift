@@ -65,6 +65,13 @@ struct PageResult: Codable {
     var documentTimeOrigin: Double? = nil
     // The native Chrome source attaches its observed process launch to the read before the coordinator accepts it.
     var chromeInstance: String? = nil
+
+    /// Both browser readers and the coordinator require the same personal identity before accepting a dashboard result.
+    var verifiedIdentity: (account: String, organization: String)? {
+        guard state == "ready", let identity = account?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !identity.isEmpty, let organization, organization.lowercased() == "laststance" else { return nil }
+        return (identity, organization)
+    }
 }
 
 /// One local identity record. Retrieval dates and the previous visible rate have different lifetimes.

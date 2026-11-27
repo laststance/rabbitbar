@@ -45,13 +45,6 @@ private extension SavedUsage {
 }
 
 private extension PageResult {
-    /// Both displaying a reading and binding a Chrome tab require the same verified personal scope.
-    var verifiedIdentity: (account: String, organization: String)? {
-        guard state == "ready", let identity = account?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !identity.isEmpty, let organization, organization.lowercased() == "laststance" else { return nil }
-        return (identity, organization)
-    }
-
     /// Chrome reports the tab and the sampled document's performance.timeOrigin for each verified reading.
     var chromeDocument: (tabID: Int, timeOrigin: Double)? {
         guard let tabID, tabID > 0, let origin = documentTimeOrigin, origin.isFinite, origin > 0 else { return nil }
@@ -306,7 +299,10 @@ struct UsageReadDiagnostic {
                         outcome = .chooseTab
                         return
                     }
-                    self.bindChromeTab(result, account: identity.account)
+                    if !self.bindChromeTab(result, account: identity.account) {
+                        recheckVisit = false
+                        outcome = .chooseTab
+                    }
                     return
                 }
                 recheckVisit = false
@@ -412,13 +408,18 @@ struct UsageReadDiagnostic {
     }
 
     /// A confirmed explicit selection may switch accounts before the reopened popover gets its own reading.
-    private func bindChromeTab(_ sample: PageResult, account: String) {
+    private func bindChromeTab(_ sample: PageResult, account: String) -> Bool {
+        // Chrome may exit between delivering the sample and the coordinator accepting it.
+        if let chrome = chromeSource as? ChromeDashboardSource, !chrome.confirmSelection(sample, account: account) {
+            requestChromeTab("Chrome changed while reading. Select your Personal Usage tab, then choose Use Current Chrome Tab.")
+            return false
+        }
         // A connection error on the next read must never bring the former owner's figures back.
         if let record, record.account != account { forgetIdentity() }
         boundChromeTab = sample.tabID
         verifiedChromeReadRevision += 1
-        (chromeSource as? ChromeDashboardSource)?.confirmSelection(sample, account: account)
         defaults.set(account, forKey: Self.chromeOwnerKey)
+        return true
     }
 
     private func receive(_ result: PageResult, intent: DashboardRead) -> UsageReadDiagnostic.Outcome {
@@ -440,7 +441,7 @@ struct UsageReadDiagnostic {
                 requestChromeTab("The Chrome account changed. Select your Personal Usage tab, then choose Use Current Chrome Tab.")
                 return .chooseTab
             }
-            bindChromeTab(result, account: identity)
+            guard bindChromeTab(result, account: identity) else { return .chooseTab }
         }
         // Keep a prior-visit comparison only across observations of precisely the same person and organization.
         let same = record?.account == identity && record?.organization.lowercased() == org.lowercased()

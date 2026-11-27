@@ -271,14 +271,14 @@ struct DailyActivityView: View {
                 periodFocused = true
             } label: {
                 HStack(spacing: 4) {
-                    Text(shortPeriod)
+                    Text(shortPeriod())
                     Image(systemName: showsPeriod ? "chevron.up" : "chevron.down").imageScale(.small)
                 }
             }
             .buttonStyle(.plain).focusable().focused($periodFocused)
             .accessibilityFocused($periodAccessibilityFocused)
             .font(.system(size: 12)).foregroundStyle(.secondary)
-            .accessibilityLabel("Activity period, \(shortPeriod)")
+            .accessibilityLabel("Activity period, \(shortPeriod())")
             .accessibilityValue(showsPeriod ? "Expanded" : "Collapsed")
             if showsPeriod {
                 Text("\(activity.period)\nThe first and last dates include only events within this interval.")
@@ -310,11 +310,17 @@ struct DailyActivityView: View {
         }
     }
 
-    /// The period button and its accessibility label show both years when the interval crosses New Year.
-    var shortPeriod: String {
+    /// The period button and its accessibility label show both years when the user's calendar crosses New Year.
+    func shortPeriod(locale: Locale = .autoupdatingCurrent) -> String {
         guard let first = days.first, let last = days.last else { return activity.timezone }
-        let crossesYear = first.date.prefix(4) != last.date.prefix(4)
-        return "\(dateName(first.date, includeYear: crossesYear)) – \(dateName(last.date, includeYear: true)) · \(activity.timezone)"
+        guard let start = calendarDate(first.date), let end = calendarDate(last.date) else {
+            return "\(first.date) – \(last.date) · \(activity.timezone)"
+        }
+        var calendar = locale.calendar
+        calendar.timeZone = .gmt
+        let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: .gmt).month(.abbreviated).day()
+        let sameYear = calendar.isDate(start, equalTo: end, toGranularity: .year)
+        return "\(start.formatted(sameYear ? style : style.year())) – \(end.formatted(style.year())) · \(activity.timezone)"
     }
 
     /// The chart labels both ends of the interval and spaces intermediate labels across its width.
@@ -421,18 +427,18 @@ struct DailyActivityView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func dateName(_ raw: String, includeYear: Bool = false) -> String {
-        // A chart label represents a calendar date, independent of the system's current time zone.
+    /// Dashboard day keys represent Gregorian calendar dates, independent of the Mac's current time zone.
+    private func calendarDate(_ raw: String) -> Date? {
         let values = raw.split(separator: "-").compactMap { Int($0) }
         var calendar = Calendar(identifier: .gregorian)
-        let utc = TimeZone(secondsFromGMT: 0)!
-        calendar.timeZone = utc
-        guard values.count == 3, let date = calendar.date(from: DateComponents(
-            year: values[0], month: values[1], day: values[2]
-        )) else { return raw }
-        var style = Date.FormatStyle().month(.abbreviated).day()
-        if includeYear { style = style.year() }
-        style.timeZone = utc
-        return date.formatted(style)
+        calendar.timeZone = .gmt
+        guard values.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: values[0], month: values[1], day: values[2]))
+    }
+
+    private func dateName(_ raw: String, includeYear: Bool = false) -> String {
+        guard let date = calendarDate(raw) else { return raw }
+        let style = Date.FormatStyle(timeZone: .gmt).month(.abbreviated).day()
+        return date.formatted(includeYear ? style.year() : style)
     }
 }
