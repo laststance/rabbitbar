@@ -144,7 +144,7 @@ struct UsageReadDiagnostic {
     private var signInCompletedDuringRead = false
     private var boundChromeTab: Int?
     private var latestOpen: UUID?
-    private static let chromeOwnerKey = "confirmed-chrome-personal-owner"
+    static let chromeOwnerKey = "confirmed-chrome-personal-owner"
 
     /// The installed app reuses a source-only failure marker across launches alongside its existing preferences.
     convenience init(source: UsageSource, chromeSource: UsageSource? = nil) {
@@ -159,6 +159,7 @@ struct UsageReadDiagnostic {
          recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { $0.log() }) {
         nativeSource = source
         self.chromeSource = chromeSource
+        (chromeSource as? ChromeDashboardSource)?.selectionDefaults = defaults
         self.defaults = defaults
         self.cache = UsageCache(defaults: defaults, failureDirectory: cacheFailureDirectory)
         self.recordDiagnostic = recordDiagnostic
@@ -303,7 +304,7 @@ struct UsageReadDiagnostic {
                         outcome = .chooseTab
                         return
                     }
-                    self.bindChromeTab(tabID, account: identity.account)
+                    self.bindChromeTab(result, account: identity.account)
                 }
                 return
             }
@@ -401,10 +402,11 @@ struct UsageReadDiagnostic {
     }
 
     /// A confirmed explicit selection may switch accounts before the reopened popover gets its own reading.
-    private func bindChromeTab(_ tabID: Int?, account: String) {
+    private func bindChromeTab(_ sample: PageResult, account: String) {
         // A connection error on the next read must never bring the former owner's figures back.
         if let record, record.account != account { forgetIdentity() }
-        boundChromeTab = tabID
+        boundChromeTab = sample.tabID
+        (chromeSource as? ChromeDashboardSource)?.confirmSelection(sample, account: account)
         defaults.set(account, forKey: Self.chromeOwnerKey)
     }
 
@@ -427,7 +429,7 @@ struct UsageReadDiagnostic {
                 requestChromeTab("The Chrome account changed. Select your Personal Usage tab, then choose Use Current Chrome Tab.")
                 return .chooseTab
             }
-            bindChromeTab(result.tabID, account: identity)
+            bindChromeTab(result, account: identity)
         }
         // Keep a prior-visit comparison only across observations of precisely the same person and organization.
         let same = record?.account == identity && record?.organization.lowercased() == org.lowercased()

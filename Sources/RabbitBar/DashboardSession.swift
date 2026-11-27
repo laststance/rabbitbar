@@ -122,7 +122,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         guard let web = source else { return }
         switch visibleLoad {
         case .ready:
-            guard let url = web.url, Self.isApp(url), !Self.isLogin(url),
+            guard !web.isLoading, let url = web.url, !Self.isSignInDestination(url),
                   !Self.isDashboard(url) || sourceBlock != nil else { return }
         case .failed:
             // An offline first navigation has no URL, and an HTTP error can retain the exact dashboard URL.
@@ -197,16 +197,12 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         isApp(url) && (url.path == dashboard.path || url.path == dashboard.path + "/")
     }
 
-    private static func isLogin(_ url: URL) -> Bool {
-        let path = url.path.lowercased()
-        return !isApp(url) || path.isEmpty || path == "/" || path.contains("login")
-            || path.contains("sign-in") || path.contains("signin") || path.hasPrefix("/auth")
-    }
-
     /// Recognizes only CodeRabbit sign-in and the GitHub sign-in destinations supported by RabbitBar.
     private static func isSignInDestination(_ url: URL) -> Bool {
         let first = url.pathComponents.dropFirst().first?.lowercased()
         if isApp(url) {
+            let path = url.path.lowercased()
+            if path.hasPrefix("/api/auth/signin/") || path.hasPrefix("/api/auth/callback/") { return true }
             return first == nil || ["login", "sign-in", "signin", "auth"].contains(first ?? "")
         }
         guard url.scheme?.lowercased() == "https", url.host?.lowercased() == "github.com",
@@ -350,7 +346,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             resumePersonalView = false
             visibleNavigation = web.load(URLRequest(url: Self.dashboard))
         } else {
-            let login = Self.isLogin(url)
+            let login = Self.isSignInDestination(url)
             if login { resumePersonalView = true }
             blockVisible(notice(login ? "signin" : "scope", login ? "Sign in to CodeRabbit." : "Return to your Personal Usage dashboard."))
         }

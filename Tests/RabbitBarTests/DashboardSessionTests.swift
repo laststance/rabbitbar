@@ -5,6 +5,8 @@ import XCTest
 
 @MainActor private final class RecordingDashboardView: WKWebView {
     var currentURL: URL?
+    var fixtureIsLoading = false
+    override var isLoading: Bool { fixtureIsLoading }
     var requestedURLs: [URL] = []
     override var url: URL? { currentURL }
 
@@ -225,6 +227,34 @@ import XCTest
         session.webView(web, didFailProvisionalNavigation: provider, withError: URLError(.cancelled))
         session.prepareExistingWindowForOpen()
         XCTAssertEqual(web.requestedURLs, [dashboard])
+    }
+
+    func testOpenReturnsFromDocumentationAndPreservesAnActiveLoadOrSupportedSignIn() async throws {
+        // Arrange
+        let docs = try XCTUnwrap(URL(string: "https://docs.coderabbit.ai/"))
+        let (session, web) = visibleSource(at: docs)
+        session.webView(web, didFinish: nil)
+        let state = try await session.read(.check, tabID: nil)
+
+        // Act
+        web.fixtureIsLoading = true
+        session.prepareExistingWindowForOpen()
+        XCTAssertEqual(web.requestedURLs, [])
+        web.fixtureIsLoading = false
+        session.prepareExistingWindowForOpen()
+
+        // Assert
+        XCTAssertEqual(state.state, "scope")
+        XCTAssertEqual(web.requestedURLs, [dashboard])
+        for address in ["https://github.com/login/oauth/authorize", "https://github.com/sessions/two-factor/app",
+                        "https://app.coderabbit.ai/auth/callback/github", "https://app.coderabbit.ai/api/auth/callback/github"] {
+            let (provider, view) = visibleSource(at: try XCTUnwrap(URL(string: address)))
+            provider.webView(view, didFinish: nil)
+            let signIn = try await provider.read(.check, tabID: nil)
+            provider.prepareExistingWindowForOpen()
+            XCTAssertEqual(signIn.state, "signin")
+            XCTAssertEqual(view.requestedURLs, [])
+        }
     }
 
     func testOpenReloadsAVisibleDashboardHTTPFailureButLeavesAHealthyDashboardInPlace() throws {

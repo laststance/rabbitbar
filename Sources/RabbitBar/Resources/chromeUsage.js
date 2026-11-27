@@ -54,7 +54,7 @@ function boundTab(windows, id) {
  * Opens the selected dashboard or its sign-in in place when RabbitBar brings Chrome forward.
  * @param {number} pinned - A previously selected tab ID, or zero to find or create a dashboard.
  */
-function openDashboard(chrome, windows, pinned) {
+function openDashboard(chrome, windows, pinned, expectedOwner, readerPath) {
     // A pinned sign-in no longer matches a dashboard URL. Look it up by ID and leave other profiles untouched.
     const matches = pinned ? [] : dashboardTabs(windows);
     const bound = pinned ? boundTab(windows, pinned) : matches.length === 1 ? matches[0] : null;
@@ -69,9 +69,19 @@ function openDashboard(chrome, windows, pinned) {
         window.tabs.push(chrome.Tab({ url: personalPage }));
     } else {
         if (bound) {
-            if (!canFocus(bound.tab.url())) return notice("chooseTab", chooseMessage);
+            const url = bound.tab.url();
+            if (!canFocus(url)) return notice("chooseTab", chooseMessage);
             const index = window.tabs.id().findIndex(value => chromeTabID(value) === bound.id);
             if (index < 0) return notice("chooseTab", chooseMessage);
+            // A restored tab may now belong to someone else. Verify its own dashboard before selecting it.
+            if (expectedOwner && personalURLs.includes(url)) {
+                const reader = loadReader(readerPath);
+                const scope = reader && bound.tab.execute({ javascript:
+                    "(() => { if (!(" + allowedInPage + ")) return ''; const scopeOnly = true; const value = " + reader +
+                    "; return value.state === 'ready' && value.organization === 'laststance' ? value.account : ''; })()"
+                });
+                if (scope !== expectedOwner || bound.tab.url() !== url) return notice("chooseTab", chooseMessage);
+            }
             window.activeTabIndex = index + 1;
         }
         const activeID = chromeTabID(window.activeTab.id());
@@ -188,6 +198,12 @@ function readTab(source, reader, action) {
     return notice("unavailable", "The dashboard didn’t finish loading. Open Personal Usage in Chrome and refresh.");
 }
 
+/** Load the bundled official-page reader for a usage sample or a scope-only Open check. */
+function loadReader(path) {
+    const reader = ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null));
+    return typeof reader === "string" && reader.trim() ? reader : null;
+}
+
 function run(args) {
     try {
         const action = args[0];
@@ -207,7 +223,7 @@ function run(args) {
             windows = chrome.windows.whose({ mode: "normal" })();
         }
         if (pinned === null) return notice("chooseTab", chooseMessage);
-        if (action === "open") return openDashboard(chrome, windows, pinned);
+        if (action === "open") return openDashboard(chrome, windows, pinned, args[3], args[1]);
         let source;
         if (pinned && (action === "read" || action === "check")) {
             source = boundTab(windows, pinned);
@@ -217,8 +233,8 @@ function run(args) {
             if (!pinned && !matches.length) return notice("unavailable", openMessage);
         }
         if (!source) return notice("chooseTab", chooseMessage);
-        const reader = ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(args[1], $.NSUTF8StringEncoding, null));
-        if (typeof reader !== "string" || !reader.trim()) return notice("unavailable", "The Chrome reader is missing. Reinstall RabbitBar.");
+        const reader = loadReader(args[1]);
+        if (!reader) return notice("unavailable", "The Chrome reader is missing. Reinstall RabbitBar.");
         return readTab(source, reader, action);
     } catch (error) {
         return failure(error);

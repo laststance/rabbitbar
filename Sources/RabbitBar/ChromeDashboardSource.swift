@@ -13,12 +13,26 @@ import OSLog
     private let scripts: Bundle
     private let locateBrowser: (String) -> URL?
     private let browserIsRunning: (String) -> Bool
+    private let browserInstance: (String) -> String?
     private let runScript: ([String]) async throws -> Data
     private let openURL: (URL, URL?) async -> Void
+    var selectionDefaults: UserDefaults?
+    private struct Selection: Codable {
+        let instance: String
+        let tabID: Int
+        let account: String
+    }
+    private enum Target { case tab(Int?, owner: String?), choose }
+    private static let selectionKey = "confirmed-chrome-personal-tab-v1"
+    private static let chooseMessage = "Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab."
 
     init(locateBrowser: @escaping (String) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) },
          browserIsRunning: @escaping (String) -> Bool = { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty },
-         runScript: @escaping ([String]) async throws -> Data = { arguments in
+         browserInstance: @escaping (String) -> String? = { identifier in
+             let applications = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+             guard applications.count == 1, let app = applications.first, let launch = app.launchDate else { return nil }
+             return "\(app.processIdentifier):\(launch.timeIntervalSinceReferenceDate.bitPattern)"
+         }, runScript: @escaping ([String]) async throws -> Data = { arguments in
              try await BrowserScriptProcess.run(executable: URL(fileURLWithPath: "/usr/bin/osascript"), arguments: arguments)
          }, openURL: @escaping (URL, URL?) async -> Void = { url, browser in
              if let browser {
@@ -27,6 +41,7 @@ import OSLog
          }) {
         self.locateBrowser = locateBrowser
         self.browserIsRunning = browserIsRunning
+        self.browserInstance = browserInstance
         self.runScript = runScript
         self.openURL = openURL
         scripts = Bundle.main.url(forResource: "RabbitBar_RabbitBar", withExtension: "bundle")
@@ -37,8 +52,12 @@ import OSLog
         guard locateBrowser(Self.browserID) != nil else {
             throw DashboardError.unavailable("Google Chrome isn’t installed. Choose … → Read Usage From → App Window in RabbitBar, or install Google Chrome.")
         }
-        let data = try await invoke(intent.rawValue, tabID: tabID)
-        guard let sample = try? JSONDecoder().decode(PageResult.self, from: data) else {
+        let instance = browserInstance(Self.browserID)
+        // An explicit selection can replace a closed tab or a binding from an earlier Chrome launch.
+        let candidate = intent == .pick ? Target.tab(nil, owner: nil) : target(for: tabID, instance: instance)
+        guard case .tab(let pin, let owner) = candidate else { return chooseTab() }
+        let data = try await invoke(intent.rawValue, tabID: pin)
+        guard var sample = try? JSONDecoder().decode(PageResult.self, from: data) else {
             Self.logger.notice("The Chrome helper returned an unreadable result.")
             throw DashboardError.unavailable("Couldn’t read Personal Usage in Chrome. Open the dashboard and refresh.")
         }
@@ -48,13 +67,52 @@ import OSLog
         if sample.state == "ready", (sample.tabID ?? 0) <= 0 {
             throw DashboardError.unavailable("Couldn’t verify the source tab. Open Personal Usage and refresh.")
         }
+        guard instance == browserInstance(Self.browserID) else { return chooseTab() }
+        if sample.state == "ready", let id = sample.tabID, let account = sample.account {
+            guard pin == nil || pin == id, owner == nil || owner == account else { return chooseTab() }
+            // Carry the launch with this exact read, even if an older request completes out of order.
+            sample.chromeInstance = instance
+        }
         return sample
+    }
+
+    /// Persist only the running browser and tab whose owner the coordinator accepted for this visit.
+    func confirmSelection(_ sample: PageResult, account: String) {
+        guard let instance = sample.chromeInstance, instance == browserInstance(Self.browserID),
+              let id = sample.tabID, id > 0 else { return }
+        let selection = Selection(instance: instance, tabID: id, account: account)
+        guard let bytes = try? JSONEncoder().encode(selection) else { return }
+        selectionDefaults?.set(bytes, forKey: Self.selectionKey)
+    }
+
+    /// A persisted tab ID belongs only to its original Chrome process. Legacy accounts require a fresh choice.
+    private func target(for tabID: Int?, instance: String?) -> Target {
+        guard let defaults = selectionDefaults else { return .tab(tabID, owner: nil) }
+        let owner = defaults.string(forKey: UsageModel.chromeOwnerKey)
+        if defaults.object(forKey: Self.selectionKey) != nil {
+            guard let bytes = defaults.data(forKey: Self.selectionKey),
+                  let selected = try? JSONDecoder().decode(Selection.self, from: bytes),
+                  selected.tabID > 0, !selected.account.isEmpty, selected.instance == instance,
+                  owner == nil || owner == selected.account,
+                  tabID == nil || tabID == selected.tabID else { return .choose }
+            return .tab(selected.tabID, owner: selected.account)
+        }
+        if tabID == nil, owner != nil || defaults.data(forKey: UsageBrowser.chrome.cacheKey) != nil { return .choose }
+        return .tab(tabID, owner: owner)
+    }
+
+    private func chooseTab() -> PageResult {
+        PageResult(state: "chooseTab", account: nil, organization: nil, rate: nil, activity: nil,
+                   message: Self.chooseMessage)
     }
 
     /// Open the source in the same profile. The normal URL handler also works before Automation is granted.
     func openDashboard(tabID: Int?) async -> DashboardOpen {
         let browser = locateBrowser(Self.browserID)
-        if browser != nil, browserIsRunning(Self.browserID), let data = try? await invoke("open", tabID: tabID) {
+        guard case .tab(let pin, let owner) = target(for: tabID, instance: browserInstance(Self.browserID)) else {
+            return .chooseTab(Self.chooseMessage)
+        }
+        if browser != nil, browserIsRunning(Self.browserID), let data = try? await invoke("open", tabID: pin, owner: owner) {
             if String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "opened" {
                 return .opened
             }
@@ -63,18 +121,21 @@ import OSLog
                 return .chooseTab(result.message ?? "Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab.")
             }
         }
+        // A generic URL may foreground an unrelated profile when the confirmed tab cannot be verified.
+        if pin != nil { return .chooseTab(Self.chooseMessage) }
         await openURL(Self.dashboard, browser)
         return .opened
     }
 
-    private func invoke(_ action: String, tabID: Int?) async throws -> Data {
+    private func invoke(_ action: String, tabID: Int?, owner: String? = nil) async throws -> Data {
         guard let script = scripts.url(forResource: "chromeUsage", withExtension: "js"),
               let reader = scripts.url(forResource: "readUsage", withExtension: "js") else {
             throw DashboardError.unavailable("The Chrome reader is missing. Reinstall RabbitBar.")
         }
         // Waiting for Chrome or macOS consent must never stall the popover's main thread.
         do {
-            return try await runScript(["-l", "JavaScript", script.path, action, reader.path, String(tabID ?? 0)])
+            let arguments = ["-l", "JavaScript", script.path, action, reader.path, String(tabID ?? 0)]
+            return try await runScript(arguments + (owner.map { [$0] } ?? []))
         } catch is CancellationError { throw CancellationError() }
         catch BrowserScriptProcess.Failure.timedOut {
             Self.logger.notice("The Chrome helper exceeded its deadline.")

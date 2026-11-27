@@ -125,8 +125,8 @@ function browser(profiles, modes = []) {
         urlReads,
         scriptExecutions,
         windows,
-        run(action, pin = 0) {
-            const result = context.run([action, "fixture-reader.js", String(pin)]);
+        run(action, pin = 0, owner = "") {
+            const result = context.run([action, "fixture-reader.js", String(pin), owner]);
             return result === "opened" ? result : JSON.parse(result);
         },
     };
@@ -180,6 +180,24 @@ test("Open Personal Usage selects a bound string-ID tab instead of its window's 
     // Assert
     assert.equal(result, "opened");
     assert.deepEqual(chrome.events, ["select 32", "front 1 1", "activate"]);
+});
+
+test("restored Open confirms the current owner before selecting or focusing a background tab", () => {
+    // Arrange
+    const chrome = browser([[{ id: 9 }], [{ id: 6, url: other }, { id: 7 }]]);
+
+    // Act
+    const changed = chrome.run("open", 7, "previous-owner");
+
+    // Assert
+    assert.equal(changed.state, "chooseTab");
+    assert.deepEqual(chrome.events.filter(event => !event.startsWith("sample")), []);
+    assert.deepEqual([...new Set(chrome.scriptExecutions)], [7]);
+    assert.equal(chrome.run("open", 7, "fixture-7"), "opened");
+    assert.deepEqual(chrome.events.filter(event => !event.startsWith("sample")), ["select 7", "front 1 1", "activate"]);
+    const signIn = browser([[{ id: 7, url: "https://github.com/login" }]]);
+    assert.equal(signIn.run("open", 7, "fixture-7"), "opened");
+    assert.deepEqual(signIn.scriptExecutions, []);
 });
 
 test("a tab ID larger than the safe integer range cannot be published or silently ignored", () => {

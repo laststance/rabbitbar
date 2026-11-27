@@ -63,6 +63,8 @@ struct PageResult: Codable {
     var tabID: Int? = nil
     var reusedDocument: Bool? = nil
     var documentTimeOrigin: Double? = nil
+    // The native Chrome source attaches its observed process launch to the read before the coordinator accepts it.
+    var chromeInstance: String? = nil
 }
 
 /// One local identity record. Retrieval dates and the previous visible rate have different lifetimes.
