@@ -232,7 +232,7 @@ import XCTest
 
     /// Expires the real read between two polls, after WebKit delivered a sample but before another
     /// snapshot can verify either document. The outer timer bounds a broken test fixture as well.
-    private func readAtDeadline(after sample: PageResult,
+    private func readAtDeadline(after sample: PageResult, expectedPolls: Int = 1,
                                 change: @escaping (RecordingDashboardView, RecordingDashboardView) -> Void)
         async -> Result<PageResult, Error> {
         let hidden = scriptedReader(sample)
@@ -258,7 +258,7 @@ import XCTest
         session.receiveVisibleScope(reading(rate: rate), newerSignalPending: false)
         reportNavigation(in: hidden, to: session)
         let result = await Task { try await session.read(.read, tabID: nil) }.result
-        XCTAssertEqual(ticks, 1)
+        XCTAssertEqual(ticks, expectedPolls)
         return result
     }
 
@@ -309,13 +309,16 @@ import XCTest
         XCTAssertEqual(next.rate?.hourly, 21)
     }
 
-    func testDeadlinePreservesAnExplicitScopeDenialForTheCurrentDashboard() async throws {
+    func testExplicitlyDeniedUsageIsRevokedBeforeAnotherLoadingPollCanClearTheDenial() async throws {
         // Arrange
         let denied = PageResult(state: "scope", account: nil, organization: nil, rate: nil, activity: nil,
                                 message: "Select your own Personal Usage view.")
 
         // Act
-        let result = try await readAtDeadline(after: denied) { _, _ in }.get()
+        let result = try await readAtDeadline(after: denied, expectedPolls: 0) { hidden, _ in
+            hidden.documentSample = PageResult(state: "loading", account: nil, organization: nil,
+                                               rate: nil, activity: nil, message: nil)
+        }.get()
 
         // Assert
         XCTAssertEqual(result.state, "scope")
@@ -375,6 +378,12 @@ import XCTest
         session.webView(page, didCommit: first)
         session.webView(page, didFinish: first)
 
+        // Open during a load must retain the failed popup's retry until the source can navigate.
+        source.fixtureIsLoading = true
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
+        XCTAssertEqual(source.requestedURLs, [dashboard])
+        source.fixtureIsLoading = false
+
         // Assert the error document completing does not restore it or start repeated dashboard requests.
         XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
         XCTAssertEqual(source.requestedURLs, [dashboard, dashboard])
@@ -418,6 +427,21 @@ import XCTest
         session.decideResponse(in: source, response: response(429, at: provider), isMainFrame: true) { _ in }
         XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
         XCTAssertEqual(source.requestedURLs, [dashboard, dashboard])
+    }
+
+    func testOpenCanRetryAnExpiredProviderCallbackAfterAClientError() throws {
+        // Arrange
+        let provider = try XCTUnwrap(URL(string: "https://app.coderabbit.ai/api/auth/callback/github"))
+        for status in [404, 410] {
+            let (session, web) = visibleSource(at: provider)
+
+            // Act
+            session.observeVisibleResponse(response(status, at: provider), isMainFrame: true)
+            session.prepareExistingWindowForOpen()
+
+            // Assert
+            XCTAssertEqual(web.requestedURLs, [dashboard], "An expired callback should reopen Personal Usage")
+        }
     }
 
     func testOpenRetriesTheFirstOfflineNavigationAndPreservesANewerProviderSignIn() throws {

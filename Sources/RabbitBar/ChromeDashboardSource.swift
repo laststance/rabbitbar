@@ -25,6 +25,7 @@ import OSLog
     private enum Target { case tab(Int?, owner: String?), choose }
     private static let selectionKey = "confirmed-chrome-personal-tab-v1"
     private static let chooseMessage = "Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab."
+    private static let unidentifiedMessage = "Quit and reopen Google Chrome, then choose Use Current Chrome Tab. You can also choose … → Read Usage From → App Window."
     private static let openFailure = "Couldn’t open Personal Usage. Check your browser and try again."
     private var requiresFreshPick = false
 
@@ -62,7 +63,7 @@ import OSLog
                 throw DashboardError.unavailable("Open Personal Usage in your signed-in Chrome profile, leave its tab open, then reopen the rabbit.")
             }
             requiresFreshPick = true
-            return chooseTab()
+            return chooseTab(message: Self.unidentifiedMessage)
         }
         // An explicit selection can replace a closed tab or a binding from an earlier Chrome launch.
         let candidate = intent == .pick ? Target.tab(nil, owner: nil) : target(for: tabID, instance: instance)
@@ -118,9 +119,9 @@ import OSLog
         return .tab(nil, owner: nil)
     }
 
-    private func chooseTab() -> PageResult {
+    private func chooseTab(message: String? = nil) -> PageResult {
         PageResult(state: "chooseTab", account: nil, organization: nil, rate: nil, activity: nil,
-                   message: Self.chooseMessage)
+                   message: message ?? Self.chooseMessage)
     }
 
     /// Open the source in the same profile. The normal URL handler also works before Automation is granted.
@@ -130,7 +131,11 @@ import OSLog
         guard browser != nil, browserIsRunning(Self.browserID) else {
             return await openOfficialURL(in: browser)
         }
-        guard case .tab(let pin, let owner) = target(for: tabID, instance: browserInstance(Self.browserID)) else {
+        guard let instance = browserInstance(Self.browserID) else {
+            requiresFreshPick = true
+            return .chooseTab(Self.unidentifiedMessage)
+        }
+        guard case .tab(let pin, let owner) = target(for: tabID, instance: instance) else {
             return .chooseTab(Self.chooseMessage)
         }
         do {

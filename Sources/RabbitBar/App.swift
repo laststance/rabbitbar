@@ -49,6 +49,12 @@ import SwiftUI
         popover.contentViewController?.view.window?.makeKey()
     }
 
+    /// AppKit can terminate from Quit or logout before closing the transient popover.
+    func applicationWillTerminate(_ notification: Notification) {
+        model.willClose()
+        model.didClose()
+    }
+
     func popoverDidShow(_ notification: Notification) { model.didShow() }
     func popoverWillClose(_ notification: Notification) { model.willClose() }
     func popoverDidClose(_ notification: Notification) { model.didClose() }

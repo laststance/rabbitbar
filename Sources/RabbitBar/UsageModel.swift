@@ -302,7 +302,7 @@ struct UsageReadDiagnostic {
                     guard let identity = result.verifiedIdentity,
                           let tabID = result.tabID, tabID > 0 else {
                         recheckVisit = false
-                        self.requestChromeTab("Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab.")
+                        self.requestChromeTab(result.message ?? "Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab.")
                         outcome = .chooseTab
                         return
                     }

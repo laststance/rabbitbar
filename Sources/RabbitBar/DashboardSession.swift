@@ -65,7 +65,6 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     private var readID: UUID?
     private var extraction: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
-    private var pendingScopeDenial: (url: URL, value: PageResult)?
 
     init(newWebView: @escaping @MainActor (WKWebViewConfiguration) -> WKWebView = {
         WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 850), configuration: $0)
@@ -106,16 +105,11 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
                     provider = window
                 }
             }
-            // Open handles the failed popup once, by continuing a healthy sign-in or retrying the idle dashboard.
-            failedPopups.forEach { $0.needsSourceRetry = false }
-            if let provider { return provider }
-            if !failedPopups.isEmpty, visibleLoad == .ready, let web = source, !web.isLoading,
-               let url = web.url, Self.isDashboard(url) {
-                loadPersonalPage(in: web)
-            } else {
-                prepareExistingWindowForOpen()
+            // Keep a failed popup's retry pending while the main window is still navigating.
+            if provider != nil || prepareExistingWindowForOpen(retryDashboard: !failedPopups.isEmpty) {
+                failedPopups.forEach { $0.needsSourceRetry = false }
             }
-            return sourceWindow
+            return provider ?? sourceWindow
         }
         let web = makeWebView()
         attachVisibleSource(web)
@@ -136,24 +130,24 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         }
     }
 
-    /// A healthy dashboard or provider sign-in page only needs to regain focus on Open.
-    func prepareExistingWindowForOpen() {
-        guard let web = source else { return }
+    /// Returns true when Open can continue sign-in or starts a dashboard load on this visit.
+    @discardableResult func prepareExistingWindowForOpen(retryDashboard: Bool = false) -> Bool {
+        guard let web = source else { return false }
         switch visibleLoad {
         case .ready:
-            guard !web.isLoading, let url = web.url, !Self.isSignInDestination(url),
-                  !Self.isDashboard(url) || sourceBlock != nil else { return }
+            guard !web.isLoading, let url = web.url else { return false }
+            if Self.isSignInDestination(url) { return true }
+            guard retryDashboard || !Self.isDashboard(url) || sourceBlock != nil else { return false }
         case .failed:
-            // An offline first navigation has no URL, and an HTTP error can retain the exact dashboard URL.
+            // An offline first navigation has no URL, and an HTTP error can retain the dashboard URL.
             visibleLoad = .recovering
         case .recovering:
-            // Leave an in-progress recovery, including a provider redirect, in its current window.
-            guard !web.isLoading else { return }
+            guard !web.isLoading else { return false }
         }
         loadPersonalPage(in: web)
+        return true
     }
 
-    /// Open uses the official entry to restart an interrupted flow in the existing source window.
     private func loadPersonalPage(in web: WKWebView) {
         resumePersonalView = true
         visibleNavigation = web.load(URLRequest(url: Self.dashboard))
@@ -175,7 +169,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
                 deadline = Task { [weak self, sleep] in
                     try? await sleep(.seconds(30))
                     guard !Task.isCancelled, let self, readID == id else { return }
-                    finishWaiting(in: web, message: "The dashboard did not finish loading. Open Personal Usage or refresh.")
+                    finishWaiting(message: "The dashboard did not finish loading. Open Personal Usage or refresh.")
                 }
                 let request = URLRequest(url: Self.dashboard, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
                 web.load(request)
@@ -260,17 +254,14 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         let web = reader
         reader = nil
         readID = nil
-        pendingScopeDenial = nil
         web?.navigationDelegate = nil
         web?.stopLoading()
         pending.resume(with: result)
     }
 
-    /// A timeout cannot vouch for an earlier panel after a silent DOM change. Preserve an explicit
-    /// scope denial so the coordinator also revokes offline history for the affected account.
-    private func finishWaiting(in web: WKWebView, message: String) {
-        let denial = pendingScopeDenial.flatMap { $0.url == web.url ? $0.value : nil }
-        if let value = sourceBlock ?? denial {
+    /// An overdue read can return an active access block or a timeout. It never publishes earlier figures.
+    private func finishWaiting(message: String) {
+        if let value = sourceBlock {
             finish(.success(value))
         } else {
             finish(.failure(DashboardError.unavailable(message)))
@@ -297,7 +288,6 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
 
     private func beginExtraction(_ web: WKWebView) {
         extraction?.cancel()
-        pendingScopeDenial = nil
         guard let url = web.url else { return }
         guard Self.isDashboard(url) else {
             finishRedirect(url)
@@ -309,7 +299,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             for attempt in 0..<32 {
                 guard !Task.isCancelled, reader === web else { return }
                 // A client-side login redirect can change the URL without another didFinish callback.
-                guard let location = web.url else { pendingScopeDenial = nil; return }
+                guard let location = web.url else { return }
                 if !Self.isDashboard(location) { finishRedirect(location); return }
                 do {
                     let value = try await snapshot(web, scopeOnly: false)
@@ -332,11 +322,13 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
                     case "signin":
                         needsInitialRead = true
                         finish(.success(value)); return
-                    case "scope", "unavailable":
+                    case "scope":
+                        // Revoke a rejected personal view before a loading or offline result can reuse its cache.
+                        finish(.success(value)); return
+                    case "unavailable":
                         if attempt >= 7 { finish(.success(value)); return }
                     default: break
                     }
-                    pendingScopeDenial = value.state == "scope" ? (location, value) : nil
                 } catch {
                     guard !Task.isCancelled, reader === web else { return }
                     if !web.isLoading, attempt >= 7 {
@@ -346,7 +338,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
                 try? await sleep(.milliseconds(400))
             }
             guard !Task.isCancelled, reader === web else { return }
-            finishWaiting(in: web, message: "Personal Usage did not provide a verified reading.")
+            finishWaiting(message: "Personal Usage did not provide a verified reading.")
         }
     }
 
@@ -451,7 +443,6 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         if webView === reader {
             extraction?.cancel()
-            pendingScopeDenial = nil
         } else if webView === source {
             cancelVisibleProbe()
             visibleNavigation = navigation
@@ -551,7 +542,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         guard isMainFrame, let http = response as? HTTPURLResponse, let url = http.url else { return }
         guard Self.isDashboard(url) else {
             // A failed provider document can commit successfully. Open retraces the official sign-in entry point.
-            if http.statusCode == 429 || http.statusCode >= 500, Self.isSignInDestination(url) { markVisibleLoadFailed() }
+            if http.statusCode >= 400, Self.isSignInDestination(url) { markVisibleLoadFailed() }
             return
         }
         if let denial = accessDenial(status: http.statusCode) {

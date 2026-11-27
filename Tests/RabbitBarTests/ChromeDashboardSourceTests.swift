@@ -150,6 +150,10 @@ import XCTest
         XCTAssertNil(model.account)
         XCTAssertTrue(model.needsChromeTab)
 
+        XCTAssertTrue(model.status.contains("Quit and reopen Google Chrome"))
+        await model.openDashboard().value
+        XCTAssertTrue(model.status.contains("App Window"))
+
         // Act and assert the same number in a now-identifiable Chrome process is never reused.
         instance = "another launch"
         await model.refresh().value
