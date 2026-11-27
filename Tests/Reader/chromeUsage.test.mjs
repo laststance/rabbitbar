@@ -9,12 +9,13 @@ const other = "https://example.org/another-page";
 const start = 1_000_000;
 
 /** Run the actual JXA entry point with synthetic Chrome windows; page-side JavaScript executes in a second VM. */
-function browser(profiles) {
+function browser(profiles, modes = []) {
     let now = start;
     const events = [];
     const windows = profiles.map((entries, windowIndex) => {
         let selected = 0;
-        const tabs = entries.map(({ id, url = personal, age = 1000, afterPreflight, afterSample, replaceAfterSample, error }) => {
+        const mode = modes[windowIndex] || "normal";
+        const tabs = entries.map(({ id, url = personal, age = 1000, afterPreflight, restoredAge, afterSample, replaceAfterSample, error }) => {
             let address = url;
             let timeOrigin = now - age;
             let newDocumentPending = false;
@@ -36,6 +37,7 @@ function browser(profiles) {
                     const value = vm.runInNewContext(javascript, {
                         location: { href: address, reload },
                         performance: { timeOrigin },
+                        Date: { now: () => now },
                         fixtureReading() {
                             const sampleAccount = account;
                             events.push("sample " + id);
@@ -50,7 +52,10 @@ function browser(profiles) {
                         },
                     });
                     // Another navigation can commit between the first document check and the refresh request.
-                    if (++executions === 1 && afterPreflight) { address = afterPreflight; timeOrigin = ++now; }
+                    if (++executions === 1 && afterPreflight) {
+                        address = afterPreflight;
+                        timeOrigin = restoredAge === undefined ? ++now : now - restoredAge;
+                    }
                     // Chrome may still expose the old document on the first evaluation following reload.
                     if (pendingBeforeScript) { timeOrigin = ++now; newDocumentPending = false; }
                     return value;
@@ -59,21 +64,32 @@ function browser(profiles) {
             return tab;
         });
         return {
+            mode: () => mode,
             tabs: {
                 whose({ url }) {
+                    assert.equal(mode, "normal", "never query an incognito window's tabs");
                     assert.equal(typeof url, "string", "filter Chrome tabs by an exact official URL");
                     return () => tabs.filter(tab => tab.url() === url);
                 },
                 id: () => tabs.map(tab => tab.id()),
             },
-            get activeTab() { return tabs[selected]; },
+            get activeTab() {
+                assert.equal(mode, "normal", "never inspect an incognito window's active tab");
+                return tabs[selected];
+            },
             set activeTabIndex(next) { selected = next - 1; events.push("select " + tabs[selected].id()); },
             set index(index) { events.push("front " + windowIndex + " " + index); },
         };
     });
     const chrome = {
         running: () => true,
-        windows: { whose: ({ mode }) => { assert.equal(mode, "normal"); return () => windows; } },
+        windows: {
+            whose(filter) {
+                if (filter.index === 1) return () => windows.slice(0, 1);
+                assert.equal(filter.mode, "normal");
+                return () => windows.filter(window => window.mode() === "normal");
+            },
+        },
         activate() { events.push("activate"); },
     };
     const context = vm.createContext({
@@ -175,6 +191,17 @@ test("choosing an unrelated front tab cannot select a personal page in a differe
     assert.deepEqual(chrome.events, []);
 });
 
+test("choosing the current tab with incognito in front never binds a background account", () => {
+    // Arrange
+    const chrome = browser([[{ id: 99 }], [{ id: 11 }]], ["incognito", "normal"]);
+    // Act
+    const result = chrome.run("pick");
+    // Assert
+    assert.equal(result.state, "chooseTab");
+    assert.equal(result.tabID, undefined);
+    assert.deepEqual(chrome.events, []);
+});
+
 test("no eligible personal tab shows recovery and leaves the inspected teammate tab untouched", () => {
     // Arrange
     const chrome = browser([[{ id: 11, url: personal + "&user=teammate" }]]);
@@ -241,6 +268,29 @@ test("a newer official document already loaded by Chrome is sampled without anot
     // Assert
     assert.equal(result.tabID, 11);
     assert.deepEqual(chrome.events, ["sample 11"]);
+});
+
+for (const action of ["read", "check", "pick"]) {
+    test(action + " reloads a restored history document before publishing its figures", () => {
+        // Arrange
+        const chrome = browser([[{ id: 11, afterPreflight: personal, restoredAge: 600_000 }]]);
+        // Act
+        const result = chrome.run(action, 11);
+        // Assert
+        assert.equal(result.state, "ready");
+        assert.equal(result.reusedDocument, undefined);
+        assert.deepEqual(chrome.events, ["reload 11", "sample 11"]);
+    });
+}
+
+test("an intervening history entry created after the original document still requires a fresh read", () => {
+    // Arrange
+    const chrome = browser([[{ id: 11, age: 120_000, afterPreflight: personal, restoredAge: 90_000 }]]);
+    // Act
+    const result = chrome.run("read", 11);
+    // Assert
+    assert.equal(result.state, "ready");
+    assert.deepEqual(chrome.events, ["reload 11", "sample 11"]);
 });
 
 test("a same-URL document replacing the sampled account is re-read before publishing its figures", () => {

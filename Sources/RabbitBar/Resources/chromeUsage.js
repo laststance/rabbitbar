@@ -91,22 +91,28 @@ function readTab(source, reader, action) {
     const startRedirect = redirected(tab.url());
     if (startRedirect) return startRedirect;
 
+    const startedAt = Date.now();
     const before = Number(tab.execute({ javascript: allowedInPage + " ? String(performance.timeOrigin) : ''" }));
     if (!Number.isFinite(before) || before <= 0) {
         return redirected(tab.url()) || notice("unavailable", javascriptMessage);
     }
-    const age = Date.now() - before;
-    const reuse = action === "check" && age >= 0 && age < 60000 && !tab.loading();
-    if (!reuse) {
-        // A new site may occupy the tab since preflight. Check and reload within the same page execution.
-        const guardedReload = allowedInPage + " && performance.timeOrigin === " + before + " && (location.reload(), true)";
-        tab.execute({ javascript: guardedReload });
-    }
-
-    // Guard again inside the page: the tab may navigate after its Apple Event URL check.
-    const ignorePrevious = reuse ? "false" : "performance.timeOrigin === " + before;
-    const script = "!(" + allowedInPage + ") || " + ignorePrevious + " ? '' : " +
-        "JSON.stringify({ documentTime: performance.timeOrigin, sample: " + reader + " })";
+    const reuse = action === "check" && !tab.loading();
+    // A history restoration preserves timeOrigin. Check freshness, origin and reload in the same document.
+    const readPage = `(lastReloaded => {
+        if (!(${allowedInPage})) return '';
+        const documentTime = performance.timeOrigin;
+        const age = Date.now() - documentTime;
+        const initial = documentTime === ${before};
+        const recentInitial = ${reuse} && initial && age >= 0 && age < 60000;
+        const createdDuringRead = !initial && documentTime >= ${startedAt} && age > -1;
+        if (!recentInitial && !createdDuringRead) {
+            if (documentTime === lastReloaded) return '';
+            location.reload();
+            return JSON.stringify({ reloading: documentTime });
+        }
+        return JSON.stringify({ documentTime, sample: ${reader} });
+    })`;
+    let lastReloaded = null;
     const deadline = Date.now() + 24000;
     let previous;
     let stableSince = 0;
@@ -116,10 +122,12 @@ function readTab(source, reader, action) {
         const redirect = redirected(url);
         if (redirect) return redirect;
         if (!tab.loading()) {
-            const raw = tab.execute({ javascript: script });
+            const raw = tab.execute({ javascript: readPage + "(" + lastReloaded + ")" });
+            const packet = raw && raw !== "missing value" ? JSON.parse(raw) : null;
+            if (Number.isFinite(packet?.reloading)) lastReloaded = packet.reloading;
             // Only accept the document that was just sampled, in that same still-eligible tab.
-            if (raw && raw !== "missing value" && chromeTabID(tab.id()) === id && tab.url() === url && !tab.loading()) {
-                const { documentTime, sample } = JSON.parse(raw);
+            if (packet?.sample && chromeTabID(tab.id()) === id && tab.url() === url && !tab.loading()) {
+                const { documentTime, sample } = packet;
                 // A second document can have the same URL but show a different signed-in account.
                 const readDocumentTime = "location.href === " + JSON.stringify(url) + " ? String(performance.timeOrigin) : ''";
                 if (Number(tab.execute({ javascript: readDocumentTime })) !== documentTime) {
@@ -152,18 +160,22 @@ function run(args) {
         if (!["read", "check", "pick", "open"].includes(action)) return notice("unavailable", "Unknown Chrome action.");
         const chrome = Application("com.google.Chrome");
         if (!chrome.running() && action !== "open") return notice("unavailable", openMessage);
-        const windows = chrome.windows.whose({ mode: "normal" })();
-        const matches = dashboardTabs(windows);
         const rawPin = args[2] || "0";
-        const pinned = rawPin === "0" ? 0 : chromeTabID(rawPin);
-        if (pinned === null) return notice("chooseTab", chooseMessage);
-        let source = pinned ? matches.find(item => item.id === pinned) : matches.length === 1 ? matches[0] : null;
-        if (action === "open") return openDashboard(chrome, windows, matches, source);
+        let pinned = rawPin === "0" ? 0 : chromeTabID(rawPin);
+        let windows;
         if (action === "pick") {
-            // Window order has meaning only when the owner explicitly chooses Chrome's front tab.
-            const activeID = windows[0] && chromeTabID(windows[0].activeTab.id());
-            source = matches.find(item => item.id === activeID);
+            // Ask only for the front window's mode before inspecting any tab. Incognito must never select a background profile.
+            const [front] = chrome.windows.whose({ index: 1 })();
+            if (!front || front.mode() !== "normal") return notice("chooseTab", chooseMessage);
+            pinned = chromeTabID(front.activeTab.id());
+            windows = [front];
+        } else {
+            windows = chrome.windows.whose({ mode: "normal" })();
         }
+        if (pinned === null) return notice("chooseTab", chooseMessage);
+        const matches = dashboardTabs(windows);
+        const source = pinned ? matches.find(item => item.id === pinned) : matches.length === 1 ? matches[0] : null;
+        if (action === "open") return openDashboard(chrome, windows, matches, source);
         if (!source) {
             return action === "pick" || pinned || matches.length
                 ? notice("chooseTab", chooseMessage) : notice("unavailable", openMessage);

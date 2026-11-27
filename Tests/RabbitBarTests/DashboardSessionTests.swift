@@ -1,0 +1,127 @@
+import Foundation
+import XCTest
+@testable import RabbitBar
+
+@MainActor private final class SignedInChrome: UsageSource {
+    var onDashboardReady: (() -> Void)?
+    var onIdentityInvalidated: (() -> Void)?
+
+    func read(_ intent: DashboardRead, tabID: Int?) async throws -> PageResult {
+        PageResult(state: "ready", account: "chrome-owner", organization: "laststance",
+                   rate: RateReading(hourly: 5, used: 0, threshold: 50, percent: 0, observed: nil),
+                   activity: nil, message: nil, tabID: 42)
+    }
+
+    func openDashboard(tabID: Int?) {}
+}
+
+@MainActor final class DashboardSessionTests: XCTestCase {
+    private let dashboard = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!
+    private let identity = ["app-owner", "laststance"]
+    private let rate = RateReading(hourly: 10, used: 29, threshold: 50, percent: 58, observed: nil)
+
+    private func response(_ status: Int, at url: URL) -> HTTPURLResponse {
+        HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+    }
+
+    private func reading(rate: RateReading? = nil, activity: ActivityReading? = nil) -> PageResult {
+        PageResult(state: "ready", account: "app-owner", organization: "laststance",
+                   rate: rate, activity: activity, message: nil)
+    }
+
+    func testVisibleDashboard401ClearsOnlyTheAppWindowCacheWhileChromeIsActive() async throws {
+        // Arrange
+        let suite = "DashboardSessionTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let saved = SavedUsage(account: "app-owner", organization: "laststance", rate: rate,
+                               rateRetrieved: Date(timeIntervalSince1970: 100), activity: nil,
+                               activityRetrieved: nil, previousVisitRate: nil)
+        defaults.set(try JSONEncoder().encode(saved), forKey: UsageBrowser.app.cacheKey)
+        let session = DashboardSession()
+        let model = UsageModel(source: session, chromeSource: SignedInChrome(), defaults: defaults)
+        model.chooseBrowser(.chrome)
+        await model.refresh().value
+
+        // Act
+        session.observeVisibleResponse(response(401, at: dashboard), isMainFrame: true)
+        let denied = try await session.read(.check, tabID: nil)
+
+        // Assert
+        XCTAssertEqual(denied.state, "signin")
+        XCTAssertNil(defaults.data(forKey: UsageBrowser.app.cacheKey))
+        XCTAssertNotNil(defaults.data(forKey: UsageBrowser.chrome.cacheKey))
+        XCTAssertEqual(model.account, "chrome-owner")
+        XCTAssertEqual(model.rate?.hourly, 5)
+    }
+
+    func testOnlyTheOfficialMainFrameDashboardCanInvalidateTheAccountOnHTTP403() async throws {
+        // Arrange
+        let session = DashboardSession()
+        var invalidations = 0
+        session.onIdentityInvalidated = { invalidations += 1 }
+        let otherHost = URL(string: "https://example.org/dashboard/review-capacity")!
+        let otherPage = URL(string: "https://app.coderabbit.ai/help")!
+        session.observeVisibleResponse(response(403, at: dashboard), isMainFrame: false)
+        session.observeVisibleResponse(response(403, at: otherHost), isMainFrame: true)
+        session.observeVisibleResponse(response(403, at: otherPage), isMainFrame: true)
+        session.observeVisibleResponse(response(429, at: dashboard), isMainFrame: true)
+        XCTAssertEqual(invalidations, 0)
+
+        // Act
+        session.observeVisibleResponse(response(403, at: dashboard), isMainFrame: true)
+        let denied = try await session.read(.check, tabID: nil)
+
+        // Assert
+        XCTAssertEqual(invalidations, 1)
+        XCTAssertEqual(denied.state, "scope")
+        XCTAssertNil(denied.rate)
+        XCTAssertNil(denied.activity)
+        // A later HTTP success still needs the dashboard to confirm the signed-in identity.
+        session.observeVisibleResponse(response(200, at: dashboard), isMainFrame: true)
+        let awaitingIdentity = try await session.read(.check, tabID: nil)
+        XCTAssertEqual(awaitingIdentity.state, "scope")
+    }
+
+    func testDeadlineReturnsTheVerifiedRateOrActivityWhenItsSiblingIsStillLoading() {
+        // Arrange
+        let day = UsageDay(date: "2026-11-27", within: 3, limited: 2, credits: 0)
+        let chart = ActivityReading(period: "Nov 27", timezone: "Asia/Tokyo", days: [day])
+        var document = DashboardSession.PendingDocumentReading()
+
+        // Act
+        document.observe(reading(rate: rate), at: dashboard)
+        let rateOnly = document.result(at: dashboard, confirmedIdentity: identity)
+        document.beginVerification()
+        document.observe(reading(activity: chart), at: dashboard)
+        let chartOnly = document.result(at: dashboard, confirmedIdentity: identity)
+
+        // Assert
+        XCTAssertEqual(rateOnly?.rate?.hourly, 10)
+        XCTAssertNil(rateOnly?.activity)
+        XCTAssertNil(chartOnly?.rate)
+        XCTAssertEqual(chartOnly?.activity?.days.first?.total, 5)
+    }
+
+    func testReloadingTheSameURLOrLosingScopeDiscardsThePreviousPartialReading() {
+        // Arrange
+        var document = DashboardSession.PendingDocumentReading()
+        let moved = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=team")!
+        let signin = PageResult(state: "signin", account: nil, organization: nil,
+                                rate: nil, activity: nil, message: nil)
+        let partial = reading(rate: rate)
+        document.observe(partial, at: dashboard)
+
+        // Act and assert each way a previously observed panel can lose its verification.
+        XCTAssertNil(document.result(at: moved, confirmedIdentity: identity))
+        XCTAssertNil(document.result(at: dashboard, confirmedIdentity: ["new-owner", "laststance"]))
+        document.beginVerification()
+        XCTAssertNil(document.result(at: dashboard, confirmedIdentity: identity))
+        document.observe(partial, at: dashboard)
+        document.discard()
+        XCTAssertNil(document.result(at: dashboard, confirmedIdentity: identity))
+        document.observe(partial, at: dashboard)
+        document.observe(signin, at: dashboard)
+        XCTAssertNil(document.result(at: dashboard, confirmedIdentity: identity))
+    }
+}
