@@ -28,7 +28,8 @@
     return result(signin ? "signin" : "loading", "Waiting for the signed-in Personal Usage dashboard.");
   }
   const active = only(elements(nav, 'a[aria-current="page"]').filter(visible));
-  if (!active || !/^(personal usage|my usage)$/i.test(text(active)) || new URL(active.href).href !== url.origin + path + "?view=my") {
+  if (!active?.getAttribute("href")?.trim() || !/^(personal usage|my usage)$/i.test(text(active)) ||
+      active.href !== url.origin + path + "?view=my") {
     return result("scope", "Select your own Personal Usage view.");
   }
 

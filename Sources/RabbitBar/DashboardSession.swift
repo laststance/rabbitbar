@@ -33,6 +33,8 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     private var confirmedIdentity: [String]?
     private var sourceBlock: PageResult?
     private var visibleDocumentDenied = false
+    private enum VisibleProcess { case running, stopped, recovering }
+    private var visibleProcess = VisibleProcess.running
 
     private var reader: WKWebView?
     private var pending: CheckedContinuation<PageResult, Error>?
@@ -82,26 +84,43 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     func openDashboard(tabID: Int?) {
         if sourceWindow == nil {
             let web = makeWebView()
-            web.configuration.userContentController.add(
-                ScopeSignal(owner: self), contentWorld: .defaultClient, name: "usageScopeChanged"
-            )
-            source = web
+            attachVisibleSource(web)
             sourceWindow = makeWindow(web, title: "CodeRabbit · Personal Usage")
-            visibleURLObservation = web.observe(\.url, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor in self?.visibleLocationChanged() }
-            }
             resumePersonalView = true
             web.load(URLRequest(url: Self.dashboard))
-        } else if let web = source, let url = web.url,
-                  Self.isApp(url), !Self.isLogin(url),
-                  !Self.isDashboard(url) || sourceBlock != nil {
-            // Return from a teammate or organization view only when the owner requests Personal Usage.
-            resumePersonalView = true
-            web.load(URLRequest(url: Self.dashboard))
-        }
+        } else { prepareExistingWindowForOpen() }
         NSApp.activate(ignoringOtherApps: true)
         let target = popups.values.first(where: \.isVisible) ?? sourceWindow
         target?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Attach the DOM and URL observers as soon as the App Window creates its browsing view.
+    func attachVisibleSource(_ web: WKWebView) {
+        web.configuration.userContentController.add(
+            ScopeSignal(owner: self), contentWorld: .defaultClient, name: "usageScopeChanged"
+        )
+        source = web
+        visibleURLObservation = web.observe(\.url, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in self?.visibleLocationChanged() }
+        }
+    }
+
+    /// A healthy dashboard or provider sign-in page only needs to regain focus on Open.
+    func prepareExistingWindowForOpen() {
+        guard let web = source else { return }
+        switch visibleProcess {
+        case .running:
+            guard let url = web.url, Self.isApp(url), !Self.isLogin(url),
+                  !Self.isDashboard(url) || sourceBlock != nil else { return }
+        case .stopped:
+            // A dead process can still report its old URL. Only the explicit Open action restarts it.
+            visibleProcess = .recovering
+        case .recovering:
+            // A failed provisional navigation can be retried on Open once WebKit stops loading.
+            guard !web.isLoading else { return }
+        }
+        resumePersonalView = true
+        web.load(URLRequest(url: Self.dashboard))
     }
 
     /// Loads a new official document only when the coordinator requests a reading.
@@ -332,7 +351,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     }
 
     fileprivate func scheduleVisibleProbe() {
-        guard !visibleDocumentDenied, let web = source, !web.isLoading,
+        guard visibleProcess == .running, !visibleDocumentDenied, let web = source, !web.isLoading,
               let url = web.url, Self.isDashboard(url) else { return }
         guard sourceProbe == nil else { scopeChangedDuringProbe = true; return }
         let revision = sourceRevision
@@ -357,7 +376,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     /// Only the latest DOM observation can clear a scope block or start reading the account's usage.
     func receiveVisibleScope(_ value: PageResult, newerSignalPending: Bool) {
         // The running probe's defer starts the new one after dropping an out-of-date result.
-        guard !newerSignalPending, !visibleDocumentDenied else { return }
+        guard visibleProcess == .running, !newerSignalPending, !visibleDocumentDenied else { return }
         if value.state == "ready", let account = value.account, let org = value.organization {
             let key = [account, org]
             let changed = confirmedIdentity.map { $0 != key } ?? false
@@ -384,6 +403,11 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         } else if webView === source {
             cancelVisibleProbe()
         }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        // A newly committed recovery document can produce fresh scope observations again.
+        if webView === source, visibleProcess == .recovering { visibleProcess = .running }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -470,7 +494,13 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if webView === reader { finish(.failure(DashboardError.unavailable("The dashboard closed unexpectedly. Refresh to try again."))) }
+        if webView === reader {
+            finish(.failure(DashboardError.unavailable("The dashboard closed unexpectedly. Refresh to try again.")))
+        } else if webView === source {
+            cancelVisibleProbe()
+            visibleProcess = .stopped
+            needsInitialRead = true
+        }
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
@@ -494,6 +524,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
             visibleURLObservation = nil
             cancelVisibleProbe()
             visibleDocumentDenied = false
+            visibleProcess = .running
             source?.configuration.userContentController.removeScriptMessageHandler(forName: "usageScopeChanged", contentWorld: .defaultClient)
             source = nil; sourceWindow = nil; sourceBlock = nil
             Array(popups.values).forEach { $0.close() }

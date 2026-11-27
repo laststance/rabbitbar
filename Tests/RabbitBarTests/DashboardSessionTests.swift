@@ -1,6 +1,18 @@
 import Foundation
+import WebKit
 import XCTest
 @testable import RabbitBar
+
+@MainActor private final class RecordingDashboardView: WKWebView {
+    var currentURL: URL?
+    var requestedURLs: [URL] = []
+    override var url: URL? { currentURL }
+
+    override func load(_ request: URLRequest) -> WKNavigation? {
+        if let url = request.url { requestedURLs.append(url) }
+        return nil
+    }
+}
 
 @MainActor private final class SignedInChrome: UsageSource {
     var onDashboardReady: (() -> Void)?
@@ -125,6 +137,37 @@ import XCTest
         XCTAssertEqual(readyCount, 0)
         session.receiveVisibleScope(ready, newerSignalPending: false)
         XCTAssertEqual(readyCount, 1)
+    }
+
+    func testOpeningATerminatedDashboardNavigatesAgainAndIgnoresTheDeadDocumentsScope() {
+        // Arrange a healthy dashboard without showing a window or making network requests.
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let web = RecordingDashboardView(frame: .zero, configuration: configuration)
+        web.currentURL = dashboard
+        let session = DashboardSession()
+        session.attachVisibleSource(web)
+        var readyCount = 0
+        session.onDashboardReady = { readyCount += 1 }
+        session.prepareExistingWindowForOpen()
+        XCTAssertTrue(web.requestedURLs.isEmpty)
+
+        // Act
+        session.webViewWebContentProcessDidTerminate(web)
+        session.receiveVisibleScope(reading(rate: rate), newerSignalPending: false)
+        XCTAssertTrue(web.requestedURLs.isEmpty)
+        session.prepareExistingWindowForOpen()
+
+        // Assert
+        XCTAssertEqual(readyCount, 0)
+        XCTAssertEqual(web.requestedURLs, [URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!])
+        session.receiveVisibleScope(reading(rate: rate), newerSignalPending: false)
+        XCTAssertEqual(readyCount, 0)
+        session.webView(web, didCommit: nil)
+        session.receiveVisibleScope(reading(rate: rate), newerSignalPending: false)
+        session.prepareExistingWindowForOpen()
+        XCTAssertEqual(readyCount, 1)
+        XCTAssertEqual(web.requestedURLs.count, 1)
     }
 
     func testReloadingTheSameURLOrLosingScopeDiscardsThePreviousPartialReading() {

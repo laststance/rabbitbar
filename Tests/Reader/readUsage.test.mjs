@@ -28,6 +28,7 @@ const markup = `
     </div></figure>
 </main>`;
 
+const ownHref = `href="${dashboard}?view=my"`;
 const fixtures = {
   own: {},
   scopeOnly: { scopeOnly: true },
@@ -39,6 +40,10 @@ const fixtures = {
   malformedAvatar: { html: markup.replace("https://avatars.githubusercontent.com/u/222", "http://[") },
   ambiguousAvatar: { html: markup.replace('<img alt="EX"', '<img src="https://avatars.githubusercontent.com/u/333"><img alt="EX"') },
   teamSelected: { html: markup.replace('aria-current="page">Personal Usage', 'aria-current="page">Team Usage') },
+  missingPersonalHref: { html: markup.replace(ownHref, "") },
+  malformedPersonalHref: { html: markup.replace(ownHref, 'href="https://["') },
+  emptyPersonalHref: { html: markup.replace(ownHref, 'href=""') },
+  relativePersonalHref: { html: markup.replace(ownHref, 'href="?view=my"') },
   teammate: { url: dashboard + "?view=my&user=teammate" },
   foreignPage: { url: "https://example.org/dashboard/review-capacity" },
   signin: { url: "https://app.coderabbit.ai/login", html: "<h1>Sign in</h1>" },
@@ -72,7 +77,7 @@ try {
     document.body.textContent = "RESULT=" + btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(results))));
   `;
   const page = join(dir, "fixture.html");
-  writeFileSync(page, '<!doctype html><meta charset=utf-8><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\'"><body><script>' + script.replaceAll("</script", "<\\/script") + "</script>");
+  writeFileSync(page, '<!doctype html><meta charset=utf-8><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\' \'unsafe-eval\'"><base href="' + dashboard + '?view=my"><body><script>' + script.replaceAll("</script", "<\\/script") + "</script>");
   // Act using a fresh Chrome profile, independent from the signed-in browser.
   const chrome = process.env.CHROME_BINARY || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
   const run = spawnSync(chrome, ["--headless", "--disable-gpu", "--disable-background-networking", "--disable-component-update",
@@ -143,7 +148,14 @@ test("visible-dashboard identity checks do not report a rate or chart retrieval"
   assert.equal(results.scopeOnly.activity, null);
 });
 
-for (const name of ["wrongOrg", "displayNameOnly", "malformedAvatar", "ambiguousAvatar", "teamSelected", "teammate", "foreignPage", "signin"]) {
+test("a relative Personal Usage link that resolves to the canonical address verifies the reading", () => {
+  assert.equal(results.relativePersonalHref.state, "ready");
+  assert.equal(results.relativePersonalHref.account, "github:222");
+  assert.equal(results.relativePersonalHref.rate.hourly, 10);
+});
+
+for (const name of ["wrongOrg", "displayNameOnly", "malformedAvatar", "ambiguousAvatar", "teamSelected",
+  "missingPersonalHref", "malformedPersonalHref", "emptyPersonalHref", "teammate", "foreignPage", "signin"]) {
   test(`${name} cannot reveal or replace an authenticated personal reading`, () => {
     assert.equal(results[name].state, name === "signin" ? "signin" : "scope");
     assert.equal(results[name].rate, null);

@@ -374,6 +374,45 @@ private final class PendingLoginItem: LoginItemService {
         XCTAssertEqual(model.status, "Offline")
     }
 
+    func testSwitchingSourcesRecordsTheLastRateShownInTheOutgoingSource() async throws {
+        // Arrange
+        let store = defaults
+        let sample = reading(8)
+        let earlier = SavedUsage(account: "fixture-A", organization: "laststance", rate: sample.rate,
+                                 rateRetrieved: Date(timeIntervalSince1970: 100), activity: sample.activity,
+                                 activityRetrieved: Date(timeIntervalSince1970: 100), previousVisitRate: 8)
+        store.set(try JSONEncoder().encode(earlier), forKey: UsageBrowser.app.cacheKey)
+        let chrome = ControlledDashboard()
+        let model = UsageModel(source: source, chromeSource: chrome, defaults: store)
+        model.willOpen()
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(returning: reading(12))
+        try await waitUntil { !model.busy }
+        model.didShow()
+        model.refresh()
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(returning: reading(40))
+        try await waitUntil { !model.busy }
+
+        // Act before the new rate has been presented to the user.
+        model.chooseBrowser(.chrome)
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: reading(5, account: "fixture-B", tabID: 42))
+        try await waitUntil { !model.busy }
+        model.chooseBrowser(.app)
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(returning: reading(9))
+        try await waitUntil { !model.busy }
+
+        // Assert
+        XCTAssertEqual(model.rate?.hourly, 9)
+        XCTAssertEqual(model.previousRate, 12)
+        let saved = try JSONDecoder().decode(SavedUsage.self, from: XCTUnwrap(store.data(forKey: UsageBrowser.app.cacheKey)))
+        XCTAssertEqual(saved.previousVisitRate, 12)
+        let other = try JSONDecoder().decode(SavedUsage.self, from: XCTUnwrap(store.data(forKey: UsageBrowser.chrome.cacheKey)))
+        XCTAssertNil(other.previousVisitRate)
+    }
+
     func testReopeningDuringAnExplicitChromeTabChangeChecksTheChosenTabBeforeShowingItsUsage() async throws {
         // Arrange
         let chrome = ControlledDashboard()

@@ -12,6 +12,8 @@ const start = 1_000_000;
 function browser(profiles, modes = []) {
     let now = start;
     const events = [];
+    const urlReads = [];
+    const scriptExecutions = [];
     const windows = profiles.map((entries, windowIndex) => {
         let selected = 0;
         const mode = modes[windowIndex] || "normal";
@@ -28,10 +30,12 @@ function browser(profiles, modes = []) {
             }
             const tab = {
                 id: () => id,
-                url: () => address,
+                matchesURL: expected => address === expected,
+                url() { urlReads.push(id); return address; },
                 loading: () => false,
                 reload,
                 execute({ javascript }) {
+                    scriptExecutions.push(id);
                     if (error) throw error;
                     const pendingBeforeScript = newDocumentPending;
                     const value = vm.runInNewContext(javascript, {
@@ -66,10 +70,14 @@ function browser(profiles, modes = []) {
         return {
             mode: () => mode,
             tabs: {
-                whose({ url }) {
+                whose({ url, id }) {
                     assert.equal(mode, "normal", "never query an incognito window's tabs");
+                    if (id !== undefined) {
+                        assert.equal(typeof id, "string", "Chrome's Apple Events dictionary defines the ID filter as text");
+                        return () => tabs.filter(tab => String(tab.id()) === id);
+                    }
                     assert.equal(typeof url, "string", "filter Chrome tabs by an exact official URL");
-                    return () => tabs.filter(tab => tab.url() === url);
+                    return () => tabs.filter(tab => tab.matchesURL(url));
                 },
                 id: () => tabs.map(tab => tab.id()),
             },
@@ -102,6 +110,8 @@ function browser(profiles, modes = []) {
     vm.runInContext(bridge, context);
     return {
         events,
+        urlReads,
+        scriptExecutions,
         windows,
         run(action, pin = 0) {
             const result = context.run([action, "fixture-reader.js", String(pin)]);
@@ -179,6 +189,37 @@ test("a closed bound tab cannot fall back to the only other profile", () => {
     // Assert
     assert.equal(missing.state, "chooseTab");
     assert.deepEqual(chrome.events, []);
+    assert.deepEqual(chrome.urlReads, []);
+    assert.deepEqual(chrome.scriptExecutions, []);
+});
+
+for (const [action, address] of [
+    ["read", "https://app.coderabbit.ai/login?next=personal"],
+    ["check", "https://app.coderabbit.ai/signin"],
+    ["check", "https://github.com/login"]
+]) {
+    test(action + " recognizes the bound tab at " + address + " without reading any page contents", () => {
+        // Arrange
+        const chrome = browser([[{ id: 7 }], [{ id: "11", url: address }, { id: 22, url: other }]]);
+        // Act
+        const result = chrome.run(action, 11);
+        // Assert
+        assert.equal(result.state, "signin");
+        assert.equal(result.tabID, undefined);
+        assert.deepEqual(chrome.urlReads, ["11"]);
+        assert.deepEqual(chrome.scriptExecutions, []);
+    });
+}
+
+test("an unrelated site in the bound tab requests a new selection without inspecting any page", () => {
+    // Arrange
+    const chrome = browser([[{ id: 7 }], [{ id: 11, url: other }]]);
+    // Act
+    const result = chrome.run("check", 11);
+    // Assert
+    assert.equal(result.state, "chooseTab");
+    assert.deepEqual(chrome.urlReads, [11]);
+    assert.deepEqual(chrome.scriptExecutions, []);
 });
 
 test("opening a closed binding with an unrelated front tab requests the official URL fallback", () => {

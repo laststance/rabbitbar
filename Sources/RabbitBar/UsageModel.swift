@@ -119,6 +119,7 @@ enum UsageBrowser: String {
     /// Switching profiles or browser stores must never publish a result left in flight by the old source.
     func chooseBrowser(_ choice: UsageBrowser) {
         guard choice != browser, choice == .app || canChooseBrowser else { return }
+        saveDisplayedRate()
         source.onDashboardReady = nil
         generation += 1
         task?.cancel()
@@ -126,7 +127,6 @@ enum UsageBrowser: String {
         busy = false
         signInCompletedDuringRead = false
         clearPresentation()
-        displayedRate = nil
         status = ""
         needsSignIn = false
         needsChromeTab = false
@@ -167,7 +167,10 @@ enum UsageBrowser: String {
 
     func willClose() { visitVisible = false }
 
-    func didClose() {
+    func didClose() { saveDisplayedRate() }
+
+    /// Closing or leaving a source records only the verified rate the owner actually saw there.
+    private func saveDisplayedRate() {
         if let displayedRate, var saved = record {
             saved.previousVisitRate = displayedRate
             record = saved

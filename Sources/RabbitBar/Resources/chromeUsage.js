@@ -39,6 +39,16 @@ function dashboardTabs(windows) {
     return matches;
 }
 
+/** Find only the previously selected tab, even if a sign-in redirect changed its URL before Refresh. */
+function boundTab(windows, id) {
+    for (const window of windows) {
+        // Chrome's Apple Events dictionary declares the tab ID filter as text.
+        const [tab] = window.tabs.whose({ id: String(id) })();
+        if (tab && chromeTabID(tab.id()) === id) return { window, tab, id };
+    }
+    return null;
+}
+
 /** Only the explicit Open Personal Usage action brings Chrome forward or creates a tab. */
 function openDashboard(chrome, windows, matches, bound) {
     let window = bound?.window || windows[0];
@@ -182,13 +192,16 @@ function run(args) {
             windows = chrome.windows.whose({ mode: "normal" })();
         }
         if (pinned === null) return notice("chooseTab", chooseMessage);
-        const matches = dashboardTabs(windows);
-        const source = pinned ? matches.find(item => item.id === pinned) : matches.length === 1 ? matches[0] : null;
-        if (action === "open") return openDashboard(chrome, windows, matches, source);
-        if (!source) {
-            return action === "pick" || pinned || matches.length
-                ? notice("chooseTab", chooseMessage) : notice("unavailable", openMessage);
+        let source;
+        if (pinned && (action === "read" || action === "check")) {
+            source = boundTab(windows, pinned);
+        } else {
+            const matches = dashboardTabs(windows);
+            source = pinned ? matches.find(item => item.id === pinned) : matches.length === 1 ? matches[0] : null;
+            if (action === "open") return openDashboard(chrome, windows, matches, source);
+            if (!pinned && !matches.length) return notice("unavailable", openMessage);
         }
+        if (!source) return notice("chooseTab", chooseMessage);
         const reader = ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(args[1], $.NSUTF8StringEncoding, null));
         if (typeof reader !== "string" || !reader.trim()) return notice("unavailable", "The Chrome reader is missing. Reinstall RabbitBar.");
         return readTab(source, reader, action);
