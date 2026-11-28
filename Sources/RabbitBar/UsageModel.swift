@@ -129,6 +129,8 @@ struct UsageReadDiagnostic {
     private var checkAgainAfterRead = false
     /// End of a 429 wait. The schedule does not read before it.
     private var retryAfter: Date?
+    /// True only while `onShowRequested` runs: the popover it reopens shows the result just read.
+    private var reopeningAfterSignIn = false
     private var lastReadEnded: Date?
     private var scheduler: NSBackgroundActivityScheduler?
     private var wakeObserver: NSObjectProtocol?
@@ -278,7 +280,8 @@ struct UsageReadDiagnostic {
         // The system clock may have moved back since the reading was saved.
         present()
         updateLoginState()
-        guard readsWithoutThePress, !isFresh else { return }
+        // The popover that comes back after the Keychain prompt shows the read that just finished.
+        guard readsWithoutThePress, !isFresh, !reopeningAfterSignIn else { return }
         load(.popover)
     }
 
@@ -369,7 +372,11 @@ struct UsageReadDiagnostic {
             self.task = nil
             self.runningTrigger = nil
             // The macOS prompt closed the popover; show the result without another click.
-            if trigger == .signIn { self.onShowRequested?() }
+            if trigger == .signIn {
+                self.reopeningAfterSignIn = true
+                self.onShowRequested?()
+                self.reopeningAfterSignIn = false
+            }
             // A look into Chrome that came due during this read still happens, unless this read found the session.
             let again = self.checkAgainAfterRead && self.state != .ready
             self.checkAgainAfterRead = false
