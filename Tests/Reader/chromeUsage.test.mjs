@@ -16,6 +16,8 @@ function browser(profiles, modes = []) {
     const urlReads = [];
     const scriptExecutions = [];
     const panelReads = [];
+    // Each full sample's delivered page state, so a test can tell which readings the bridge consumed.
+    const deliveries = [];
     const scopeChecks = [];
     const windows = profiles.map((entries, windowIndex) => {
         let selected = 0;
@@ -74,6 +76,7 @@ function browser(profiles, modes = []) {
                             sampled = true;
                             // Keep returning the last rendered state when hydration stops advancing.
                             const { dropIdentity, ...reading } = readings[Math.min(readingIndex++, readings.length - 1)];
+                            if (!scopeOnly) deliveries.push(dropIdentity ? "ownerless" : reading.state);
                             // A reading can model a page whose owner disappeared while a figure stayed rendered.
                             if (dropIdentity) return { ...reading, account: "", organization: "" };
                             return { ...reading, account: sampleAccount, organization: sampleOrganization };
@@ -146,6 +149,7 @@ function browser(profiles, modes = []) {
         urlReads,
         scriptExecutions,
         panelReads,
+        deliveries,
         scopeChecks,
         windows,
         run(action, pin = 0, owner = "") {
@@ -164,6 +168,7 @@ test("two eligible profiles require a choice before any background document is r
     assert.equal(result.state, "chooseTab");
     assert.equal(result.account, undefined);
     assert.deepEqual(chrome.events, []);
+    assert.deepEqual(chrome.scriptExecutions, []);
 });
 
 test("explicit selection binds the active tab, and window reordering cannot switch its account", () => {
@@ -736,6 +741,8 @@ test("Chrome withholds an earlier partial when the dashboard returns to loading 
     const result = dashboard.run("check");
 
     // Assert
+    assert.deepEqual(dashboard.deliveries,
+        [...Array(60).fill("loading"), ...Array(6).fill("ready"), ...Array(4).fill("loading")]);
     assert.equal(result.state, "unavailable");
     assert.equal(result.rate, undefined);
 });
@@ -751,6 +758,8 @@ test("Chrome withholds an earlier partial when the dashboard loses its owner at 
     const result = dashboard.run("check");
 
     // Assert
+    assert.deepEqual(dashboard.deliveries,
+        [...Array(60).fill("loading"), ...Array(6).fill("ready"), ...Array(4).fill("ownerless")]);
     assert.equal(result.state, "chooseTab");
     assert.equal(result.rate, undefined);
     assert.equal(result.account, undefined);

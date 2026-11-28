@@ -31,6 +31,8 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     private var sourceRevision = 0
     private var sourceProbe: Task<Void, Never>?
     private var scopeChangedDuringProbe = false
+    // The latest visible check saw a page that had not rendered its owner yet, so the account is still unconfirmed.
+    private var visibleScopeLoading = false
     private var resumePersonalView = false
     private var needsInitialRead = true
     private var confirmedIdentity: [String]?
@@ -122,11 +124,13 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
                     provider = window
                 }
             }
+            // An active provider keeps focus without touching the dashboard, so a failed popup's retry waits for a later Open.
+            if let provider { return provider }
             // Keep a failed popup's retry pending while the main window is still navigating.
-            if provider != nil || prepareExistingWindowForOpen(retryDashboard: !failedPopups.isEmpty) {
+            if prepareExistingWindowForOpen(retryDashboard: !failedPopups.isEmpty) {
                 failedPopups.forEach { $0.needsSourceRetry = false }
             }
-            return provider ?? sourceWindow
+            return sourceWindow
         }
         let web = makeWebView()
         attachVisibleSource(web)
@@ -360,7 +364,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
                             return
                         }
                         // A pending visible check may report another account. Sample again once it settles.
-                        if source != nil, sourceProbe != nil || scopeChangedDuringProbe { break }
+                        if source != nil, sourceProbe != nil || scopeChangedDuringProbe || visibleScopeLoading { break }
                         confirmedIdentity = [account, org]
                         needsInitialRead = false
                         if value.rate != nil && value.activity != nil || attempt >= 7 {
@@ -430,6 +434,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         sourceProbe?.cancel()
         sourceProbe = nil
         scopeChangedDuringProbe = false
+        visibleScopeLoading = false
     }
 
     /// Observe local DOM changes only while the official source is open. This never navigates or polls the network.
@@ -481,6 +486,8 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
     func receiveVisibleScope(_ value: PageResult, newerSignalPending: Bool) {
         // The running probe's defer starts the new one after dropping an out-of-date result.
         guard visibleLoad == .ready, !newerSignalPending, !visibleDocumentDenied else { return }
+        // Only a ready owner reopens hidden reads. A loading page may still be replacing the former account.
+        visibleScopeLoading = value.state == "loading"
         if value.state == "ready", let account = value.account, let org = value.organization {
             let key = [account, org]
             let changed = confirmedIdentity.map { $0 != key } ?? false

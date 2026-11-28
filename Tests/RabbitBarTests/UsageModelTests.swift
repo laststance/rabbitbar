@@ -286,6 +286,31 @@ private final class ControlledLoginItem: LoginItemService {
         XCTAssertEqual(model.rate?.hourly, 7)
     }
 
+    func testAnOlderFailedOpenKeepsTheTabChoiceThatANewerRefreshRequested() async throws {
+        // Arrange an Open that is still waiting on Chrome when a newer Refresh finds no single dashboard tab.
+        let chrome = ControlledDashboard()
+        var pendingOpen: CheckedContinuation<DashboardOpen, Never>?
+        chrome.open = { _ in await withCheckedContinuation { pendingOpen = $0 } }
+        let model = makeModel(source: source, chromeSource: chrome, defaults: defaults)
+        let open = model.openDashboard()
+        try await waitUntil { pendingOpen != nil }
+        let refresh = model.refresh()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: PageResult(
+            state: "chooseTab", account: nil, organization: nil, rate: nil, activity: nil,
+            message: "Select one Personal Usage tab."))
+        await refresh.value
+        XCTAssertTrue(model.needsChromeTab)
+
+        // Act
+        try XCTUnwrap(pendingOpen).resume(returning: .failed("Chrome could not open the dashboard."))
+        await open.value
+
+        // Assert
+        XCTAssertEqual(model.status, "Select one Personal Usage tab.")
+        XCTAssertTrue(model.needsChromeTab)
+    }
+
     func testFailedOpenPreservesTheVerifiedReadingAndShowsTheBrowserRecovery() async throws {
         // Arrange
         let chrome = ControlledDashboard()

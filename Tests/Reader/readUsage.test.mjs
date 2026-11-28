@@ -53,7 +53,8 @@ const fixtures = {
   teamSelected: { html: markup.replace('aria-current="page">Personal Usage', 'aria-current="page">Team Usage') },
   missingPersonalHref: { html: markup.replace(ownHref, "") },
   malformedPersonalHref: { html: markup.replace(ownHref, 'href="https://["') },
-  emptyPersonalHref: { html: markup.replace(ownHref, 'href=""') },
+  // On the ?view=my route an empty href resolves to the exact Personal Usage URL, so only its raw value can reject it.
+  emptyPersonalHref: { url: dashboard + "?view=my", html: markup.replace(ownHref, 'href=""') },
   relativePersonalHref: { html: markup.replace(ownHref, 'href="?view=my"') },
   slashedRelativePersonalHref: { url: dashboard + "/?view=my", html: markup.replace(ownHref, 'href="?view=my"') },
   slashedAbsolutePersonalHref: { url: dashboard + "/?view=my", html: markup.replace(ownHref, 'href="' + dashboard + '/?view=my"') },

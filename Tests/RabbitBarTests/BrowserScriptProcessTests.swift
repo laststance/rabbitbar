@@ -122,6 +122,34 @@ final class BrowserScriptProcessTests: XCTestCase {
         }
     }
 
+    func testTimeoutKillsAndReapsTheStartedHelper() async throws {
+        // Arrange a helper that records its PID, then outlives the deadline.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let pidFile = folder.appendingPathComponent("pid")
+
+        // Act
+        do {
+            // exec keeps sleep in the same process as the shell that wrote its PID.
+            _ = try await BrowserScriptProcess.run(executable: URL(fileURLWithPath: "/bin/sh"),
+                                                    arguments: ["-c", #"printf %s "$$" > "$1"; exec /bin/sleep 30"#,
+                                                                "fixture", pidFile.path], timeout: 0.5)
+            XCTFail("An unresponsive helper must stop the pending refresh")
+        } catch BrowserScriptProcess.Failure.timedOut { }
+
+        // Assert
+        let pid = try XCTUnwrap((try? String(contentsOf: pidFile, encoding: .utf8)).flatMap(pid_t.init))
+        let reapDeadline = ContinuousClock.now + .seconds(5)
+        while kill(pid, 0) == 0 && ContinuousClock.now < reapDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let presence = kill(pid, 0)
+        let lastError = errno
+        XCTAssertEqual(presence, -1)
+        XCTAssertEqual(lastError, ESRCH)
+    }
+
     func testCancellingAnActiveReadKillsAndReapsTheStartedHelper() async throws {
         // Arrange
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

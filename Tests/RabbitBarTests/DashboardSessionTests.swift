@@ -694,8 +694,8 @@ import XCTest
             let session = DashboardSession(newWebView: { _ in hidden }, sleep: { duration in
                 if duration == .seconds(30) { try await Task.sleep(for: .seconds(4)); return }
                 polls += 1
-                // The visible check finishes only after the hidden sample was already taken.
-                if polls == 1 { visible.releaseScopeReply(with: accountChanged ? next : former) }
+                // The visible check finishes only after a hidden sample was taken, whenever its reply is stored.
+                visible.releaseScopeReply(with: accountChanged ? next : former)
                 await Task.yield()
             })
             session.attachVisibleSource(visible)
@@ -718,6 +718,63 @@ import XCTest
             }
             XCTAssertGreaterThan(polls, 0)
         }
+    }
+
+    func testOpenRetriesAFailedSignInAfterAnotherActiveSignInPopupCloses() throws {
+        // Arrange a failed sign-in popup beside a second sign-in popup that is still active.
+        _ = NSApplication.shared
+        let source = scriptedReader(reading(rate: rate))
+        let session = DashboardSession(newWebView: { _ in source })
+        let main = session.windowForOpen(among: [])
+        let provider = try XCTUnwrap(URL(string: "https://github.com/login/oauth/authorize"))
+        let failedPopup = RecordingPopupWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+        let failedPage = scriptedReader(reading(rate: rate))
+        failedPage.currentURL = provider
+        failedPopup.contentView = failedPage
+        let attempt = try XCTUnwrap(failedPage.loadHTMLString("<p>Sign-in</p>", baseURL: nil))
+        session.webView(failedPage, didStartProvisionalNavigation: attempt)
+        session.decideResponse(in: failedPage, response: response(503, at: provider), isMainFrame: true) { _ in }
+        let activePopup = RecordingPopupWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+        let activePage = scriptedReader(reading(rate: rate))
+        activePage.currentURL = provider
+        activePopup.contentView = activePage
+        XCTAssertTrue(session.windowForOpen(among: [failedPopup, activePopup]) === activePopup)
+        XCTAssertEqual(source.requestedURLs, [dashboard])
+
+        // Act
+        activePopup.presented = false
+        let opened = session.windowForOpen(among: [failedPopup, activePopup])
+
+        // Assert
+        XCTAssertTrue(opened === main)
+        XCTAssertEqual(source.requestedURLs, [dashboard, dashboard])
+    }
+
+    func testAHiddenReadWaitsWhileTheVisibleDashboardIsStillLoadingItsOwner() async throws {
+        // Arrange a confirmed account whose visible page is replaced by a loading document.
+        let former = reading(rate: rate)
+        let loading = PageResult(state: "loading", account: "", organization: "", rate: nil, activity: nil, message: nil)
+        let hidden = scriptedReader(former)
+        let visible = scriptedReader(former)
+        var polls = 0
+        let session = DashboardSession(newWebView: { _ in hidden }, sleep: { duration in
+            if duration == .seconds(30) { try await Task.sleep(for: .seconds(4)); return }
+            polls += 1
+            await Task.yield()
+        })
+        session.attachVisibleSource(visible)
+        session.receiveVisibleScope(former, newerSignalPending: false)
+        session.receiveVisibleScope(loading, newerSignalPending: false)
+        reportNavigation(in: hidden, to: session)
+
+        // Act
+        let result = try await session.read(.read, tabID: nil)
+
+        // Assert
+        XCTAssertEqual(result.state, "scope")
+        XCTAssertEqual(result.message, "Confirm your signed-in account in Personal Usage.")
+        XCTAssertNil(result.rate)
+        XCTAssertGreaterThan(polls, 7)
     }
 
     func testOpenStillRetriesAFailedProviderPopupWhoseReplacementWasCancelledBeforeCommitting() throws {

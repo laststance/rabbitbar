@@ -308,12 +308,15 @@ import XCTest
 
     func testLegacyChromeCacheRequiresAnExplicitChoiceWhileAFreshInstallCanReadOneTab() async throws {
         // Arrange
-        for legacy in [false, true] {
+        // A fresh install, a saved owner key, and saved Chrome cache bytes without an owner key.
+        for (savedOwner, savedCache) in [(false, false), (true, false), (false, true)] {
+            let legacy = savedOwner || savedCache
             let suite = "RabbitBarLegacyTab-" + UUID().uuidString
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             let cacheDirectory = testCacheDirectory(for: defaults)
             defer { defaults.removePersistentDomain(forName: suite) }
-            if legacy { defaults.set("legacy-owner", forKey: UsageModel.chromeOwnerKey) }
+            if savedOwner { defaults.set("legacy-owner", forKey: UsageModel.chromeOwnerKey) }
+            if savedCache { defaults.set(Data("legacy cache".utf8), forKey: UsageBrowser.chrome.cacheKey) }
             var calls = [String]()
             let chrome = ChromeDashboardSource(locateBrowser: { _ in URL(filePath: "/fixture/Chrome.app") },
                 browserIsRunning: { _ in true }, browserInstance: { _ in "fixture process" },
@@ -330,7 +333,7 @@ import XCTest
             await model.refresh().value
 
             // Assert
-            XCTAssertEqual(calls, legacy ? [] : ["open", "read"])
+            XCTAssertEqual(calls, legacy ? [] : ["open", "read"], "owner \(savedOwner), cache \(savedCache)")
             XCTAssertEqual(model.needsChromeTab, legacy)
             XCTAssertEqual(model.account, legacy ? nil : "legacy-owner")
         }

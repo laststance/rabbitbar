@@ -541,6 +541,8 @@ struct UsageReadDiagnostic {
     }
 
     private func requestChromeTab(_ message: String) {
+        // An Open started before this choice was required can no longer replace its instructions.
+        verifiedChromeReadRevision += 1
         clearPresentation()
         displayedRate = nil
         needsSignIn = false
