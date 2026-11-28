@@ -1,0 +1,1243 @@
+import ServiceManagement
+import XCTest
+@testable import RabbitBar
+
+/// A Launch at Login registration the test controls, so the settings switch never touches the real login items.
+///
+/// Used by the three Launch at Login tests and as the default of every model the suite builds.
+private final class ControlledLoginItem: LoginItemService {
+    var status: SMAppService.Status = .notRegistered
+    var registration: Result<SMAppService.Status, Error> = .success(.requiresApproval)
+    var registrations = 0
+    var cancellations = 0
+
+    func register() throws {
+        registrations += 1
+        status = try registration.get()
+    }
+
+    func unregister() throws {
+        cancellations += 1
+        status = .notRegistered
+    }
+}
+
+/// A clock the test moves by hand, for freshness, retrieval dates, the 429 wait and the wake rule.
+private final class TestClock {
+    var now: Date
+    init(_ now: Date) { self.now = now }
+}
+
+/// The pause of the two-minute sign-in wait, stepped by hand: each ``step()`` lets one pending pause end.
+///
+/// `UsageModel` calls it from its wait task, off the main actor, so the state sits behind a lock.
+private final class ControlledPause: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    /// The number of pauses that wait for ``step()``.
+    var pendingCount: Int { lock.withLock { waiting.count } }
+
+    func pause(_ seconds: TimeInterval) async {
+        await withCheckedContinuation { continuation in
+            lock.withLock { waiting.append(continuation) }
+        }
+    }
+
+    /// Ends the oldest pending pause, as if its 3 seconds had passed.
+    func step() {
+        let continuation = lock.withLock { waiting.removeFirst() }
+        continuation.resume()
+    }
+}
+
+/// Stands in for opening a page in Google Chrome: records each URL and reports success or failure as set.
+private final class ChromeOpener: @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [URL] = []
+    private let succeeds: Bool
+
+    init(succeeds: Bool = true) { self.succeeds = succeeds }
+
+    /// Every URL RabbitBar asked Chrome to open, oldest first.
+    var opened: [URL] { lock.withLock { urls } }
+
+    func open(_ url: URL) async -> Bool {
+        lock.withLock { urls.append(url) }
+        return succeeds
+    }
+}
+
+/// Collects the diagnostics the model emits, one per read.
+private final class DiagnosticLog {
+    var entries: [UsageReadDiagnostic] = []
+}
+
+@MainActor final class UsageModelTests: XCTestCase {
+    nonisolated private static let owner = "github:1001"
+    nonisolated private static let launchDate = Date(timeIntervalSince1970: 1_764_300_000)
+
+    /// Builds a model wired only to test doubles: no Keychain, no Chrome, no real login item, an isolated cache.
+    ///
+    /// Relaunch tests pass the same `defaults` and `markers` to a second model so both share one cache.
+    private func makeModel(session: UsageSession, defaults: UserDefaults, clock: TestClock = TestClock(UsageModelTests.launchDate),
+                           loginItem: LoginItemService = ControlledLoginItem(), markers: URL? = nil,
+                           legacyFiles: [URL] = [], opener: ChromeOpener = ChromeOpener(),
+                           pause: ControlledPause = ControlledPause(), log: DiagnosticLog = DiagnosticLog()) -> UsageModel {
+        UsageModel(session: session, defaults: defaults, now: { clock.now }, loginItem: loginItem,
+                   cacheFailureDirectory: markers ?? testCacheDirectory(for: defaults), legacyFiles: legacyFiles,
+                   openInChrome: { await opener.open($0) }, pause: { await pause.pause($0) },
+                   version: "9.9.9", recordDiagnostic: { log.entries.append($0) })
+    }
+
+    /// A verified reading with a bounded band at the given hourly refill rate.
+    private func reading(_ hourly: Double) -> CodeRabbitUsage.UsageReading {
+        CodeRabbitUsage.UsageReading(
+            refill: .bounded(hourly: hourly, used: 45, threshold: 50, percent: 90,
+                             observed: Date(timeIntervalSince1970: 0), observedText: "Nov 28, 2026 at 18:51"),
+            activity: ActivityReading(period: "Nov 21 – Nov 28 (Asia/Tokyo)", timezone: "Asia/Tokyo",
+                                      days: [UsageDay(date: "2026-11-27", within: 2, limited: 0, credits: 0)]))
+    }
+
+    /// A `ready` outcome for the bound owner of ``ControlledSession``'s default status.
+    private func ready(_ hourly: Double) -> UsageOutcome {
+        .ready(reading: reading(hourly), account: Self.owner, organization: "laststance")
+    }
+
+    /// A saved record for `account`, written straight to the cache, as an earlier run or version would have left it.
+    private func saveRecord(account: String, hourly: Double, retrieved: Date, previousVisitRate: Double?,
+                            defaults: UserDefaults, markers: URL) throws {
+        let record = SavedUsage(account: account, organization: "laststance",
+                                rate: RateReading(hourly: hourly, used: 45, threshold: 50, percent: 90,
+                                                  observed: "Nov 28, 2026 at 18:51"),
+                                rateRetrieved: retrieved,
+                                activity: ActivityReading(period: "Nov 21 – Nov 28 (Asia/Tokyo)", timezone: "Asia/Tokyo",
+                                                          days: [UsageDay(date: "2026-11-27", within: 2, limited: 0, credits: 0)]),
+                                activityRetrieved: retrieved, previousVisitRate: previousVisitRate)
+        try UsageCache(defaults: defaults, failureDirectory: markers).save(record)
+    }
+
+    /// Polls until a condition holds, because reads and wait steps complete on later main-actor turns.
+    private func waitUntil(_ condition: () -> Bool, line: UInt = #line) async throws {
+        let limit = ContinuousClock.now + .seconds(3)
+        while !condition() {
+            guard ContinuousClock.now < limit else {
+                XCTFail("The expected state did not become observable", line: line)
+                throw CancellationError()
+            }
+            try await Task.sleep(nanoseconds: 500_000)
+        }
+    }
+
+    /// Gives a read that should not start a chance to start, before asserting that none did.
+    private func settle() async throws {
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+
+    // MARK: Carried over
+
+    func testOpeningAndRefreshingDuringOneReadShareThatRead() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        model.willOpen()
+        let refresh = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await refresh.value
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.popover])
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(model.rate?.hourly, 10)
+    }
+
+    func testARefreshFinishingAfterThePopoverClosedDoesNotAdvanceTheLastVisitRate() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        model.willOpen()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        try await waitUntil { !model.busy }
+        model.didShow()
+        let refresh = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+
+        // Act
+        model.willClose()
+        model.didClose()
+        session.complete(ready(8))
+        await refresh.value
+        model.notePresentedRate(try XCTUnwrap(model.rate))
+        model.willOpen()
+
+        // Assert
+        XCTAssertEqual(model.rate?.hourly, 8)
+        XCTAssertEqual(model.previousRate, 10)
+    }
+
+    func testAVisitWithoutReviewActivityKeepsTheLastDisplayedRateForTheNextComparison() async throws {
+        // Arrange
+        let clock = TestClock(Date(timeIntervalSince1970: 1_000))
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), clock: clock)
+        model.willOpen()
+        model.didShow()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        try await waitUntil { !model.busy }
+        model.notePresentedRate(try XCTUnwrap(model.rate))
+        model.willClose()
+        model.didClose()
+        let quiet = CodeRabbitUsage.UsageReading(
+            refill: .noActivity,
+            activity: ActivityReading(period: "Nov 21 – Nov 28 (Asia/Tokyo)", timezone: "Asia/Tokyo",
+                                      days: [UsageDay(date: "2026-11-27", within: 0, limited: 0, credits: 0)]))
+
+        // Act
+        clock.now = Date(timeIntervalSince1970: 1_100)
+        model.willOpen()
+        model.didShow()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.ready(reading: quiet, account: "github:1001", organization: "laststance"))
+        try await waitUntil { !model.busy }
+        XCTAssertTrue(model.noActivity)
+        XCTAssertNil(model.rate)
+        model.willClose()
+        model.didClose()
+        clock.now = Date(timeIntervalSince1970: 1_200)
+        model.willOpen()
+        model.didShow()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(8))
+        try await waitUntil { !model.busy }
+
+        // Assert
+        XCTAssertEqual(model.rate?.hourly, 8)
+        XCTAssertEqual(model.previousRate, 10)
+    }
+
+    func testAnotherAccountHidesBothPanelsAndAnOfflineReadCannotBringThemBack() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let other = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.differentAccount)
+        await other.value
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.activity)
+        let offline = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.offline)
+        await offline.value
+
+        // Assert
+        XCTAssertEqual(model.state, .offline)
+        XCTAssertNil(model.account)
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.activity)
+        XCTAssertFalse(model.showsReading)
+        XCTAssertEqual(model.message, "Couldn’t reach CodeRabbit. Check your connection, then press Refresh.")
+    }
+
+    func testTheOwnersVerifiedReadingBringsThePanelsBackAfterAnotherAccount() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+        let other = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.differentAccount)
+        await other.value
+
+        // Act
+        let back = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(7))
+        await back.value
+
+        // Assert
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertEqual(model.account, "github:1001")
+        XCTAssertEqual(model.rate?.hourly, 7)
+        XCTAssertNotNil(model.activity)
+    }
+
+    func testSignInPressedDuringAReadThatEndsExpiredGetsOneFreshCheckThatShowsTheNumbers() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let pause = ControlledPause()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), pause: pause)
+        let refresh = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        await model.signInToCodeRabbit().value
+        try await waitUntil { pause.pendingCount == 1 }
+        // A wait step comes due while the refresh is still running.
+        pause.step()
+        try await waitUntil { pause.pendingCount == 1 }
+
+        // Act
+        session.complete(.signInExpired)
+        await refresh.value
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(12))
+        try await waitUntil { model.state == .ready && !model.busy }
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.refresh, .waiting])
+        XCTAssertEqual(pause.pendingCount, 1)
+        XCTAssertEqual(model.rate?.hourly, 12)
+        XCTAssertFalse(model.waitingForSignIn)
+        XCTAssertEqual(model.message, "")
+    }
+
+    func testSignInPressedDuringARefreshThatFailsOfflineStillGetsOneFreshCheck() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let pause = ControlledPause()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), pause: pause)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+        let refresh = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        await model.signInToCodeRabbit().value
+        try await waitUntil { pause.pendingCount == 1 }
+        // A wait step comes due while the refresh is still running.
+        pause.step()
+        try await waitUntil { pause.pendingCount == 1 }
+
+        // Act
+        session.complete(.offline)
+        await refresh.value
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(12))
+        try await waitUntil { model.state == .ready && !model.busy }
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.refresh, .refresh, .waiting])
+        XCTAssertEqual(pause.pendingCount, 1)
+        XCTAssertEqual(model.rate?.hourly, 12)
+        XCTAssertFalse(model.waitingForSignIn)
+        XCTAssertEqual(model.message, "")
+    }
+
+    func testLaunchAtLoginCanBeCancelledWhileMacOSApprovalIsPending() {
+        // Arrange
+        let item = ControlledLoginItem()
+        let model = makeModel(session: ControlledSession(), defaults: isolatedDefaults(), loginItem: item)
+        model.toggleLogin(true)
+        XCTAssertTrue(model.loginEnabled)
+        XCTAssertEqual(model.loginMessage, "Allow this app in System Settings → General → Login Items & Extensions.")
+
+        // Act
+        model.toggleLogin(!model.loginEnabled)
+
+        // Assert
+        XCTAssertEqual(item.registrations, 1)
+        XCTAssertEqual(item.cancellations, 1)
+        XCTAssertFalse(model.loginEnabled)
+        XCTAssertEqual(model.loginMessage, "")
+    }
+
+    func testFailedLaunchAtLoginRegistrationLeavesTheSwitchOffAndShowsTheSystemSettingsRecovery() {
+        // Arrange
+        let item = ControlledLoginItem()
+        item.registration = .failure(CocoaError(.fileWriteNoPermission))
+        let model = makeModel(session: ControlledSession(), defaults: isolatedDefaults(), loginItem: item)
+
+        // Act
+        model.toggleLogin(true)
+
+        // Assert
+        XCTAssertEqual(item.registrations, 1)
+        XCTAssertEqual(item.cancellations, 0)
+        XCTAssertFalse(model.loginEnabled)
+        XCTAssertEqual(model.loginMessage, "Check this app in System Settings → General → Login Items & Extensions.")
+    }
+
+    func testLaunchAtLoginReflectsEnabledRegistrationAndExternalChangesWhenThePopoverReopens() async throws {
+        // Arrange
+        let item = ControlledLoginItem()
+        item.registration = .success(.enabled)
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), loginItem: item)
+        model.willOpen()
+        model.didShow()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        try await waitUntil { !model.busy }
+        XCTAssertFalse(model.loginEnabled)
+        XCTAssertEqual(item.registrations, 0)
+
+        // Act
+        model.toggleLogin(true)
+        XCTAssertTrue(model.loginEnabled)
+        XCTAssertEqual(model.loginMessage, "")
+        model.willClose()
+        model.didClose()
+        item.status = .requiresApproval
+        model.willOpen()
+        model.didShow()
+        XCTAssertTrue(model.loginEnabled)
+        XCTAssertEqual(model.loginMessage, "Allow this app in System Settings → General → Login Items & Extensions.")
+        model.willClose()
+        model.didClose()
+        item.status = .notRegistered
+        model.willOpen()
+
+        // Assert
+        XCTAssertFalse(model.loginEnabled)
+        XCTAssertEqual(model.loginMessage, "")
+        XCTAssertEqual(item.registrations, 1)
+        XCTAssertEqual(item.cancellations, 0)
+    }
+
+    func testAFailedOpenInChromeKeepsTheReadingAndSaysChromeIsNotInstalled() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let opener = ChromeOpener(succeeds: false)
+        let model = makeModel(session: session, defaults: isolatedDefaults(), opener: opener)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(7))
+        await first.value
+
+        // Act
+        await model.openDashboard().value
+
+        // Assert
+        XCTAssertEqual(opener.opened, [URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!])
+        XCTAssertEqual(model.rate?.hourly, 7)
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertEqual(model.notice, "Google Chrome isn’t installed.")
+    }
+
+    func testOpeningThePopoverKeepsTheLastReadingOnScreenWhileTheNewReadRuns() async throws {
+        // Arrange
+        let clock = TestClock(Date(timeIntervalSince1970: 1_000))
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), clock: clock)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        clock.now = Date(timeIntervalSince1970: 1_120)
+        model.willOpen()
+        try await waitUntil { session.pendingCount == 1 }
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.refresh, .popover])
+        XCTAssertTrue(model.busy)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.rateRetrieved, Date(timeIntervalSince1970: 1_000))
+        XCTAssertFalse(model.dimsReading)
+        session.complete(ready(9))
+        try await waitUntil { !model.busy }
+    }
+
+    // MARK: One state per outcome
+
+    func testNoSignInFoundHidesTheReadingAndOffersSignIn() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.noSignIn)
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .noSignIn)
+        XCTAssertEqual(model.state.action, .signIn)
+        XCTAssertFalse(model.showsReading)
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.activity)
+        XCTAssertEqual(model.message, "No CodeRabbit sign-in was found in Chrome.")
+    }
+
+    func testAnExpiredSignInKeepsTheDatedReadingDimmedAndOffersSignIn() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.signInExpired)
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .signInExpired)
+        XCTAssertEqual(model.state.action, .signIn)
+        XCTAssertTrue(model.showsReading)
+        XCTAssertTrue(model.dimsReading)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.rateRetrieved, Self.launchDate)
+        XCTAssertEqual(model.message, "Your CodeRabbit sign-in has ended. Sign in again in Chrome.")
+    }
+
+    func testPermissionNeededKeepsTheDatedReadingDimmedAndOffersUseChromeSignIn() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.permissionNeeded)
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .permissionNeeded)
+        XCTAssertEqual(model.state.action, .useChromeSignIn)
+        XCTAssertTrue(model.showsReading)
+        XCTAssertTrue(model.dimsReading)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.rateRetrieved, Self.launchDate)
+        XCTAssertEqual(model.message, "RabbitBar needs permission to use “Chrome Safe Storage” to read your CodeRabbit sign-in. Press Use Chrome Sign-In and choose Always Allow.")
+    }
+
+    func testAnotherAccountOrOrganizationHidesTheReadingAndOffersOpenCodeRabbit() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.differentAccount)
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .differentAccount)
+        XCTAssertEqual(model.state.action, .openCodeRabbit)
+        XCTAssertFalse(model.showsReading)
+        XCTAssertNil(model.account)
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.activity)
+        XCTAssertEqual(model.message, "CodeRabbit is signed in to a different account or organization. Switch to laststance in CodeRabbit, then press Refresh.")
+    }
+
+    func testAChangedDataFormatShowsNoPartialNumbersAndKeepsTheEarlierReadingDimmed() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.formatChanged(rule: "band_label"))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .formatChanged(rule: "band_label"))
+        XCTAssertNil(model.state.action)
+        XCTAssertTrue(model.showsReading)
+        XCTAssertTrue(model.dimsReading)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.rateRetrieved, Self.launchDate)
+        XCTAssertNil(model.previousRate)
+        XCTAssertEqual(model.message, "CodeRabbit changed its usage data, so RabbitBar can’t read it until it is updated.")
+    }
+
+    func testAnUnavailableServerKeepsTheDatedReadingAndSaysTheRefreshFailed() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.unavailable(status: "503", retryAfter: nil))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .unavailable(status: "503"))
+        XCTAssertNil(model.state.action)
+        XCTAssertTrue(model.showsReading)
+        XCTAssertFalse(model.dimsReading)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.rateRetrieved, Self.launchDate)
+        XCTAssertEqual(model.message, "Couldn’t refresh Personal Usage · Showing the last saved reading. Refresh to retry.")
+    }
+
+    func testOfflineKeepsTheDatedReadingAndSaysItIsTheLastSavedOne() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.offline)
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .offline)
+        XCTAssertNil(model.state.action)
+        XCTAssertTrue(model.showsReading)
+        XCTAssertFalse(model.dimsReading)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.rateRetrieved, Self.launchDate)
+        XCTAssertEqual(model.message, "Offline · Showing the last saved reading. Refresh to retry.")
+    }
+
+    func testAnUnexpectedErrorKeepsTheDatedReadingAndPointsToTheLog() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.unexpected(code: "keychain:-1"))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .unexpected(code: "keychain:-1"))
+        XCTAssertNil(model.state.action)
+        XCTAssertTrue(model.showsReading)
+        XCTAssertFalse(model.dimsReading)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.rateRetrieved, Self.launchDate)
+        XCTAssertEqual(model.message, "RabbitBar hit an unexpected error. The log has the details.")
+    }
+
+    // MARK: First launch, upgrade and relaunch
+
+    func testFirstLaunchWaitsForUseChromeSignInAndStartsNoReadOnItsOwn() async throws {
+        // Arrange
+        let session = ControlledSession(launchStatus: SessionStatus(enrolled: false, owner: nil, signedInUntil: nil))
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        model.willOpen()
+        await model.refresh().value
+        let scheduled = model.scheduledRead()
+        try await settle()
+
+        // Assert
+        XCTAssertEqual(model.state, .firstLaunch)
+        XCTAssertEqual(model.state.action, .useChromeSignIn)
+        XCTAssertNil(scheduled)
+        XCTAssertEqual(session.triggers, [])
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(model.message, "RabbitBar reads your CodeRabbit sign-in from Google Chrome, so your usage appears here even when Chrome is closed.")
+    }
+
+    func testAnUpgradeShowsNoNumbersUntilUseChromeSignInThenComparesWithTheSavedVisitRate() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let markers = testCacheDirectory(for: defaults)
+        try saveRecord(account: "github:1001", hourly: 10, retrieved: Date(timeIntervalSince1970: 1_764_200_000),
+                       previousVisitRate: 10, defaults: defaults, markers: markers)
+        let session = ControlledSession(launchStatus: SessionStatus(enrolled: false, owner: "github:1001", signedInUntil: nil))
+        let model = makeModel(session: session, defaults: defaults, markers: markers)
+        XCTAssertEqual(model.state, .firstLaunch)
+        XCTAssertFalse(model.showsReading)
+        XCTAssertNil(model.rate)
+
+        // Act
+        let signIn = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(8), status: SessionStatus(enrolled: true, owner: "github:1001", signedInUntil: nil))
+        await signIn.value
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.signIn])
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertEqual(model.rate?.hourly, 8)
+        XCTAssertEqual(model.previousRate, 10)
+    }
+
+    func testARelaunchShowsTheOwnersSavedReadingWithItsDateBeforeAnyRead() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let markers = testCacheDirectory(for: defaults)
+        let firstSession = ControlledSession()
+        let first = makeModel(session: firstSession, defaults: defaults, markers: markers)
+        let read = first.refresh()
+        try await waitUntil { firstSession.pendingCount == 1 }
+        firstSession.complete(ready(10))
+        await read.value
+
+        // Act
+        let secondSession = ControlledSession()
+        let relaunched = makeModel(session: secondSession, defaults: defaults, markers: markers)
+
+        // Assert
+        XCTAssertEqual(secondSession.triggers, [])
+        XCTAssertEqual(relaunched.state, .ready)
+        XCTAssertEqual(relaunched.account, "github:1001")
+        XCTAssertEqual(relaunched.rate?.hourly, 10)
+        XCTAssertEqual(relaunched.rateRetrieved, Self.launchDate)
+        XCTAssertEqual(relaunched.activityRetrieved, Self.launchDate)
+        XCTAssertNil(relaunched.previousRate)
+    }
+
+    func testARelaunchWithoutAStoredSessionShowsTheDatedReadingDimmedAfterTheLaunchRead() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let markers = testCacheDirectory(for: defaults)
+        let firstSession = ControlledSession()
+        let first = makeModel(session: firstSession, defaults: defaults, markers: markers)
+        let read = first.refresh()
+        try await waitUntil { firstSession.pendingCount == 1 }
+        firstSession.complete(ready(10))
+        await read.value
+        let secondSession = ControlledSession()
+        let relaunched = makeModel(session: secondSession, defaults: defaults, markers: markers)
+
+        // Act
+        let launchRead = try XCTUnwrap(relaunched.scheduledRead())
+        try await waitUntil { secondSession.pendingCount == 1 }
+        secondSession.complete(.signInExpired)
+        await launchRead.value
+
+        // Assert
+        XCTAssertEqual(secondSession.triggers, [.scheduled])
+        XCTAssertEqual(relaunched.state, .signInExpired)
+        XCTAssertTrue(relaunched.dimsReading)
+        XCTAssertEqual(relaunched.rate?.hourly, 10)
+        XCTAssertEqual(relaunched.rateRetrieved, Self.launchDate)
+        XCTAssertEqual(relaunched.message, "Your CodeRabbit sign-in has ended. Sign in again in Chrome.")
+    }
+
+    func testALaunchWithoutABoundOwnerDiscardsTheSavedReading() throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let markers = testCacheDirectory(for: defaults)
+        try saveRecord(account: "github:1001", hourly: 10, retrieved: Date(timeIntervalSince1970: 1_764_200_000),
+                       previousVisitRate: 9, defaults: defaults, markers: markers)
+
+        // Act
+        _ = makeModel(session: ControlledSession(launchStatus: SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)),
+                      defaults: defaults, markers: markers)
+        let later = makeModel(session: ControlledSession(), defaults: defaults, markers: markers)
+
+        // Assert
+        XCTAssertNil(defaults.data(forKey: "verified-chrome-personal-usage-v1"))
+        XCTAssertFalse(later.showsReading)
+        XCTAssertNil(later.account)
+        XCTAssertNil(later.rate)
+        XCTAssertNil(later.activity)
+    }
+
+    func testTheSavedReadingOfAnotherAccountIsNeverShown() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let markers = testCacheDirectory(for: defaults)
+        try saveRecord(account: "github:2002", hourly: 10, retrieved: Date(timeIntervalSince1970: 1_764_200_000),
+                       previousVisitRate: nil, defaults: defaults, markers: markers)
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: defaults, markers: markers)
+        XCTAssertFalse(model.showsReading)
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.offline)
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .offline)
+        XCTAssertFalse(model.showsReading)
+        XCTAssertNil(model.account)
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.activity)
+    }
+
+    // MARK: Schedule and wake
+
+    func testTheScheduleReadsOnceTheOwnerEnrolled() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let read = try XCTUnwrap(model.scheduledRead())
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.scheduled])
+        XCTAssertEqual(model.rate?.hourly, 10)
+    }
+
+    func testTheScheduleDoesNotReadWhilePermissionIsNeeded() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.permissionNeeded)
+        await first.value
+
+        // Act
+        let scheduled = model.scheduledRead()
+        try await settle()
+
+        // Assert
+        XCTAssertNil(scheduled)
+        XCTAssertEqual(session.triggers, [.refresh])
+        XCTAssertEqual(model.state, .permissionNeeded)
+    }
+
+    func testTheScheduleHoldsBackDuringA429WaitAndReadsOnceItHasPassed() async throws {
+        // Arrange
+        let clock = TestClock(Date(timeIntervalSince1970: 1_000))
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), clock: clock)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.unavailable(status: "429", retryAfter: Date(timeIntervalSince1970: 1_600)))
+        await first.value
+
+        // Act
+        clock.now = Date(timeIntervalSince1970: 1_599)
+        let duringWait = model.scheduledRead()
+        clock.now = Date(timeIntervalSince1970: 1_601)
+        let afterWait = model.scheduledRead()
+        try await waitUntil { session.pendingCount == 1 }
+
+        // Assert
+        XCTAssertNil(duringWait)
+        XCTAssertNotNil(afterWait)
+        XCTAssertEqual(session.triggers, [.refresh, .scheduled])
+        session.complete(ready(10))
+        await afterWait?.value
+    }
+
+    func testRefreshPressedDuringA429WaitStillReads() async throws {
+        // Arrange
+        let clock = TestClock(Date(timeIntervalSince1970: 1_000))
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), clock: clock)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.unavailable(status: "429", retryAfter: Date(timeIntervalSince1970: 1_600)))
+        await first.value
+
+        // Act
+        clock.now = Date(timeIntervalSince1970: 1_100)
+        let refresh = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await refresh.value
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.refresh, .refresh])
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertEqual(model.rate?.hourly, 10)
+    }
+
+    func testWakingMoreThanThirtyMinutesAfterTheLastReadReadsOnce() async throws {
+        // Arrange
+        let clock = TestClock(Date(timeIntervalSince1970: 10_000))
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), clock: clock)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        clock.now = Date(timeIntervalSince1970: 10_000 + 31 * 60)
+        let wake = model.didWake()
+        try await waitUntil { session.pendingCount == 1 }
+
+        // Assert
+        XCTAssertNotNil(wake)
+        XCTAssertEqual(session.triggers, [.refresh, .scheduled])
+        session.complete(ready(9))
+        await wake?.value
+    }
+
+    func testWakingSoonAfterTheLastReadDoesNotRead() async throws {
+        // Arrange
+        let clock = TestClock(Date(timeIntervalSince1970: 10_000))
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), clock: clock)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        clock.now = Date(timeIntervalSince1970: 10_000 + 10 * 60)
+        let wake = model.didWake()
+        try await settle()
+
+        // Assert
+        XCTAssertNil(wake)
+        XCTAssertEqual(session.triggers, [.refresh])
+    }
+
+    // MARK: Use Chrome Sign-In
+
+    func testUseChromeSignInAsksForThePopoverOnceItsReadFinished() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        var showRequests = 0
+        model.onShowRequested = { showRequests += 1 }
+
+        // Act
+        let signIn = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        XCTAssertTrue(model.readingSignIn)
+        XCTAssertEqual(showRequests, 0)
+        session.complete(ready(10))
+        await signIn.value
+        let refresh = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(11))
+        await refresh.value
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.signIn, .refresh])
+        XCTAssertEqual(showRequests, 1)
+        XCTAssertFalse(model.readingSignIn)
+        XCTAssertEqual(model.rate?.hourly, 11)
+    }
+
+    func testUseChromeSignInCancelsASilentReadWhoseLateResultChangesNothing() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let log = DiagnosticLog()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), log: log)
+        let silent = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+
+        // Act
+        let signIn = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 2 }
+        session.complete(ready(99))
+        await silent.value
+        XCTAssertNil(model.rate)
+        XCTAssertTrue(model.busy)
+        XCTAssertTrue(model.readingSignIn)
+        session.complete(ready(10))
+        await signIn.value
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.refresh, .signIn])
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(log.entries.map(\.trigger), [.refresh, .signIn])
+        XCTAssertEqual(log.entries.map(\.outcome), [.cancelled, .ready])
+    }
+
+    // MARK: The two-minute wait
+
+    func testSignInToCodeRabbitOpensTheLoginPageAndWaitsWithOneCheckPerStepUntilASessionIsFound() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let opener = ChromeOpener()
+        let pause = ControlledPause()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), opener: opener, pause: pause)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.signInExpired)
+        await first.value
+
+        // Act
+        await model.signInToCodeRabbit().value
+        XCTAssertEqual(opener.opened, [URL(string: "https://app.coderabbit.ai/login")!])
+        XCTAssertTrue(model.waitingForSignIn)
+        XCTAssertEqual(model.message, "Waiting for your sign-in in Chrome…")
+        try await waitUntil { pause.pendingCount == 1 }
+        pause.step()
+        try await waitUntil { session.pendingCount == 1 }
+        XCTAssertEqual(session.triggers, [.refresh, .waiting])
+        session.complete(.signInExpired)
+        try await waitUntil { pause.pendingCount == 1 }
+        XCTAssertTrue(model.waitingForSignIn)
+        pause.step()
+        try await waitUntil { session.pendingCount == 1 }
+        XCTAssertEqual(session.triggers, [.refresh, .waiting, .waiting])
+        session.complete(ready(10))
+        try await waitUntil { !model.waitingForSignIn }
+        try await settle()
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.refresh, .waiting, .waiting])
+        XCTAssertEqual(pause.pendingCount, 0)
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.message, "")
+    }
+
+    func testTheSignInWaitStopsAfterFortyChecks() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let pause = ControlledPause()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), pause: pause)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.signInExpired)
+        await first.value
+        await model.signInToCodeRabbit().value
+
+        // Act
+        for _ in 1...40 {
+            try await waitUntil { pause.pendingCount == 1 }
+            pause.step()
+            try await waitUntil { session.pendingCount == 1 }
+            session.complete(.signInExpired)
+        }
+        try await waitUntil { !model.waitingForSignIn }
+        try await settle()
+
+        // Assert
+        XCTAssertEqual(session.triggers.count, 41)
+        XCTAssertEqual(session.triggers.filter { $0 == .waiting }.count, 40)
+        XCTAssertEqual(pause.pendingCount, 0)
+        XCTAssertEqual(model.state, .signInExpired)
+        XCTAssertEqual(model.message, "Your CodeRabbit sign-in has ended. Sign in again in Chrome.")
+    }
+
+    // MARK: Diagnostics
+
+    func testEveryReadLogsOneLineWithItsOwnRequestIDAndTrigger() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let log = DiagnosticLog()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), log: log)
+
+        // Act
+        model.willOpen()
+        model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        try await waitUntil { !model.busy }
+        let second = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.offline)
+        await second.value
+
+        // Assert
+        XCTAssertEqual(log.entries.map(\.trigger), [.popover, .refresh])
+        XCTAssertEqual(log.entries.map(\.outcome), [.ready, .offline])
+        XCTAssertEqual(log.entries.map(\.detail), [nil, nil])
+        XCTAssertEqual(Set(log.entries.map(\.requestID)).count, 2)
+        XCTAssertEqual(log.entries.map(\.version), ["9.9.9", "9.9.9"])
+    }
+
+    func testAChangedDataFormatIsLoggedWithTheRuleThatBroke() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let log = DiagnosticLog()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), log: log)
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.formatChanged(rule: "day_total"))
+        await read.value
+
+        // Assert
+        let entry = try XCTUnwrap(log.entries.first)
+        XCTAssertEqual(log.entries.count, 1)
+        XCTAssertEqual(entry.trigger, .refresh)
+        XCTAssertEqual(entry.outcome, .formatChanged)
+        XCTAssertEqual(entry.detail, "rule=day_total")
+        XCTAssertEqual(entry.line, "trigger=refresh outcome=format_changed rule=day_total duration_ms=\(entry.durationMilliseconds) request_id=\(entry.requestID.uuidString) version=9.9.9")
+    }
+
+    func testAnUnavailableServerIsLoggedWithItsStatus() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let log = DiagnosticLog()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), log: log)
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.unavailable(status: "503", retryAfter: nil))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(log.entries.map(\.outcome), [.unavailable])
+        XCTAssertEqual(log.entries.map(\.detail), ["status=503"])
+    }
+
+    func testAnUnexpectedErrorIsLoggedWithItsErrorCode() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let log = DiagnosticLog()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), log: log)
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.unexpected(code: "keychain:-1"))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(log.entries.map(\.outcome), [.unexpected])
+        XCTAssertEqual(log.entries.map(\.detail), ["error=keychain:-1"])
+    }
+
+    func testASupersededReadLeavesTheStateAndReadingAsTheyWereAndIsLogged() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let log = DiagnosticLog()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), log: log)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.superseded)
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.rateRetrieved, Self.launchDate)
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(log.entries.map(\.outcome), [.ready, .superseded])
+    }
+
+    // MARK: Refill forms
+
+    func testAReadingWithoutReviewActivityShowsNoRateButBothRetrievalDates() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let quiet = CodeRabbitUsage.UsageReading(
+            refill: .noActivity,
+            activity: ActivityReading(period: "Nov 21 – Nov 28 (Asia/Tokyo)", timezone: "Asia/Tokyo",
+                                      days: [UsageDay(date: "2026-11-27", within: 0, limited: 0, credits: 0)]))
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.ready(reading: quiet, account: "github:1001", organization: "laststance"))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertTrue(model.noActivity)
+        XCTAssertNil(model.rate)
+        XCTAssertTrue(model.showsReading)
+        XCTAssertEqual(model.rateRetrieved, Self.launchDate)
+        XCTAssertEqual(model.activityRetrieved, Self.launchDate)
+    }
+
+    func testAnOpenEndedBandShowsTheCountWithoutThresholdOrPercentage() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let openEnded = CodeRabbitUsage.UsageReading(
+            refill: .openEnded(hourly: 12, used: 84, observed: Date(timeIntervalSince1970: 0),
+                               observedText: "Nov 28, 2026 at 18:51"),
+            activity: ActivityReading(period: "Nov 21 – Nov 28 (Asia/Tokyo)", timezone: "Asia/Tokyo",
+                                      days: [UsageDay(date: "2026-11-27", within: 84, limited: 0, credits: 0)]))
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.ready(reading: openEnded, account: "github:1001", organization: "laststance"))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertEqual(model.rate?.hourly, 12)
+        XCTAssertNil(model.rate?.threshold)
+        XCTAssertNil(model.rate?.percent)
+        XCTAssertEqual(model.rate?.usedText, "84 reviews used in the past 7 days")
+        XCTAssertFalse(model.noActivity)
+    }
+
+    // MARK: Upgrade cleanup
+
+    func testTheFirstLaunchAfterTheUpgradeRemovesTheOldSourcesLeftoversOnce() throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let markers = testCacheDirectory(for: defaults)
+        let leftovers = FileManager.default.temporaryDirectory.appendingPathComponent("RabbitBarTests-" + UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: leftovers) }
+        let webKitFolder = leftovers.appendingPathComponent("WebKit/io.laststance.RabbitBar")
+        try FileManager.default.createDirectory(at: webKitFolder, withIntermediateDirectories: true)
+        try Data("site data".utf8).write(to: webKitFolder.appendingPathComponent("data.db"))
+        let looseFile = leftovers.appendingPathComponent("leftover.plist")
+        try Data("old".utf8).write(to: looseFile)
+        defaults.set("chrome", forKey: "personal-usage-browser")
+        defaults.set(42, forKey: "confirmed-chrome-personal-tab-v1")
+        defaults.set(Data("{}".utf8), forKey: "verified-personal-usage-v1")
+
+        // Act
+        _ = makeModel(session: ControlledSession(), defaults: defaults, markers: markers,
+                      legacyFiles: [webKitFolder, looseFile])
+        XCTAssertNil(defaults.object(forKey: "personal-usage-browser"))
+        XCTAssertNil(defaults.object(forKey: "confirmed-chrome-personal-tab-v1"))
+        XCTAssertNil(defaults.object(forKey: "verified-personal-usage-v1"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: webKitFolder.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: looseFile.path))
+        XCTAssertTrue(defaults.bool(forKey: UsageModel.legacyCleanupKey))
+        defaults.set("app", forKey: "personal-usage-browser")
+        try Data("new".utf8).write(to: looseFile)
+        _ = makeModel(session: ControlledSession(), defaults: defaults, markers: markers, legacyFiles: [looseFile])
+
+        // Assert
+        XCTAssertEqual(defaults.string(forKey: "personal-usage-browser"), "app")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: looseFile.path))
+        XCTAssertEqual(UsageModel.legacyCleanupKey, "legacy-sources-removed-v1")
+    }
+}
