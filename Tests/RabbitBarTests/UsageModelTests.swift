@@ -525,7 +525,7 @@ private final class DiagnosticLog {
         XCTAssertTrue(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.rateRetrieved, Self.launchDate)
-        XCTAssertEqual(model.message, "RabbitBar needs permission to use “Chrome Safe Storage” to read your CodeRabbit sign-in. Press Use Chrome Sign-In and choose Always Allow.")
+        XCTAssertEqual(model.message, "RabbitBar needs your permission to read the CodeRabbit sign-in from Chrome.")
     }
 
     func testAnotherAccountOrOrganizationHidesTheReadingAndOffersOpenCodeRabbit() async throws {
