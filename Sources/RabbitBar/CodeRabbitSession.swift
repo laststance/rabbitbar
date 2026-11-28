@@ -777,9 +777,10 @@ private struct KeychainSessionVault: SessionVault {
 enum ChromeDataAccess: Equatable, Sendable {
     /// Every folder could be listed or is not there: Chrome holds no profile.
     case open
-    /// macOS refused the listing as a matter of privacy.
+    /// macOS refused the listing: on macOS 27 its rule that keeps apps out of other apps' data, or, rarely, the
+    /// folder's own permissions.
     case blocked
-    /// A listing failed for another reason, such as the folder's own permissions or a disk error.
+    /// A listing failed for another reason, such as a disk error.
     case failed
 }
 
@@ -793,7 +794,7 @@ struct ChromeCookieStore: ChromeSessionStore {
     /// A copy younger than this may belong to an import that is still running, here or in another app.
     static let leftoverAge: TimeInterval = 60
     /// The log name of a read that found no profile because a folder could not be listed, for a reason other than
-    /// macOS's privacy rule. The README's troubleshooting table explains it.
+    /// a refused read. The README's troubleshooting table explains it.
     static let folderUnreadableCode = "chrome:folder_unreadable"
 
     /// Finds Chrome's profiles that have a cookie database. The default asks the cookie library; tests pass their
@@ -820,8 +821,8 @@ struct ChromeCookieStore: ChromeSessionStore {
     /// - Parameters:
     ///   - folders: The folders to list. The default is the library's own list.
     ///   - list: Lists one folder. Tests pass their own; the default asks the file system.
-    /// - Returns: `.blocked` as soon as macOS refuses one folder, `.failed` when a listing failed for another
-    ///   reason, and `.open` when every folder could be listed or is not there.
+    /// - Returns: `.blocked` as soon as macOS refuses to list one folder, `.failed` when a listing failed for
+    ///   another reason, and `.open` when every folder could be listed or is not there.
     static func chromeDataAccess(
         folders: [URL] = chromeDataFolders,
         list: (URL) throws -> Void = { _ = try FileManager.default.contentsOfDirectory(atPath: $0.path) }
@@ -834,7 +835,7 @@ struct ChromeCookieStore: ChromeSessionStore {
                 // Chrome never ran in this home.
                 if isMissing(error) { continue }
                 // One refused folder is enough: it may hold the sign-in that the library could not see.
-                if isPrivacyRefusal(error) { return .blocked }
+                if isRefusal(error) { return .blocked }
                 failed = true
             }
         }
@@ -851,14 +852,15 @@ struct ChromeCookieStore: ChromeSessionStore {
             && (failure.code == NSFileReadNoSuchFileError || failure.code == NSFileNoSuchFileError)
     }
 
-    /// Whether a listing failed because macOS refused it as a matter of privacy.
+    /// Whether a listing failed because macOS refused the read.
     ///
-    /// Called by ``chromeDataAccess(folders:list:)``. This is an assumption: earlier versions of macOS answer a
-    /// read their privacy rules forbid with `EPERM` ("Operation not permitted"), which Foundation wraps in
-    /// `fileReadNoPermission`, and what macOS 27 returns for Chrome's folder was not observed. `EACCES` comes from
-    /// the folder's own permissions, which no switch in System Settings lifts, so it counts as a failed listing.
-    static func isPrivacyRefusal(_ error: Error) -> Bool {
-        if let code = posixCode(of: error) { return code == EPERM }
+    /// Called by ``chromeDataAccess(folders:list:)``. Earlier versions of macOS answer a read their privacy rules
+    /// forbid with `EPERM` ("Operation not permitted") and a read the folder's own permissions forbid with
+    /// `EACCES`; Foundation wraps both in `fileReadNoPermission`. Which of them macOS 27 returns for Chrome's folder
+    /// was not observed, so both count: missing the block would bring the missing sign-in back, and the README
+    /// says what to check in the rare case that the folder's own permissions are the cause.
+    static func isRefusal(_ error: Error) -> Bool {
+        if let code = posixCode(of: error) { return code == EPERM || code == EACCES }
         let failure = error as NSError
         // Without a POSIX code underneath, Foundation's own word for a refused read is all there is.
         return failure.domain == NSCocoaErrorDomain && failure.code == NSFileReadNoPermissionError

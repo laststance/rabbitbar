@@ -22,8 +22,11 @@ final class ChromeDataAccessTests: XCTestCase {
         // Arrange
         let refusals: [Error] = [
             NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM)),
+            NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES)),
             NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError,
                     userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))]),
+            NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError,
+                    userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))]),
             CocoaError(.fileReadNoPermission)
         ]
 
@@ -33,7 +36,7 @@ final class ChromeDataAccessTests: XCTestCase {
         }
 
         // Assert
-        XCTAssertEqual(access, [.blocked, .blocked, .blocked])
+        XCTAssertEqual(access, [.blocked, .blocked, .blocked, .blocked, .blocked])
     }
 
     func testAFolderThatIsNotThereMeansChromeNeverRanOnThisMac() {
@@ -52,13 +55,13 @@ final class ChromeDataAccessTests: XCTestCase {
         XCTAssertEqual(access, [.open, .open])
     }
 
-    func testAFolderThatItsOwnPermissionsOrTheDiskDenyIsAFailedListingAndNotThePrivacyBlock() {
+    func testAFolderThatCannotBeListedForAReasonOtherThanARefusalIsAFailedListingAndNotTheBlock() {
         // Arrange
         let failures: [Error] = [
-            NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES)),
-            NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError,
-                    userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))]),
-            NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+            NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)),
+            NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError,
+                    userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))]),
+            CocoaError(.fileReadCorruptFile)
         ]
 
         // Act
