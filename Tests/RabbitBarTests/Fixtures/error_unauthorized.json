@@ -1,0 +1,11 @@
+{
+  "error": {
+    "message": "Cookie session is required for tRPC procedures",
+    "code": -32001,
+    "data": {
+      "code": "UNAUTHORIZED",
+      "httpStatus": 401,
+      "path": "session.getSession"
+    }
+  }
+}

@@ -1,15 +1,39 @@
 import Foundation
 
-/// One refill band as reported by the current user's dashboard.
+/// One refill band as reported for the current user.
+///
+/// A bounded band such as `0-49` has a threshold and a percentage. An open-ended band such as `80+` has neither,
+/// so both are optional. Records saved by 1.1.1 always carry both and decode unchanged. A window without any
+/// review activity has no rate at all; ``SavedUsage/noActivity`` records that case.
 struct RateReading: Codable, Equatable {
+    /// Text of the refill card when the window held neither an event nor a transition.
+    static let noActivityText = "No review activity in the last 7 days"
+
     let hourly: Double
     let used: Int
-    let threshold: Int
-    let percent: Double
+    let threshold: Int?
+    let percent: Double?
     let observed: String?
 
     var isValid: Bool {
-        hourly.isFinite && hourly >= 0 && used >= 0 && threshold > 0 && (0...100).contains(percent)
+        guard hourly.isFinite, hourly >= 0, used >= 0 else { return false }
+        switch (threshold, percent) {
+        case (nil, nil):
+            // An open-ended band has no upper bound to measure against.
+            return true
+        case let (threshold?, percent?):
+            return threshold > 0 && (0...100).contains(percent)
+        default:
+            // A threshold without a percentage, or the reverse, was never produced by any reader.
+            return false
+        }
+    }
+
+    /// The count line of the refill card: "45 out of 50 reviews used" in a bounded band, and
+    /// "84 reviews used in the past 7 days" in an open-ended one, as the official card words it.
+    var usedText: String {
+        guard let threshold else { return "\(used) reviews used in the past 7 days" }
+        return "\(used) out of \(threshold) reviews used"
     }
 }
 
@@ -54,7 +78,7 @@ struct ActivityReading: Codable, Equatable {
 
     /// Rejects labels such as `2026-02-30` that match the ISO shape but name no Gregorian day.
     ///
-    /// The page reader applies the same rule. This check protects saved panels restored by the native app.
+    /// It protects the chart from a response or a saved record that names a day the calendar does not have.
     ///
     /// @param label - A `YYYY-MM-DD` label whose shape the caller has already checked.
     /// @returns Whether the label names a real day. Leap days such as `2024-02-29` remain valid.
@@ -69,29 +93,10 @@ struct ActivityReading: Codable, Equatable {
     }
 }
 
-/// Decoded result of one rendered dashboard navigation, before values enter the UI or cache.
-struct PageResult: Codable {
-    let state: String
-    let account: String?
-    let organization: String?
-    let rate: RateReading?
-    let activity: ActivityReading?
-    let message: String?
-    var tabID: Int? = nil
-    var reusedDocument: Bool? = nil
-    var documentTimeOrigin: Double? = nil
-    // The native Chrome source attaches its observed process launch to the read before the coordinator accepts it.
-    var chromeInstance: String? = nil
-
-    /// Both browser readers and the coordinator require the same personal identity before accepting a dashboard result.
-    var verifiedIdentity: (account: String, organization: String)? {
-        guard state == "ready", let identity = account?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !identity.isEmpty, let organization, organization.lowercased() == "laststance" else { return nil }
-        return (identity, organization)
-    }
-}
-
 /// One local identity record. Retrieval dates and the previous visible rate have different lifetimes.
+///
+/// `UsageCache` stores it and `UsageModel` presents it. A record saved by 1.1.1 decodes as it is: its `tabID` and
+/// `documentTimeOrigin` keys are ignored, and it never carries ``noActivity``.
 struct SavedUsage: Codable {
     let account: String
     let organization: String
@@ -100,6 +105,9 @@ struct SavedUsage: Codable {
     var activity: ActivityReading?
     var activityRetrieved: Date?
     var previousVisitRate: Double?
-    var tabID: Int? = nil
-    var documentTimeOrigin: Double? = nil
+    /// `true` when the reading found no review activity in the window, so the missing rate is a result, not a gap.
+    var noActivity: Bool? = nil
+
+    /// Whether the record holds the refill panel: a rate, or the fact that there was no activity.
+    var hasRefill: Bool { rate != nil || noActivity == true }
 }

@@ -5,7 +5,8 @@ import SwiftUI
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var item: NSStatusItem!
     private let popover = NSPopover()
-    private lazy var model = UsageModel(source: DashboardSession(), chromeSource: ChromeDashboardSource())
+    private lazy var model = AppDelegate.makeModel()
+    private var terminationSignal: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -25,10 +26,60 @@ import SwiftUI
         popover.behavior = .transient
         popover.delegate = self
 
-        // Only explicit interactive launches bring a window forward. Login launches remain quiet.
-        let args = ProcessInfo.processInfo.arguments
-        if args.contains("--sign-in") { model.openDashboard() }
-        else if args.contains("--show") { showPopover() }
+        // The macOS Keychain prompt takes focus and closes the transient popover. The model asks for it back
+        // when the read that Use Chrome Sign-In started has finished.
+        model.onShowRequested = { [weak self] in self?.showPopover() }
+        quitOnTerminationSignal()
+        model.activate()
+
+        // Only an explicit interactive launch brings the popover forward. Login launches remain quiet.
+        if ProcessInfo.processInfo.arguments.contains("--show") { showPopover() }
+    }
+
+    /// Builds the model for the stores this process may use (session rule 2).
+    ///
+    /// The installed app and `swift run` share this entry point, so the main bundle's identifier decides. Only the
+    /// installed bundle reads Chrome's cookie store and the login keychain and uses the app's own preferences.
+    /// Any other run keeps its session in memory, uses separate preferences and cache files, and says so on
+    /// standard error with `DEV_STORES`.
+    private static func makeModel() -> UsageModel {
+        let support = URL.applicationSupportDirectory
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let identifier = CodeRabbitSession.installedBundleIdentifier
+        switch CodeRabbitSession.stores(forBundleIdentifier: Bundle.main.bundleIdentifier) {
+        case .installed:
+            // What the WebKit session of 1.1.1's App Window source left on disk.
+            let legacy = [
+                home.appending(path: "Library/WebKit/\(identifier)"),
+                home.appending(path: "Library/HTTPStorages/\(identifier)"),
+                home.appending(path: "Library/HTTPStorages/\(identifier).binarycookies"),
+                home.appending(path: "Library/Caches/\(identifier)/WebKit")
+            ]
+            return UsageModel(session: CodeRabbitSession.make(.installed, defaults: .standard), defaults: .standard,
+                              cacheFailureDirectory: support.appending(path: "\(identifier)/FailedCacheWrites"),
+                              legacyFiles: legacy)
+        case .development:
+            let message = "DEV_STORES: this is not the installed RabbitBar.app, so Chrome's cookie store and the "
+                + "Keychain are not read. The session is kept in memory and preferences are separate.\n"
+            FileHandle.standardError.write(Data(message.utf8))
+            // A separate instance, never `.standard`, also keeps the cache's grant apart from the installed app's.
+            let defaults = UserDefaults(suiteName: "\(identifier).dev") ?? UserDefaults()
+            return UsageModel(session: CodeRabbitSession.make(.development, defaults: defaults), defaults: defaults,
+                              cacheFailureDirectory: support.appending(path: "\(identifier).dev/FailedCacheWrites"))
+        }
+    }
+
+    /// Quits the normal way on SIGTERM, which the installer sends before it replaces the app.
+    ///
+    /// Without a handler the process ends at once and `applicationWillTerminate` never runs, so the rate last seen
+    /// would not be saved.
+    private func quitOnTerminationSignal() {
+        // The default action has to be off for the dispatch source to receive the signal.
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { NSApp.terminate(nil) }
+        source.resume()
+        terminationSignal = source
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -49,7 +100,7 @@ import SwiftUI
         popover.contentViewController?.view.window?.makeKey()
     }
 
-    /// AppKit can terminate from Quit or logout before closing the transient popover.
+    /// AppKit can terminate from Quit, logout or the installer's SIGTERM before closing the transient popover.
     func applicationWillTerminate(_ notification: Notification) {
         model.willClose()
         model.didClose()
