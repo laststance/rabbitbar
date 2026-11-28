@@ -96,7 +96,7 @@ enum ChromeStoreError: Error, Equatable {
     /// macOS refused the read of Chrome's data folder. macOS 27 does that without asking, until the owner turns on
     /// RabbitBar's Google Chrome switch under Files & Folders in System Settings.
     case dataBlocked
-    /// The store could not be copied or parsed. `code` names the failure without any path.
+    /// The store could not be listed, copied or parsed. `code` names the failure without any path.
     case unreadable(code: String)
 }
 
@@ -769,6 +769,20 @@ private struct KeychainSessionVault: SessionVault {
     }
 }
 
+/// What listing Chrome's data folders says about RabbitBar's access to them.
+///
+/// The cookie library reports no profile for a Chrome that never ran, for a folder macOS keeps from RabbitBar and
+/// for a folder it could not list at all. ``ChromeCookieStore/sessions(interactive:now:)`` asks for this when the
+/// library found no profile, to tell the three apart.
+enum ChromeDataAccess: Equatable, Sendable {
+    /// Every folder could be listed or is not there: Chrome holds no profile.
+    case open
+    /// macOS refused the listing as a matter of privacy.
+    case blocked
+    /// A listing failed for another reason, such as the folder's own permissions or a disk error.
+    case failed
+}
+
 /// Reads `cr-session` from Chrome's cookie store through SweetCookieKit. The only code that imports the library.
 ///
 /// The library's error text and its optional logger carry profile paths with the user name, so neither is used:
@@ -778,73 +792,106 @@ struct ChromeCookieStore: ChromeSessionStore {
     static let copyPrefix = "sweet-cookie-kit-chrome-cookies-"
     /// A copy younger than this may belong to an import that is still running, here or in another app.
     static let leftoverAge: TimeInterval = 60
-    /// Chrome's data folder under the user's Application Support, which macOS 27 keeps from other apps.
-    static var chromeDataFolder: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/Google/Chrome")
+    /// The log name of a read that found no profile because a folder could not be listed, for a reason other than
+    /// macOS's privacy rule. The README's troubleshooting table explains it.
+    static let folderUnreadableCode = "chrome:folder_unreadable"
+
+    /// Finds Chrome's profiles that have a cookie database. The default asks the cookie library; tests pass their
+    /// own.
+    var discover: @Sendable () -> [BrowserCookieStore] = { BrowserCookieClient().stores(for: .chrome) }
+    /// Says whether RabbitBar can list Chrome's data folders. ``sessions(interactive:now:)`` asks only when
+    /// ``discover`` found no profile. Tests pass their own.
+    var access: @Sendable () -> ChromeDataAccess = { ChromeCookieStore.chromeDataAccess() }
+    /// Asks macOS for the Chrome Safe Storage key with its prompt allowed. Tests pass their own, so that no test
+    /// reaches the Keychain.
+    var requestKey: @Sendable () throws -> Void = { try ChromeCookieStore.requestSafeStorageKey() }
+
+    /// The folders the cookie library searches for Chrome's profiles: one per home directory it knows.
+    static var chromeDataFolders: [URL] {
+        ChromiumProfileLocator.roots(for: [.chrome]).map(\.url)
     }
 
-    /// Whether macOS keeps RabbitBar from Chrome's data folder.
+    /// Tells a Chrome without profiles from a folder that could not be listed.
     ///
-    /// macOS 27 refuses an app's read of another app's data folder without asking, and SweetCookieKit takes the
-    /// refused listing for a Chrome without profiles. ``sessions(interactive:now:)`` calls this only when the
-    /// library found no profile, because macOS shows a notification for every look at a blocked folder.
-    ///
-    /// - Parameter list: Lists the folder. Tests pass their own; the default asks the file system.
-    /// - Returns: `true` when the listing was refused. A missing folder is `false`: Chrome never ran on this Mac.
-    static func chromeDataIsBlocked(
-        list: (URL) throws -> Void = { _ = try FileManager.default.contentsOfDirectory(atPath: $0.path) }
-    ) -> Bool {
-        do {
-            try list(chromeDataFolder)
-            return false
-        } catch {
-            return isAccessRefusal(error)
-        }
-    }
-
-    /// Decides what an empty list of Chrome profiles means.
-    ///
-    /// The cookie library returns no profile both for a Chrome that never ran and for a data folder that macOS
-    /// keeps from RabbitBar. ``sessions(interactive:now:)`` passes what the library found, and the folder is asked
-    /// only when that list is empty, because macOS shows a notification for every look at a blocked folder.
+    /// The cookie library lists Chrome's data folders and takes a failed listing for a Chrome without profiles.
+    /// macOS 27 refuses an app's read of another app's data folder without asking, so that case ended as a missing
+    /// sign-in. ``sessions(interactive:now:)`` reaches this through ``access`` when the library found no profile.
     ///
     /// - Parameters:
-    ///   - stores: The profiles the library found.
-    ///   - isBlocked: Whether macOS keeps RabbitBar from Chrome's data folder. Called only for an empty list.
-    /// - Returns: `stores`, unchanged.
-    /// - Throws: ``ChromeStoreError/dataBlocked`` when no profile was found and the folder is blocked.
-    static func readable<Store>(_ stores: [Store], isBlocked: () -> Bool) throws -> [Store] {
-        if stores.isEmpty, isBlocked() { throw ChromeStoreError.dataBlocked }
-        return stores
+    ///   - folders: The folders to list. The default is the library's own list.
+    ///   - list: Lists one folder. Tests pass their own; the default asks the file system.
+    /// - Returns: `.blocked` as soon as macOS refuses one folder, `.failed` when a listing failed for another
+    ///   reason, and `.open` when every folder could be listed or is not there.
+    static func chromeDataAccess(
+        folders: [URL] = chromeDataFolders,
+        list: (URL) throws -> Void = { _ = try FileManager.default.contentsOfDirectory(atPath: $0.path) }
+    ) -> ChromeDataAccess {
+        var failed = false
+        for folder in folders {
+            do {
+                try list(folder)
+            } catch {
+                // Chrome never ran in this home.
+                if isMissing(error) { continue }
+                // One refused folder is enough: it may hold the sign-in that the library could not see.
+                if isPrivacyRefusal(error) { return .blocked }
+                failed = true
+            }
+        }
+        return failed ? .failed : .open
     }
 
-    /// Whether an error from listing a folder means that the system refused the read.
+    /// Whether a listing failed because the folder is not there.
     ///
-    /// Called by ``chromeDataIsBlocked(list:)``. Foundation reports the refusal as `fileReadNoPermission`, with
-    /// `EPERM` ("Operation not permitted") or `EACCES` underneath.
-    ///
-    /// - Parameter error: The error the listing threw.
-    static func isAccessRefusal(_ error: Error) -> Bool {
+    /// Called by ``chromeDataAccess(folders:list:)``.
+    static func isMissing(_ error: Error) -> Bool {
+        if let code = posixCode(of: error) { return code == ENOENT }
         let failure = error as NSError
-        if failure.domain == NSCocoaErrorDomain, failure.code == NSFileReadNoPermissionError { return true }
-        // Lower-level calls report the same refusal as a bare POSIX error.
-        let posix = failure.domain == NSPOSIXErrorDomain ? failure : failure.userInfo[NSUnderlyingErrorKey] as? NSError
-        guard let posix, posix.domain == NSPOSIXErrorDomain else { return false }
-        return posix.code == Int(EPERM) || posix.code == Int(EACCES)
+        return failure.domain == NSCocoaErrorDomain
+            && (failure.code == NSFileReadNoSuchFileError || failure.code == NSFileNoSuchFileError)
+    }
+
+    /// Whether a listing failed because macOS refused it as a matter of privacy.
+    ///
+    /// Called by ``chromeDataAccess(folders:list:)``. This is an assumption: earlier versions of macOS answer a
+    /// read their privacy rules forbid with `EPERM` ("Operation not permitted"), which Foundation wraps in
+    /// `fileReadNoPermission`, and what macOS 27 returns for Chrome's folder was not observed. `EACCES` comes from
+    /// the folder's own permissions, which no switch in System Settings lifts, so it counts as a failed listing.
+    static func isPrivacyRefusal(_ error: Error) -> Bool {
+        if let code = posixCode(of: error) { return code == EPERM }
+        let failure = error as NSError
+        // Without a POSIX code underneath, Foundation's own word for a refused read is all there is.
+        return failure.domain == NSCocoaErrorDomain && failure.code == NSFileReadNoPermissionError
+    }
+
+    /// The POSIX code of a file error: its own, or the one Foundation keeps underneath.
+    private static func posixCode(of error: Error) -> Int32? {
+        let failure = error as NSError
+        if failure.domain == NSPOSIXErrorDomain { return Int32(failure.code) }
+        guard let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError,
+              cause.domain == NSPOSIXErrorDomain else { return nil }
+        return Int32(cause.code)
     }
 
     func sessions(interactive: Bool, now: Date) throws -> [SessionCredential] {
+        // An empty result is checked before anything else: a folder that could not be listed must not end as a
+        // missing sign-in, and the owner is not asked for the key when the read cannot work.
+        let stores = discover()
+        if stores.isEmpty {
+            switch access() {
+            case .open: break
+            case .blocked: throw ChromeStoreError.dataBlocked
+            case .failed: throw ChromeStoreError.unreadable(code: Self.folderUnreadableCode)
+            }
+        }
         // Session rule 1: ask for the key before looking for rows, so the prompt appears on this press even when
         // Chrome holds no CodeRabbit sign-in. The library asks only once a matching row needs decrypting.
-        if interactive { try Self.requestSafeStorageKey() }
+        if interactive { try requestKey() }
         let client = BrowserCookieClient()
         let query = BrowserCookieQuery(domains: [CodeRabbitUsage.host], domainMatch: .exact,
                                        includeExpired: false, referenceDate: now)
         var found: [SessionCredential] = []
         var unreadable = false
-        // The library lists Chrome's data folder and takes a refused listing for a Chrome without profiles. macOS 27
-        // refuses that listing until the owner allows it, which must not look like a missing sign-in.
-        let stores = try Self.readable(client.stores(for: .chrome)) { Self.chromeDataIsBlocked() }
         for store in stores {
             do {
                 // The library never gets to prompt: the key was granted just above, or must already be readable.
@@ -871,7 +918,7 @@ struct ChromeCookieStore: ChromeSessionStore {
 
     func stamp() -> String? {
         var parts: [String] = []
-        for (index, store) in BrowserCookieClient().stores(for: .chrome).enumerated() {
+        for (index, store) in discover().enumerated() {
             guard let database = store.databaseURL else { continue }
             // Chrome writes a change to the database or to one of its journals.
             for suffix in ["", "-wal", "-journal"] {

@@ -40,6 +40,8 @@ enum UsageAction {
     case signIn
     /// Opens CodeRabbit in Google Chrome so the owner can switch account or organization.
     case openCodeRabbit
+    /// Opens the Files & Folders pane of System Settings, where the owner lets RabbitBar into Chrome's data.
+    case openSystemSettings
 }
 
 /// What the popover shows. `UsageModel` publishes one value and `PopoverView` switches on it.
@@ -114,7 +116,9 @@ enum UsageState: Equatable {
     /// The button this state offers.
     var action: UsageAction? {
         switch self {
-        case .firstLaunch, .permissionNeeded, .chromeDataBlocked: return .useChromeSignIn
+        case .firstLaunch, .permissionNeeded: return .useChromeSignIn
+        // No press in RabbitBar gets past macOS: the way on is the switch in System Settings.
+        case .chromeDataBlocked: return .openSystemSettings
         case .noSignIn, .signInExpired: return .signIn
         case .differentAccount: return .openCodeRabbit
         default: return nil
@@ -143,7 +147,7 @@ enum UsageState: Equatable {
         case .permissionNeeded:
             return "RabbitBar needs your permission to read the CodeRabbit sign-in from Chrome."
         case .chromeDataBlocked:
-            return "macOS blocked RabbitBar from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome for RabbitBar."
+            return "macOS blocked RabbitBar from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under RabbitBar."
         case .differentAccount:
             return "CodeRabbit is signed in to a different account or organization. Switch to laststance in CodeRabbit, then press Refresh."
         case .formatChanged:

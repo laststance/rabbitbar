@@ -192,6 +192,13 @@ struct PopoverView: View {
                         HStack(spacing: 3) { Text("Open CodeRabbit"); Image(systemName: "arrow.up.right") }
                     }
                     .buttonStyle(.borderedProminent)
+                case .openSystemSettings:
+                    Button {
+                        model.openChromeDataSettings()
+                    } label: {
+                        HStack(spacing: 3) { Text("Open System Settings"); Image(systemName: "arrow.up.right") }
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
             }
             .padding(.horizontal, 17).padding(.vertical, 12)

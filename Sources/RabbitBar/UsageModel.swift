@@ -77,6 +77,10 @@ struct UsageReadDiagnostic {
     static let dashboardURL = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!
     /// CodeRabbit's sign-in page.
     static let loginURL = URL(string: "https://app.coderabbit.ai/login")!
+    /// System Settings, Privacy & Security, Files & Folders: the pane that lists RabbitBar with its Google Chrome
+    /// switch. Opened by ``openChromeDataSettings()``.
+    static let filesAndFoldersSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders")!
     /// How often the background schedule reads, and how old the last read may be before a wake triggers one.
     static let refreshInterval: TimeInterval = 30 * 60
     /// The pause between two looks into Chrome while waiting for a sign-in.
@@ -124,6 +128,8 @@ struct UsageReadDiagnostic {
     private let now: () -> Date
     private let loginItem: LoginItemService
     private let openInChrome: (URL) async -> ChromeOpening
+    /// Opens a pane of System Settings and says whether macOS took the request. Tests pass their own.
+    private let openSettings: (URL) -> Bool
     private let pause: (TimeInterval) async -> Void
     private let version: String
 
@@ -168,7 +174,11 @@ struct UsageReadDiagnostic {
 
     /// The button the popover offers. Before enrollment it is always Use Chrome Sign-In, whatever the last
     /// read ended in, because that press is the only read allowed then.
-    var action: UsageAction? { sessionStatus.enrolled ? state.action : .useChromeSignIn }
+    var action: UsageAction? {
+        // A blocked data folder is the one state Use Chrome Sign-In cannot get past, enrolled or not.
+        if state == .chromeDataBlocked { return state.action }
+        return sessionStatus.enrolled ? state.action : .useChromeSignIn
+    }
 
     /// A warning that the reading on screen could not be saved for the next visit.
     var cacheWarning: String? {
@@ -193,6 +203,7 @@ struct UsageReadDiagnostic {
     ///   - cacheFailureDirectory: Where the cache keeps its markers and receipt.
     ///   - legacyFiles: Files and folders the 1.1.1 sources left on disk, removed with the upgrade cleanup.
     ///   - openInChrome: Opens a URL in Google Chrome and reports how that went.
+    ///   - openSettings: Opens a pane of System Settings and says whether macOS took the request.
     ///   - pause: Waits between two looks into Chrome; tests step it by hand.
     ///   - version: The app version for the log line.
     ///   - recordDiagnostic: Receives one diagnostic per read.
@@ -201,6 +212,7 @@ struct UsageReadDiagnostic {
          cacheFailureDirectory: URL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
          legacyFiles: [URL] = [],
          openInChrome: @escaping (URL) async -> ChromeOpening = UsageModel.openInChrome,
+         openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
          pause: @escaping (TimeInterval) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
          version: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
          recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { $0.log() }) {
@@ -211,6 +223,7 @@ struct UsageReadDiagnostic {
         self.now = now
         self.loginItem = loginItem
         self.openInChrome = openInChrome
+        self.openSettings = openSettings
         self.pause = pause
         self.version = version
         let launch = session.launchStatus
@@ -552,6 +565,12 @@ struct UsageReadDiagnostic {
     /// Opens the official Personal Usage page in Google Chrome. Called by Open Personal Usage and Open CodeRabbit.
     @discardableResult func openDashboard() -> Task<Void, Never> {
         Task { [weak self] in _ = await self?.open(Self.dashboardURL) }
+    }
+
+    /// Opens the Files & Folders pane of System Settings, where the owner turns on Google Chrome under RabbitBar.
+    /// Called by Open System Settings, the button of the state in which macOS blocks Chrome's data.
+    func openChromeDataSettings() {
+        notice = openSettings(Self.filesAndFoldersSettingsURL) ? "" : "Couldn’t open System Settings."
     }
 
     /// Opens a page in Google Chrome, the only browser whose store RabbitBar reads. A failure keeps what is on

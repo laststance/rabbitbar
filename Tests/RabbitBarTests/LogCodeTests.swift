@@ -55,7 +55,7 @@ final class LogCodeTests: XCTestCase {
                                  "error=keychain:-1"])
     }
 
-    func testChromeDataBlockedByMacOSSaysWhereToAllowTheAccessAndOffersUseChromeSignIn() {
+    func testChromeDataBlockedByMacOSSaysWhereToAllowTheAccessAndOffersToOpenSystemSettings() {
         // Arrange
         let state = UsageState.chromeDataBlocked
 
@@ -63,8 +63,8 @@ final class LogCodeTests: XCTestCase {
         let message = state.message(showsReading: true)
 
         // Assert
-        XCTAssertEqual(message, "macOS blocked RabbitBar from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome for RabbitBar.")
-        XCTAssertEqual(state.action, .useChromeSignIn)
+        XCTAssertEqual(message, "macOS blocked RabbitBar from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under RabbitBar.")
+        XCTAssertEqual(state.action, .openSystemSettings)
         XCTAssertEqual(state.reading, .dimmed)
         XCTAssertFalse(state.awaitsSignIn)
     }

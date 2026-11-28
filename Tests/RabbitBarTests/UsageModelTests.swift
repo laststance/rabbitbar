@@ -111,6 +111,20 @@ private final class ChromeOpener: @unchecked Sendable {
     }
 }
 
+/// Stands in for System Settings: records the panes the model asks for and answers as the test says.
+private final class SettingsOpener {
+    private(set) var urls: [URL] = []
+    private let opens: Bool
+
+    /// - Parameter opens: Whether macOS takes the request.
+    init(opens: Bool = true) { self.opens = opens }
+
+    func open(_ url: URL) -> Bool {
+        urls.append(url)
+        return opens
+    }
+}
+
 /// Collects the diagnostics the model emits, one per read.
 private final class DiagnosticLog {
     var entries: [UsageReadDiagnostic] = []
@@ -120,16 +134,19 @@ private final class DiagnosticLog {
     nonisolated private static let owner = "github:1001"
     nonisolated private static let launchDate = Date(timeIntervalSince1970: 1_764_300_000)
 
-    /// Builds a model wired only to test doubles: no Keychain, no Chrome, no real login item, an isolated cache.
+    /// Builds a model wired only to test doubles: no Keychain, no Chrome, no System Settings, no real login item,
+    /// an isolated cache.
     ///
     /// Relaunch tests pass the same `defaults` and `markers` to a second model so both share one cache.
     private func makeModel(session: UsageSession, defaults: UserDefaults, clock: TestClock = TestClock(UsageModelTests.launchDate),
                            loginItem: LoginItemService = ControlledLoginItem(), markers: URL? = nil,
                            legacyFiles: [URL] = [], opener: ChromeOpener = ChromeOpener(),
+                           settings: SettingsOpener = SettingsOpener(),
                            pause: ControlledPause = ControlledPause(), log: DiagnosticLog = DiagnosticLog()) -> UsageModel {
         UsageModel(session: session, defaults: defaults, now: { clock.now }, loginItem: loginItem,
                    cacheFailureDirectory: markers ?? testCacheDirectory(for: defaults), legacyFiles: legacyFiles,
-                   openInChrome: { await opener.open($0) }, pause: { await pause.pause($0) },
+                   openInChrome: { await opener.open($0) }, openSettings: { settings.open($0) },
+                   pause: { await pause.pause($0) },
                    version: "9.9.9", recordDiagnostic: { log.entries.append($0) })
     }
 
@@ -877,11 +894,63 @@ private final class DiagnosticLog {
 
         // Assert
         XCTAssertEqual(model.state, .chromeDataBlocked)
-        XCTAssertEqual(model.action, .useChromeSignIn)
+        XCTAssertEqual(model.action, .openSystemSettings)
         XCTAssertTrue(model.showsReading)
         XCTAssertTrue(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
-        XCTAssertEqual(model.message, "macOS blocked RabbitBar from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome for RabbitBar.")
+        XCTAssertEqual(model.message, "macOS blocked RabbitBar from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under RabbitBar.")
+    }
+
+    func testChromeDataBlockedAtTheFirstPressOffersOpenSystemSettingsAndNotAnotherUseChromeSignIn() async throws {
+        // Arrange
+        let notEnrolled = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)
+        let session = ControlledSession(launchStatus: notEnrolled)
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let press = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.chromeDataBlocked, status: notEnrolled)
+        await press.value
+
+        // Assert
+        XCTAssertEqual(model.state, .chromeDataBlocked)
+        XCTAssertEqual(model.action, .openSystemSettings)
+    }
+
+    func testOpenSystemSettingsOpensTheFilesAndFoldersPaneOfPrivacyAndSecurity() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let settings = SettingsOpener()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), settings: settings)
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.chromeDataBlocked)
+        await read.value
+
+        // Act
+        model.openChromeDataSettings()
+
+        // Assert
+        XCTAssertEqual(settings.urls.map(\.absoluteString),
+                       ["x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders"])
+        XCTAssertEqual(model.notice, "")
+    }
+
+    func testASystemSettingsThatDoesNotOpenIsSaidInThePopover() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), settings: SettingsOpener(opens: false))
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.chromeDataBlocked)
+        await read.value
+
+        // Act
+        model.openChromeDataSettings()
+
+        // Assert
+        XCTAssertEqual(model.notice, "Couldn’t open System Settings.")
     }
 
     func testTheScheduleDoesNotReadWhileMacOSBlocksChromesData() async throws {

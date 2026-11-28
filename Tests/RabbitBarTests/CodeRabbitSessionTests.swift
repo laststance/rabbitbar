@@ -1782,6 +1782,33 @@ final class CodeRabbitSessionTests: XCTestCase {
         XCTAssertEqual(try vault.load(), stored)
     }
 
+    func testAStoredSessionWithAnotherOrganizationStaysADifferentAccountWhenMacOSBlocksChromesData() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let stored = SessionCredential(value: "sess_fake_stored", expires: instant("2026-11-30T10:00:00Z"))
+        let vault = MemorySessionVault(stored)
+        let clock = TestClock(start)
+        let otherOrganization = HTTPReply(status: 200, body: userBody(
+            providerUserID: "1000001", userName: "octo-user", organizationID: "org_test_1",
+            organizationName: "another-organization"))
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(otherOrganization)]
+        ])
+        let session = makeSession(defaults: defaults, vault: vault,
+                                  chrome: ScriptedChromeStore(failing: .dataBlocked),
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert: the reading of another organization stays hidden, whatever kept Chrome from being read.
+        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(try vault.load(), stored)
+    }
+
     // MARK: The real transport's guards (an intercepting URL protocol answers; nothing reaches the network)
 
     // Value: protects=the session cookie is only ever sent as a GET over HTTPS to app.coderabbit.ai;
