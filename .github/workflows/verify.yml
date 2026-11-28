@@ -33,5 +33,5 @@ jobs:
           test ! -e "$app/RabbitBar.app"
           codesign --verify --strict "$app"
           lipo "$app/Contents/MacOS/RabbitBar" -verify_arch arm64
-      - name: Check the installer's contract (flags, stdout, STILL_RUNNING, RELAUNCH_FAILED)
+      - name: Check the installer's contract (flags, stdout, error codes and exit statuses)
         run: ./.github/scripts/installer-contract.sh

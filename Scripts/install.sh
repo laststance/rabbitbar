@@ -20,6 +20,19 @@ Environment:
                            "Developer ID Application:" identity, otherwise ad hoc.
                            Set it to "-" to sign ad hoc on purpose.
   RABBITBAR_INSTALL_DIR    Folder that receives RabbitBar.app. Default: ~/Applications.
+
+Output:
+  Standard output is one line, the installed path. Everything else goes to
+  standard error. Each error ends with "fix:" and what to do next.
+
+Exit status:
+  0  Installed. A warning may have been printed (ADHOC_SIGNING).
+  1  Failed. The message names one of these codes, or is the build's own error:
+       DESTINATION_OCCUPIED  Something that is not RabbitBar is at the install
+                             path. Nothing was replaced.
+       STILL_RUNNING         RabbitBar did not quit within 5 s. Nothing was replaced.
+       RELAUNCH_FAILED       The new build is installed but did not start.
+  2  UNKNOWN_OPTION: an argument this script does not know. Nothing was done.
 EOF
 }
 
@@ -34,7 +47,7 @@ for arg in "$@"; do
     case "$arg" in
         --open) open_after=1 ;;
         --help) print_help; exit 0 ;;
-        *) echo "install: unknown option '$arg'. $usage_line" >&2; exit 2 ;;
+        *) echo "install: unknown option '$arg' (UNKNOWN_OPTION). $usage_line" >&2; exit 2 ;;
     esac
 done
 
@@ -154,13 +167,13 @@ choose_identity
 codesign --force --sign "$sign_identity" --options runtime --timestamp=none "$app" >&2
 codesign --verify --strict "$app" >&2
 if [[ -L "$dest" ]]; then
-    echo "install: A symbolic link occupies $dest. fix: remove that link or set RABBITBAR_INSTALL_DIR, then rerun ./Scripts/install.sh" >&2
+    echo "install: A symbolic link occupies $dest; nothing was replaced (DESTINATION_OCCUPIED). fix: remove that link or set RABBITBAR_INSTALL_DIR, then rerun ./Scripts/install.sh" >&2
     exit 1
 elif [[ -e "$dest" ]]; then
     identifier="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$dest/Contents/Info.plist" 2>/dev/null || true)"
     # Only a previous RabbitBar may be replaced.
     if [[ "$identifier" != io.laststance.RabbitBar ]]; then
-        echo "install: Another application occupies $dest. fix: move that bundle away or set RABBITBAR_INSTALL_DIR, then rerun ./Scripts/install.sh" >&2
+        echo "install: Another application occupies $dest; nothing was replaced (DESTINATION_OCCUPIED). fix: move that bundle away or set RABBITBAR_INSTALL_DIR, then rerun ./Scripts/install.sh" >&2
         exit 1
     fi
     was_running=0

@@ -114,7 +114,8 @@ protocol ChromeSessionStore: Sendable {
 enum VaultError: Error, Equatable {
     /// macOS would have to ask before releasing the item, which a background read never allows.
     case locked
-    /// Any other Keychain failure. `code` is `keychain:` followed by the status number.
+    /// Any other Keychain failure. `code` is `keychain:`, the operation (`read`, `add` or `delete`) and the
+    /// macOS status number, which together say where it failed without any text from the system.
     case failed(code: String)
 }
 
@@ -703,7 +704,7 @@ private struct KeychainSessionVault: SessionVault {
         case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
             throw VaultError.locked
         default:
-            throw VaultError.failed(code: "keychain:\(status)")
+            throw VaultError.failed(code: "keychain:read:\(status)")
         }
     }
 
@@ -717,13 +718,13 @@ private struct KeychainSessionVault: SessionVault {
         attributes[kSecValueData as String] = data
         attributes[kSecAttrLabel as String] = "RabbitBar CodeRabbit session"
         let status = SecItemAdd(attributes as CFDictionary, nil)
-        guard status == errSecSuccess else { throw VaultError.failed(code: "keychain:\(status)") }
+        guard status == errSecSuccess else { throw VaultError.failed(code: "keychain:add:\(status)") }
     }
 
     func delete() throws {
         let status = SecItemDelete(item as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw VaultError.failed(code: "keychain:\(status)")
+            throw VaultError.failed(code: "keychain:delete:\(status)")
         }
     }
 }

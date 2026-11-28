@@ -64,7 +64,7 @@ A line looks like `trigger=refresh outcome=ready duration_ms=412 request_id=… 
 | `format_changed` | The last reading, dimmed, and the rule's name | A response broke a rule. The line adds `rule=<name>`, for example `band_label`, `current_record_date` or `day_total`. | Update RabbitBar. Report the rule's name if no update exists. |
 | `unavailable` | The last reading and a warning | CodeRabbit refused or was busy. The line adds `status=<HTTP status or tRPC code>`. After a 429 the background reads pause for as long as CodeRabbit asks, at most 60 minutes. | Press **Refresh** later. |
 | `offline` | The last reading and a warning | The request did not reach CodeRabbit within 20 seconds, or the read took more than 30. | Check the connection, then press **Refresh**. |
-| `unexpected` | "RabbitBar hit an unexpected error." | Chrome's cookie store or RabbitBar's Keychain item could not be read or written. The line adds `error=<name>`: `chrome:load_failed` means Chrome's cookie store could not be read, and `keychain:<number>` is the macOS status for RabbitBar's own item. | Press **Refresh**. If `chrome:load_failed` stays, update RabbitBar. If a `keychain:` error stays, delete the item `io.laststance.RabbitBar` in Keychain Access and press **Refresh**. |
+| `unexpected` | "RabbitBar hit an unexpected error." | Chrome's cookie store or RabbitBar's Keychain item could not be read or written. The line adds `error=<name>`: `chrome:load_failed` means Chrome's cookie store could not be read, and `keychain:<operation>:<number>` names the Keychain operation (`read`, `add` or `delete`) on RabbitBar's own item and the macOS status it returned. | Press **Refresh**. If `chrome:load_failed` stays, update RabbitBar. If a `keychain:` error stays, delete the item `io.laststance.RabbitBar` in Keychain Access and press **Refresh**. |
 | `superseded` | No change | The stored sign-in changed while this read was running, so the read wrote nothing. | Nothing. |
 | `cancelled` | No change | You pressed **Use Chrome Sign-In** while a background read was running; that read was dropped. | Nothing. |
 | `cache_write_failed` | Your numbers and a warning | The reading is on screen, but preferences could not be written. | Check free disk space, then press **Refresh**. |
@@ -77,9 +77,18 @@ A line looks like `trigger=refresh outcome=ready duration_ms=412 request_id=… 
 ```
 
 - `--open` starts the new build and shows its popover. Without it the script stays quiet.
-- Standard output is one line, the installed path. Notes, warnings and errors go to standard error. An unknown flag exits with status 2.
-- If RabbitBar is running from the install folder, the script quits it before the swap and starts the new build afterwards. If it does not quit within 5 seconds nothing is replaced (`STILL_RUNNING`). If the new build does not start, the script says so and exits non-zero (`RELAUNCH_FAILED`).
+- Standard output is one line, the installed path. Notes, warnings and errors go to standard error, and each error ends with `fix:` and what to do next.
+- If RabbitBar is running from the install folder, the script quits it before the swap and starts the new build afterwards.
 - `RABBITBAR_INSTALL_DIR` changes the folder that receives `RabbitBar.app`.
+
+| Exit status | Code in the message | What happened |
+|---|---|---|
+| 0 | none, or the warning `ADHOC_SIGNING` | Installed. |
+| 1 | `DESTINATION_OCCUPIED` | Something that is not RabbitBar is at the install path. Nothing was replaced. |
+| 1 | `STILL_RUNNING` | RabbitBar did not quit within 5 seconds. Nothing was replaced. |
+| 1 | `RELAUNCH_FAILED` | The new build is installed but did not start. |
+| 1 | none | The build or the signing failed; the message is the tool's own. |
+| 2 | `UNKNOWN_OPTION` | An argument the script does not know. Nothing was done. |
 
 ### Signing
 
@@ -122,3 +131,9 @@ swift run RabbitBar
 `swift run RabbitBar` is not the installed app, so it never reads Chrome's cookie store or the Keychain. It prints `DEV_STORES` on standard error, keeps its sign-in in memory and uses separate preferences. Only the installed `RabbitBar.app` reads your real sign-in.
 
 The tests use synthetic responses and fakes for Chrome, the Keychain and the network. For a live check, open **Personal Usage** on the official site and compare the rate, band count, date interval and each selected day's three outcomes with the popover.
+
+To see the popover in every state without a sign-in, draw them to PNG files:
+
+```sh
+RABBITBAR_SNAPSHOT_DIR=/tmp/rabbitbar-shots swift test --filter PopoverSnapshotTests
+```

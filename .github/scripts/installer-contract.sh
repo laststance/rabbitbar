@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks the contract of Scripts/install.sh: flags, stdout, STILL_RUNNING and RELAUNCH_FAILED.
+# Checks the contract of Scripts/install.sh: flags, stdout, and each error code with its exit status.
 # Every install goes into a fresh temporary folder, and quit and relaunch use stand-in processes
 # and a fake `open`, so no real RabbitBar is ever started.
 set -euo pipefail
@@ -63,12 +63,14 @@ echo "check: an unknown flag exits 2 with the usage line" >&2
 run_install --bogus
 [[ "$status" -eq 2 ]] || fail "--bogus exited $status, expected 2"
 grep -q "usage:" "$work/err" || fail "--bogus printed no usage line on stderr"
+grep -q "(UNKNOWN_OPTION)" "$work/err" || fail "--bogus did not name the code UNKNOWN_OPTION"
 [[ ! -s "$work/out" ]] || fail "--bogus printed on stdout"
 
 echo "check: --help exits 0 and names the flags and variables" >&2
 run_install --help
 [[ "$status" -eq 0 ]] || fail "--help exited $status, expected 0"
-for word in --open RABBITBAR_SIGN_IDENTITY RABBITBAR_INSTALL_DIR; do
+for word in --open RABBITBAR_SIGN_IDENTITY RABBITBAR_INSTALL_DIR \
+    UNKNOWN_OPTION DESTINATION_OCCUPIED STILL_RUNNING RELAUNCH_FAILED ADHOC_SIGNING; do
     grep -q -- "$word" "$work/out" || fail "--help does not name $word"
 done
 
@@ -82,6 +84,18 @@ RABBITBAR_INSTALL_DIR="$dir" run_install
 grep -q "install: signed ad hoc" "$work/err" || fail "stderr does not say which signing was used"
 codesign --verify --strict "$dir/RabbitBar.app" || fail "the installed bundle does not verify"
 [[ ! -e "$FAKE_OPEN_LOG" ]] || fail "a plain install with nothing running called open"
+
+echo "check: a bundle that is not RabbitBar stops the install with DESTINATION_OCCUPIED" >&2
+dir="$(mktemp -d "$work/occupied.XXXXXX")"
+mkdir -p "$dir/RabbitBar.app/Contents"
+/usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string com.example.other' \
+    "$dir/RabbitBar.app/Contents/Info.plist" >/dev/null
+export FAKE_OPEN_LOG="$work/open-occupied.log"
+RABBITBAR_INSTALL_DIR="$dir" run_install
+[[ "$status" -eq 1 ]] || fail "DESTINATION_OCCUPIED case exited $status, expected 1"
+grep -q "(DESTINATION_OCCUPIED)" "$work/err" || fail "stderr does not report DESTINATION_OCCUPIED"
+[[ ! -s "$work/out" ]] || fail "DESTINATION_OCCUPIED case printed on stdout"
+[[ ! -e "$dir/RabbitBar.app/Contents/MacOS" ]] || fail "the other bundle was replaced"
 
 echo "check: a RabbitBar that ignores SIGTERM stops the install with STILL_RUNNING" >&2
 dir="$(mktemp -d "$work/still.XXXXXX")"
