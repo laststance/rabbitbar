@@ -1,0 +1,34 @@
+name: Verify RabbitBar
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the native app
+        run: swift test
+      - name: Test the official-page and Chrome readers with local fixtures
+        run: node --test Tests/Reader/*.test.mjs
+      - name: Verify the installable Apple Silicon bundle
+        env:
+          RABBITBAR_INSTALL_DIR: ${{ runner.temp }}/rabbitbar-install
+        run: |
+          ./Scripts/install.sh &
+          first_install=$!
+          ./Scripts/install.sh
+          wait "$first_install"
+          app="$RABBITBAR_INSTALL_DIR/RabbitBar.app"
+          test ! -e "$app/RabbitBar.app"
+          codesign --verify --strict "$app"
+          lipo "$app/Contents/MacOS/RabbitBar" -verify_arch arm64
