@@ -953,7 +953,7 @@ private final class DiagnosticLog {
         XCTAssertEqual(model.rate?.hourly, 11)
     }
 
-    func testUseChromeSignInCancelsASilentReadWhoseLateResultChangesNothing() async throws {
+    func testUseChromeSignInDropsASilentReadAndStartsOnlyOnceThatReadHasLeftTheSession() async throws {
         // Arrange
         let session = ControlledSession()
         let log = DiagnosticLog()
@@ -963,20 +963,43 @@ private final class DiagnosticLog {
 
         // Act
         let signIn = model.useChromeSignIn()
-        try await waitUntil { session.pendingCount == 2 }
-        session.complete(ready(99))
+        // The dropped read is cancelled, so the session ends it by itself; its result changes nothing.
         await silent.value
         XCTAssertNil(model.rate)
         XCTAssertTrue(model.busy)
         XCTAssertTrue(model.readingSignIn)
+        try await waitUntil { session.pendingCount == 1 }
         session.complete(ready(10))
         await signIn.value
 
         // Assert
         XCTAssertEqual(session.triggers, [.refresh, .signIn])
+        XCTAssertEqual(session.mostPendingAtOnce, 1)
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(log.entries.map(\.trigger), [.refresh, .signIn])
         XCTAssertEqual(log.entries.map(\.outcome), [.cancelled, .ready])
+    }
+
+    func testAnUnexpectedErrorBeforeEnrollmentStillOffersUseChromeSignIn() async throws {
+        // Arrange
+        let notEnrolled = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)
+        let session = ControlledSession(launchStatus: notEnrolled)
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let press = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.unexpected(code: "chrome:load_failed"), status: notEnrolled)
+        await press.value
+        let refresh = model.refresh()
+        await refresh.value
+        try await settle()
+
+        // Assert
+        XCTAssertEqual(model.state, .unexpected(code: "chrome:load_failed"))
+        XCTAssertEqual(model.action, .useChromeSignIn)
+        XCTAssertFalse(model.enrolled)
+        XCTAssertEqual(session.triggers, [.signIn])
     }
 
     // MARK: The two-minute wait
@@ -1239,5 +1262,102 @@ private final class DiagnosticLog {
         XCTAssertEqual(defaults.string(forKey: "personal-usage-browser"), "app")
         XCTAssertTrue(FileManager.default.fileExists(atPath: looseFile.path))
         XCTAssertEqual(UsageModel.legacyCleanupKey, "legacy-sources-removed-v1")
+    }
+
+    // MARK: Found in review
+
+    func testTheSignInWaitEndsWhenACheckFailsOfflineSoCodeRabbitIsNotAskedEveryThreeSeconds() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let pause = ControlledPause()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), pause: pause)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.signInExpired)
+        await first.value
+        await model.signInToCodeRabbit().value
+        try await waitUntil { pause.pendingCount == 1 }
+
+        // Act
+        pause.step()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.offline)
+        try await waitUntil { !model.busy }
+        try await settle()
+
+        // Assert
+        XCTAssertEqual(model.state, .offline)
+        XCTAssertFalse(model.waitingForSignIn)
+        XCTAssertEqual(pause.pendingCount, 0)
+        XCTAssertEqual(session.triggers, [.refresh, .waiting])
+    }
+
+    func testACheckThatCameDueDuringAReadIsDroppedWhenThatReadEndsInPermissionNeeded() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let pause = ControlledPause()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), pause: pause)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.signInExpired)
+        await first.value
+        await model.signInToCodeRabbit().value
+        try await waitUntil { pause.pendingCount == 1 }
+        let refresh = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        // A wait step comes due while the refresh is still running.
+        pause.step()
+        try await waitUntil { pause.pendingCount == 1 }
+
+        // Act
+        session.complete(.permissionNeeded)
+        await refresh.value
+        try await settle()
+
+        // Assert
+        XCTAssertEqual(model.state, .permissionNeeded)
+        XCTAssertFalse(model.waitingForSignIn)
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(session.triggers, [.refresh, .refresh])
+    }
+
+    func testARelaunchKeepsTheReadingHiddenAfterAnotherAccountUntilTheOwnerIsVerifiedAgain() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let markers = testCacheDirectory(for: defaults)
+        let firstSession = ControlledSession()
+        let first = makeModel(session: firstSession, defaults: defaults, markers: markers)
+        let read = first.refresh()
+        try await waitUntil { firstSession.pendingCount == 1 }
+        firstSession.complete(ready(10))
+        await read.value
+        let other = first.refresh()
+        try await waitUntil { firstSession.pendingCount == 1 }
+        firstSession.complete(.differentAccount)
+        await other.value
+
+        // Act
+        let secondSession = ControlledSession()
+        let second = makeModel(session: secondSession, defaults: defaults, markers: markers)
+        let stateAtLaunch = second.state
+        let rateAtLaunch = second.rate
+        let offline = second.refresh()
+        try await waitUntil { secondSession.pendingCount == 1 }
+        secondSession.complete(.offline)
+        await offline.value
+        let rateWhileOffline = second.rate
+        let verified = second.refresh()
+        try await waitUntil { secondSession.pendingCount == 1 }
+        secondSession.complete(ready(8))
+        await verified.value
+        let third = makeModel(session: ControlledSession(), defaults: defaults, markers: markers)
+
+        // Assert
+        XCTAssertEqual(stateAtLaunch, .differentAccount)
+        XCTAssertNil(rateAtLaunch)
+        XCTAssertNil(rateWhileOffline)
+        XCTAssertEqual(second.rate?.hourly, 8)
+        XCTAssertEqual(third.state, .ready)
+        XCTAssertEqual(third.rate?.hourly, 8)
     }
 }

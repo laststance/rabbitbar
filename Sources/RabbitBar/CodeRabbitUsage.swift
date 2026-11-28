@@ -225,8 +225,10 @@ enum CodeRabbitUsage {
         guard activity.isValid else { throw FormatError(rule: "activity") }
 
         // The event is held to the order check even when a newer transition becomes the current record.
+        let newestEvent = payload.events.first
+        let lastTransition = payload.transitions.last
         var eventDate: Date?
-        if let event = payload.events.first {
+        if let event = newestEvent {
             let created = try timestamp(event.createdAt)
             let newestBusyDay = payload.days.last(where: { $0.totalDecisions > 0 })?.day
             guard calendarDate(created, in: zone) == newestBusyDay else { throw FormatError(rule: "current_record_date") }
@@ -234,15 +236,15 @@ enum CodeRabbitUsage {
         }
 
         let current: (label: String, hourly: Double, used: Int, observed: Date)?
-        if let transition = payload.transitions.last {
+        if let transition = lastTransition {
             let changed = try timestamp(transition.changedAt)
             // The card prefers the event unless the last transition is strictly newer.
-            if let event = payload.events.first, let eventDate, eventDate >= changed {
+            if let event = newestEvent, let eventDate, eventDate >= changed {
                 current = (event.bucketLabel, event.reviewsPerHour, event.rollingSevenDayAttempts, eventDate)
             } else {
                 current = (transition.bucketLabel, transition.reviewsPerHour, transition.rollingSevenDayAttempts, changed)
             }
-        } else if let event = payload.events.first, let eventDate {
+        } else if let event = newestEvent, let eventDate {
             current = (event.bucketLabel, event.reviewsPerHour, event.rollingSevenDayAttempts, eventDate)
         } else {
             current = nil
@@ -321,6 +323,10 @@ enum CodeRabbitUsage {
 
     /// Checks one day's outcomes and maps it to the chart's ``UsageDay``.
     private static func usageDay(_ day: HistoryPayload.Day) throws -> UsageDay {
+        // Bound every count first: the arithmetic below would trap on values near the integer limits.
+        let counts = [day.totalDecisions, day.withinCapacityDecisions, day.blockedDecisions,
+                      day.creditContinuations, day.failOpenDecisions]
+        guard counts.allSatisfy({ (0...100_000_000).contains($0) }) else { throw FormatError(rule: "day_total") }
         let within = day.totalDecisions - day.blockedDecisions - day.creditContinuations
         guard within >= 0, within == day.withinCapacityDecisions + day.failOpenDecisions else {
             throw FormatError(rule: "day_total")
@@ -427,10 +433,51 @@ private struct HistoryPayload: Decodable {
         let creditContinuations: Int
         let failOpenDecisions: Int
     }
-    let events: [Event]
+    /// Only the newest event feeds the refill card, so only it is decoded.
+    let events: FirstElement<Event>
     let days: [Day]
-    let transitions: [Transition]
+    /// Only the last transition can be the current record, so only it is decoded.
+    let transitions: LastElement<Transition>
     let bucketTimeZone: String
     let windowStart: String
     let windowEnd: String
+}
+
+/// Decodes the first element of a JSON array and leaves the rest undecoded.
+///
+/// The history query returns up to 500 events and RabbitBar reads one of them. Decoding all of them strictly would
+/// turn a field that an older event lacks into the "data format changed" state for no reason.
+private struct FirstElement<Element: Decodable>: Decodable {
+    let first: Element?
+
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        first = container.isAtEnd ? nil : try container.decode(Element.self)
+    }
+}
+
+/// Decodes the last element of a JSON array and skips the ones before it without reading their fields.
+///
+/// It exists for the same reason as ``FirstElement``: only the last transition matters to the refill card.
+private struct LastElement<Element: Decodable>: Decodable {
+    /// Stands in for an element whose content is not needed; it decodes from any JSON value.
+    private struct Skipped: Decodable {
+        init(from decoder: Decoder) throws {}
+    }
+
+    let last: Element?
+
+    init(from decoder: Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        var newest: Element?
+        while !container.isAtEnd {
+            // JSON arrays always report their length; without one no element can be known to be the last.
+            if let count = container.count, container.currentIndex == count - 1 {
+                newest = try container.decode(Element.self)
+            } else if try !container.decodeNil() {
+                _ = try container.decode(Skipped.self)
+            }
+        }
+        last = newest
+    }
 }

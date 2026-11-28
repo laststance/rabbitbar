@@ -126,19 +126,25 @@ private final class ScriptedTransport: HTTPTransport, @unchecked Sendable {
 private final class ScriptedChromeStore: ChromeSessionStore, @unchecked Sendable {
     private let lock = NSLock()
     private let result: Result<[SessionCredential], ChromeStoreError>
+    private let whileReading: (@Sendable () -> Void)?
     private var currentStamp: String?
     private var flags: [Bool] = []
     private var removals = 0
 
     /// A store that holds `sessions`, newest first, and reports `stamp`.
-    init(_ sessions: [SessionCredential] = [], stamp: String? = nil) {
+    ///
+    /// - Parameter whileReading: Runs during each read, for example to move the clock while the owner sits at
+    ///   the macOS prompt.
+    init(_ sessions: [SessionCredential] = [], stamp: String? = nil, whileReading: (@Sendable () -> Void)? = nil) {
         result = .success(sessions)
         currentStamp = stamp
+        self.whileReading = whileReading
     }
 
     /// A store whose every read throws `error`.
     init(failing error: ChromeStoreError) {
         result = .failure(error)
+        whileReading = nil
     }
 
     /// The `interactive` flag of every read of the store, oldest first.
@@ -152,6 +158,7 @@ private final class ScriptedChromeStore: ChromeSessionStore, @unchecked Sendable
 
     func sessions(interactive: Bool, now: Date) throws -> [SessionCredential] {
         lock.withLock { flags.append(interactive) }
+        whileReading?()
         return try result.get()
     }
 
@@ -1549,5 +1556,119 @@ final class CodeRabbitSessionTests: XCTestCase {
 
         // Assert
         XCTAssertFalse(judged)
+    }
+
+    // MARK: Found in review
+
+    func testTheTimeTheOwnerSpendsAtTheKeychainPromptDoesNotCountAgainstTheReadLimit() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let clock = TestClock(start)
+        let chrome = ScriptedChromeStore(
+            [SessionCredential(value: "sess_fake_chrome", expires: instant("2026-11-30T10:00:00Z"))],
+            whileReading: { clock.advance(by: 45) })
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(try fixtureReply("user"))],
+            getHistory: [.reply(try fixtureReply("history_bounded"))]
+        ])
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: chrome,
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.signIn)
+
+        // Assert
+        guard case .ready = result.outcome else { return XCTFail("Expected a reading, got \(result.outcome)") }
+        XCTAssertEqual(transport.requests.map(\.procedure), [getSession, getUser, getHistory])
+        XCTAssertEqual(transport.requests.map(\.timeout), [20, 20, 20])
+    }
+
+    func testAStoredSessionWithAnotherOrganizationGivesWayToAChromeSessionThatPasses() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let expiry = instant("2026-11-30T10:00:00Z")
+        let vault = MemorySessionVault(SessionCredential(value: "sess_fake_stored", expires: expiry))
+        let clock = TestClock(start)
+        let chrome = ScriptedChromeStore([SessionCredential(value: "sess_fake_stored", expires: expiry),
+                                          SessionCredential(value: "sess_fake_second_profile", expires: expiry)])
+        let otherOrganization = HTTPReply(status: 200, body: userBody(
+            providerUserID: "1000001", userName: "octo-user", organizationID: "org_test_1",
+            organizationName: "another-organization"))
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session")), .reply(try fixtureReply("session"))],
+            getUser: [.reply(otherOrganization), .reply(try fixtureReply("user"))],
+            getHistory: [.reply(try fixtureReply("history_bounded"))]
+        ])
+        let session = makeSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.refresh)
+
+        // Assert
+        guard case .ready = result.outcome else { return XCTFail("Expected a reading, got \(result.outcome)") }
+        XCTAssertEqual(try vault.load(), SessionCredential(value: "sess_fake_second_profile", expires: expiry))
+        XCTAssertEqual(chrome.interactiveFlags, [false])
+        XCTAssertEqual(transport.requests.map(\.cookie), [
+            "cr-session=sess_fake_stored", "cr-session=sess_fake_stored",
+            "cr-session=sess_fake_second_profile", "cr-session=sess_fake_second_profile",
+            "cr-session=sess_fake_second_profile"
+        ])
+    }
+
+    func testAStoredSessionWithAnotherOrganizationStaysStoredWhenChromeHoldsNoOtherSession() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let stored = SessionCredential(value: "sess_fake_stored", expires: instant("2026-11-30T10:00:00Z"))
+        let vault = MemorySessionVault(stored)
+        let clock = TestClock(start)
+        let otherOrganization = HTTPReply(status: 200, body: userBody(
+            providerUserID: "1000001", userName: "octo-user", organizationID: "org_test_1",
+            organizationName: "another-organization"))
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(otherOrganization)]
+        ])
+        let session = makeSession(defaults: defaults, vault: vault, chrome: ScriptedChromeStore([stored]),
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.refresh)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(try vault.load(), stored)
+        XCTAssertEqual(transport.requests.map(\.procedure), [getSession, getUser])
+    }
+
+    func testAStoredSessionWithAnotherOrganizationIsADifferentAccountEvenWhenChromeCannotBeRead() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let stored = SessionCredential(value: "sess_fake_stored", expires: instant("2026-11-30T10:00:00Z"))
+        let vault = MemorySessionVault(stored)
+        let clock = TestClock(start)
+        let otherOrganization = HTTPReply(status: 200, body: userBody(
+            providerUserID: "1000001", userName: "octo-user", organizationID: "org_test_1",
+            organizationName: "another-organization"))
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(otherOrganization)]
+        ])
+        let session = makeSession(defaults: defaults, vault: vault,
+                                  chrome: ScriptedChromeStore(failing: .permissionNeeded),
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(try vault.load(), stored)
     }
 }

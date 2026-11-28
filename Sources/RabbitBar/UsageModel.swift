@@ -73,6 +73,9 @@ struct UsageReadDiagnostic {
     static let waitChecks = 40
     /// Preference key set once the leftovers of the 1.1.1 sources have been removed.
     static let legacyCleanupKey = "legacy-sources-removed-v1"
+    /// Preference key set while the last valid session Chrome showed belonged to another account or organization.
+    /// It keeps the saved reading hidden across a relaunch, until the owner's account is verified again.
+    static let otherAccountKey = "reading-hidden-for-other-account-v1"
 
     @Published private(set) var state: UsageState
     @Published private(set) var busy = false
@@ -124,7 +127,8 @@ struct UsageReadDiagnostic {
     private var verifiedThisRun = false
     private var canRecordVisibleRate = false
     /// Set by a valid session of another account or organization; only a verified reading clears it.
-    private var hiddenForOtherAccount = false
+    /// Mirrored in preferences under ``otherAccountKey``.
+    private var hiddenForOtherAccount: Bool
     /// A look into Chrome came due while another read was running; that read gets one fresh check when it ends.
     private var checkAgainAfterRead = false
     /// End of a 429 wait. The schedule does not read before it.
@@ -146,6 +150,13 @@ struct UsageReadDiagnostic {
 
     /// Whether the reading on screen is drawn dimmed.
     var dimsReading: Bool { state.reading == .dimmed }
+
+    /// Whether the owner completed Use Chrome Sign-In. Until then Refresh has nothing it may read.
+    var enrolled: Bool { sessionStatus.enrolled }
+
+    /// The button the popover offers. Before enrollment it is always Use Chrome Sign-In, whatever the last
+    /// read ended in, because that press is the only read allowed then.
+    var action: UsageAction? { sessionStatus.enrolled ? state.action : .useChromeSignIn }
 
     /// A warning that the reading on screen could not be saved for the next visit.
     var cacheWarning: String? {
@@ -193,12 +204,19 @@ struct UsageReadDiagnostic {
         let launch = session.launchStatus
         sessionStatus = launch
         signedInUntil = launch.signedInUntil
-        state = launch.enrolled ? .ready : .firstLaunch
+        // Another account's session was the last thing Chrome showed: the reading stays hidden after a relaunch.
+        hiddenForOtherAccount = launch.owner != nil && defaults.bool(forKey: Self.otherAccountKey)
+        if !launch.enrolled {
+            state = .firstLaunch
+        } else {
+            state = hiddenForOtherAccount ? .differentAccount : .ready
+        }
 
         removeLegacyState(files: legacyFiles)
         if launch.owner == nil {
-            // The reset rule: without a bound owner RabbitBar keeps no reading.
+            // The reset rule: without a bound owner RabbitBar keeps no reading and no memory of another account.
             cache.discard()
+            defaults.removeObject(forKey: Self.otherAccountKey)
         } else if var saved = cache.snapshot(), saved.account == launch.owner,
                   saved.organization.lowercased() == CodeRabbitSession.organization {
             saved.discardPanelsWithoutValidDates(asOf: now())
@@ -328,8 +346,11 @@ struct UsageReadDiagnostic {
     ///
     /// - Returns: The read.
     @discardableResult func useChromeSignIn() -> Task<Void, Never> {
-        if task != nil, runningTrigger != .signIn { cancelRead() }
-        return load(.signIn)
+        guard let running = task, runningTrigger != .signIn else { return load(.signIn) }
+        cancelRead()
+        // The dropped read ends at its next request. The pressed read starts once it has left the session, so
+        // the two never overlap there and the dropped one cannot overtake the session the press imports.
+        return load(.signIn, after: running)
     }
 
     /// Drops the running read: its result will change nothing.
@@ -343,7 +364,13 @@ struct UsageReadDiagnostic {
         checkAgainAfterRead = false
     }
 
-    @discardableResult private func load(_ trigger: ReadTrigger) -> Task<Void, Never> {
+    /// Starts a read, or returns the one already running.
+    ///
+    /// - Parameters:
+    ///   - trigger: Why the read starts.
+    ///   - predecessor: A read this one replaces. It is awaited first, so the session never runs two reads at once.
+    @discardableResult private func load(_ trigger: ReadTrigger,
+                                         after predecessor: Task<Void, Never>? = nil) -> Task<Void, Never> {
         // One read at a time: opening and refreshing during a read share it.
         if let task { return task }
         busy = true
@@ -351,6 +378,7 @@ struct UsageReadDiagnostic {
         runningTrigger = trigger
         let owner = generation
         let started = Task { [weak self, session] in
+            await predecessor?.value
             guard let self else { return }
             let requestID = UUID()
             let start = DispatchTime.now().uptimeNanoseconds
@@ -377,8 +405,9 @@ struct UsageReadDiagnostic {
                 self.onShowRequested?()
                 self.reopeningAfterSignIn = false
             }
-            // A look into Chrome that came due during this read still happens, unless this read found the session.
-            let again = self.checkAgainAfterRead && self.state != .ready
+            // A look into Chrome that came due during this read still happens once, unless this read settled the
+            // matter: it found the session, or it ended in a state that waits for the owner.
+            let again = self.checkAgainAfterRead && self.mayLookAgain
             self.checkAgainAfterRead = false
             if again { self.load(.waiting) }
         }
@@ -414,15 +443,25 @@ struct UsageReadDiagnostic {
     private func settle(_ next: UsageState) {
         state = next
         // Another account's session hides the reading until the owner's account is verified again.
-        if next == .differentAccount { hiddenForOtherAccount = true }
+        if next == .differentAccount {
+            hiddenForOtherAccount = true
+            defaults.set(true, forKey: Self.otherAccountKey)
+        }
         // A saved reading on screen is not the rate of this visit, and it carries no comparison.
         canRecordVisibleRate = false
         present()
         previousRate = nil
-        // The wait goes on while a sign-in is still missing or the network is in the way.
-        switch next {
-        case .noSignIn, .signInExpired, .offline, .unavailable: break
-        default: endWait()
+        // The wait looks for a missing sign-in. In any other state it ends, and the normal schedule goes on:
+        // a failing server or network is not asked again every 3 seconds.
+        if !next.awaitsSignIn { endWait() }
+    }
+
+    /// Whether one more look into Chrome may follow by itself: a sign-in is still missing, or the network was in
+    /// the way. A state that needs the owner (permission, another account, a changed format) gets none.
+    private var mayLookAgain: Bool {
+        switch state {
+        case .noSignIn, .signInExpired, .offline, .unavailable: return true
+        default: return false
         }
     }
 
@@ -441,6 +480,7 @@ struct UsageReadDiagnostic {
         record = snapshot
         verifiedThisRun = true
         hiddenForOtherAccount = false
+        defaults.removeObject(forKey: Self.otherAccountKey)
         retryAfter = nil
         canRecordVisibleRate = rate != nil
         state = .ready

@@ -344,4 +344,39 @@ final class CodeRabbitUsageTests: XCTestCase {
             }
         }
     }
+
+    // MARK: Found in review
+
+    func testDayCountsNearTheIntegerLimitsAreAFormatChangeAndNotACrash() throws {
+        // Arrange
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: try fixture("history_bounded")) as? [String: Any])
+        var result = try XCTUnwrap(root["result"] as? [String: Any])
+        var data = try XCTUnwrap(result["data"] as? [String: Any])
+        var days = try XCTUnwrap(data["days"] as? [[String: Any]])
+        days[0]["total_decisions"] = 9_223_372_036_854_775_807
+        days[0]["blocked_decisions"] = -1
+        data["days"] = days
+        result["data"] = data
+        root["result"] = result
+        let body = try JSONSerialization.data(withJSONObject: root)
+
+        // Act and Assert
+        XCTAssertThrowsError(try CodeRabbitUsage.reading(from: body, locale: enUS)) { error in
+            XCTAssertEqual(error as? CodeRabbitUsage.FormatError, CodeRabbitUsage.FormatError(rule: "day_total"))
+        }
+    }
+
+    func testAnOlderEventAndAnEarlierTransitionThatLackFieldsDoNotStopTheReading() throws {
+        // Arrange
+        let body = try fixture("history_older_records_incomplete")
+
+        // Act
+        let reading = try CodeRabbitUsage.reading(from: body, locale: enUS)
+
+        // Assert
+        XCTAssertEqual(reading.refill, .bounded(hourly: 10, used: 45, threshold: 50, percent: 90,
+                                                observed: instant("2026-11-28T09:51:12.345Z"),
+                                                observedText: "Nov 28, 2026 at 18:51"))
+        XCTAssertEqual(reading.activity.days.count, 8)
+    }
 }

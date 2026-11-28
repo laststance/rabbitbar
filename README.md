@@ -34,7 +34,7 @@ CodeRabbit ends a web session 72 hours after you signed in, and RabbitBar cannot
 
 When the session has ended, the popover shows your last reading dimmed, with its date, and **Sign In to CodeRabbit ↗**. The button opens the sign-in page in Google Chrome. After you signed in, RabbitBar finds the new session by itself: it looks every 3 seconds for two minutes, and after that whenever you open the popover and at each background refresh.
 
-To restart the 72 hours at a moment that suits you, sign out of CodeRabbit in Chrome and sign in again. RabbitBar picks up the new sign-in the same way.
+To restart the 72 hours at a moment that suits you, sign out of CodeRabbit in Chrome and sign in again. RabbitBar picks up the new sign-in the same way. A **Renew Sign-In…** menu item that does this for you is planned ([issue #5](https://github.com/laststance/rabbitbar/issues/5)).
 
 ## Read your usage
 

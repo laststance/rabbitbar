@@ -105,12 +105,24 @@ before="$(cd "$dir/RabbitBar.app" && find . -type f -exec shasum {} + | sort)"
 standin_pid=$!
 export FAKE_OPEN_LOG="$work/open-still.log"
 RABBITBAR_INSTALL_DIR="$dir" run_install
-[[ "$status" -ne 0 ]] || fail "STILL_RUNNING case exited 0"
+[[ "$status" -eq 1 ]] || fail "STILL_RUNNING case exited $status, expected 1"
 grep -q "(STILL_RUNNING)" "$work/err" || fail "stderr does not report STILL_RUNNING"
 [[ ! -s "$work/out" ]] || fail "STILL_RUNNING case printed on stdout"
 after="$(cd "$dir/RabbitBar.app" && find . -type f -exec shasum {} + | sort)"
 [[ "$before" == "$after" ]] || fail "the stand-in bundle was changed"
 kill -0 "$standin_pid" 2>/dev/null || fail "the stand-in is no longer running"
+
+# The same folder spelled in another letter case must still find the running copy. This only means something
+# on a volume that ignores case, which is where a differently typed path names the same folder.
+other_case="$(printf '%s' "$dir" | tr '[:lower:]' '[:upper:]')"
+if [[ "$other_case" != "$dir" && -d "$other_case/RabbitBar.app" ]]; then
+    echo "check: the running copy is found when the install folder is typed in another letter case" >&2
+    RABBITBAR_INSTALL_DIR="$other_case" run_install
+    [[ "$status" -eq 1 ]] || fail "other-case STILL_RUNNING case exited $status, expected 1"
+    grep -q "(STILL_RUNNING)" "$work/err" || fail "the running copy was missed through a differently cased path"
+    after="$(cd "$dir/RabbitBar.app" && find . -type f -exec shasum {} + | sort)"
+    [[ "$before" == "$after" ]] || fail "the stand-in bundle was changed through a differently cased path"
+fi
 kill -KILL "$standin_pid"
 wait "$standin_pid" 2>/dev/null || true
 standin_pid=""
@@ -122,7 +134,7 @@ make_standin_bundle "$dir"
 standin_pid=$!
 export FAKE_OPEN_LOG="$work/open-relaunch.log"
 RABBITBAR_INSTALL_DIR="$dir" run_install
-[[ "$status" -ne 0 ]] || fail "RELAUNCH_FAILED case exited 0"
+[[ "$status" -eq 1 ]] || fail "RELAUNCH_FAILED case exited $status, expected 1"
 grep -q "(RELAUNCH_FAILED)" "$work/err" || fail "stderr does not report RELAUNCH_FAILED"
 [[ "$(cat "$work/out")" == "$dir/RabbitBar.app" ]] || fail "RELAUNCH_FAILED case did not print the installed path"
 [[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/RabbitBar.app" ]] || fail "open was not called once with the installed path"
@@ -131,5 +143,15 @@ codesign --verify --strict "$dir/RabbitBar.app" || fail "the new build is not in
 state="$(ps -o stat= -p "$standin_pid" || true)"
 [[ -z "$state" || "$state" == Z* ]] || fail "the stand-in did not quit on SIGTERM"
 standin_pid=""
+
+echo "check: --open survives the lock re-exec and asks the new build to show its popover" >&2
+dir="$(mktemp -d "$work/open.XXXXXX")"
+export FAKE_OPEN_LOG="$work/open-flag.log"
+RABBITBAR_INSTALL_DIR="$dir" run_install --open
+# The fake open starts nothing, so the install ends with RELAUNCH_FAILED after the bundle is in place.
+[[ "$status" -eq 1 ]] || fail "--open case exited $status, expected 1 from RELAUNCH_FAILED"
+grep -q "(RELAUNCH_FAILED)" "$work/err" || fail "--open did not try to start the new build"
+[[ "$(cat "$work/out")" == "$dir/RabbitBar.app" ]] || fail "--open case did not print the installed path"
+[[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/RabbitBar.app --args --show" ]] || fail "open was not asked to show the popover"
 
 echo "installer contract: all checks passed" >&2

@@ -174,6 +174,9 @@ protocol HTTPTransport: Sendable {
 ///
 /// The read sequence is `session.getSession`, `session.getUser`, the account rules, then
 /// `rateLimit.reviewCapacityUserHistory`, and it stops at the first failure.
+///
+/// The sign-out behind Renew Sign-In is not part of this version (issue #5): the actor sends no request other than
+/// the three reads. Session numbering (rule 12) is already in place, so a sign-out can be added without a race.
 actor CodeRabbitSession: UsageSession {
     /// Preference key of the bound owner. Version 1.1.1 wrote the same key, so an upgrade keeps its owner.
     static let ownerKey = "confirmed-chrome-personal-owner"
@@ -273,7 +276,7 @@ actor CodeRabbitSession: UsageSession {
     /// The moving parts of one read: the session number it may write under, and when it has to end.
     private struct Pass {
         var number: Int
-        let deadline: Date
+        var deadline: Date
     }
 
     /// What a request sequence came to when it did not simply finish.
@@ -320,6 +323,11 @@ actor CodeRabbitSession: UsageSession {
             catch { return .unexpected(code: Self.code(of: error)) }
             if let stored {
                 switch await usage(with: stored, pass: &pass) {
+                case .finished(.differentAccount):
+                    // The stored session is valid but has another organization selected. Chrome may hold a session
+                    // that passes, so this read looks there too and keeps the stored copy unless one does.
+                    return await scan(interactive: false, waiting: trigger == .waiting, pass: &pass,
+                                      otherOrganization: stored.value)
                 case .finished(let outcome): return outcome
                 case .unauthorized:
                     // The server ended this session: delete it and look in Chrome once (session rules 2 and 4).
@@ -351,22 +359,39 @@ actor CodeRabbitSession: UsageSession {
     ///
     /// Every read of Chrome's store ends in one of three ways: a session passes, a valid session belongs to
     /// another account or organization, or nothing is usable.
-    private func scan(interactive: Bool, waiting: Bool, pass: inout Pass) async -> UsageOutcome {
+    ///
+    /// - Parameters:
+    ///   - interactive: Whether macOS may show its Keychain prompt.
+    ///   - waiting: Whether this is a check during the wait for a sign-in.
+    ///   - pass: The read this scan belongs to.
+    ///   - otherOrganization: The stored session's value, when this read already found it valid with another
+    ///     organization selected. It is not validated again, and it decides the outcome when nothing else passes.
+    private func scan(interactive: Bool, waiting: Bool, pass: inout Pass,
+                      otherOrganization: String? = nil) async -> UsageOutcome {
         let stamp = chrome.stamp()
         // Session rule 5: while waiting, a store Chrome has not written since the last look is not copied again.
-        if waiting, let stamp, stamp == idleStamp { return nothingUsable }
+        if waiting, let stamp, stamp == idleStamp {
+            return otherOrganization == nil ? nothingUsable : .differentAccount
+        }
         chrome.removeLeftoverCopies()
         let candidates: [SessionCredential]
         do { candidates = try chrome.sessions(interactive: interactive, now: now()) }
-        catch ChromeStoreError.permissionNeeded { return .permissionNeeded }
-        catch ChromeStoreError.unreadable(let code) { return .unexpected(code: code) }
-        catch { return .unexpected(code: Self.code(of: error)) }
-        // The owner got through Use Chrome Sign-In, so later reads may look in Chrome silently (session rule 11).
-        if interactive { enroll() }
+        catch {
+            // What the stored session already said stands when Chrome cannot be read.
+            if otherOrganization != nil { return .differentAccount }
+            if case ChromeStoreError.permissionNeeded = error { return .permissionNeeded }
+            return .unexpected(code: Self.code(of: error))
+        }
+        if interactive {
+            // The owner got through Use Chrome Sign-In, so later reads may look in Chrome silently (session rule 11).
+            enroll()
+            // The time the owner spent at the macOS prompt is not network time: the requests get their full limit.
+            pass.deadline = now().addingTimeInterval(Self.readLimit)
+        }
 
         var passing: [(credential: SessionCredential, user: CodeRabbitUsage.UserInfo)] = []
-        var sawAnotherAccount = false
-        var tried: Set<String> = []
+        var sawAnotherAccount = otherOrganization != nil
+        var tried: Set<String> = otherOrganization.map { [$0] } ?? []
         for candidate in candidates {
             // Each session is validated at most once per scan, and a rejected one not again during a wait.
             guard !rejected.contains(candidate.value), tried.insert(candidate.value).inserted else { continue }

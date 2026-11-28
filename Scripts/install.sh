@@ -63,8 +63,9 @@ if (( ! locked )); then
 fi
 
 dest="$dest_dir/RabbitBar.app"
-# The physical path is what the kernel reports for a running executable.
-dest_exe="$(cd -P "$dest_dir" && pwd -P)/RabbitBar.app/Contents/MacOS/RabbitBar"
+# The path as the disk has it, symlinks resolved and in the stored letter case, is what a running executable
+# reports. Both sides of the comparison in pids_in_dest go through realpath for that reason.
+dest_exe="$(realpath "$dest_dir")/RabbitBar.app/Contents/MacOS/RabbitBar"
 
 # Prints the pids of RabbitBar processes whose executable is exactly $dest_exe.
 pids_in_dest() {

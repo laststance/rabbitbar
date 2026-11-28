@@ -209,7 +209,17 @@ struct UsageCache {
 
     /// Removes what 1.1.1's App Window source saved: its record, grant and boot keys, receipt, markers and
     /// semaphore. `UsageModel` calls it once, on the first launch after the upgrade.
-    func discardAppWindowRecord() { discard(.appWindow) }
+    func discardAppWindowRecord() {
+        let names = Names.appWindow
+        withdraw(offlineGrant(for: names))
+        defaults.removeObject(forKey: names.cacheKey)
+        defaults.removeObject(forKey: names.grantKey)
+        defaults.removeObject(forKey: names.bootKey)
+        _ = defaults.synchronize()
+        // Nothing reads these names any more, so their markers go too, and a failed write leaves none behind.
+        try? removeIfPresent(marker(for: names))
+        try? removeIfPresent(fallbackMarker(for: names))
+    }
 
     /// A discard must revoke the old record even when the preference domain refuses its removal.
     private func discard(_ names: Names) {

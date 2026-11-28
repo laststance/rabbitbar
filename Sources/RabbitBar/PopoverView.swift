@@ -48,8 +48,9 @@ struct PopoverView: View {
                 }
                 Spacer()
                 Menu {
-                    if let until = model.signedInUntil {
-                        // Information only: the sign-in ends at the cookie's expiry.
+                    if let until = model.signedInUntil, until > Date() {
+                        // Information only: the sign-in ends at the cookie's expiry. A time already past would
+                        // read as the same weekday next week, so it is not shown.
                         Text("Signed in until \(Self.signedInUntilText(until))")
                         Divider()
                     }
@@ -83,7 +84,7 @@ struct PopoverView: View {
                 EmptyView()
             } else {
                 // A sentence or button above the panels is set apart from them.
-                if hasStatePanel, model.showsReading || model.busy { Divider() }
+                if hasStatePanel, model.showsReading || (model.busy && !model.readingSignIn) { Divider() }
                 if model.showsReading {
                     VStack(alignment: .leading, spacing: 0) {
                         ratePanel
@@ -101,10 +102,11 @@ struct PopoverView: View {
                     // A reading that can no longer be refreshed without the owner is drawn dimmed.
                     .opacity(model.dimsReading ? 0.45 : 1)
                     .accessibilityHint(model.dimsReading ? "Last saved reading" : "")
-                } else if model.busy {
+                } else if model.busy, !model.readingSignIn {
+                    // The read that Use Chrome Sign-In started already reports its progress under that button.
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(model.readingSignIn ? "Reading your sign-in from Chrome…" : "Reading Personal Usage…")
+                        Text("Reading Personal Usage…")
                     }
                     .font(.callout).padding(.horizontal, 17).padding(.vertical, 12)
                 }
@@ -120,7 +122,7 @@ struct PopoverView: View {
 
     /// Whether anything is drawn above the panels: a sentence, a notice, a save warning or a button.
     private var hasStatePanel: Bool {
-        !model.message.isEmpty || !model.notice.isEmpty || model.cacheWarning != nil || model.state.action != nil
+        !model.message.isEmpty || !model.notice.isEmpty || model.cacheWarning != nil || model.action != nil
     }
 
     /// The sentence of the current state, what the owner just tried, a save warning, and the state's one button.
@@ -155,7 +157,7 @@ struct PopoverView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 17).padding(.top, 8)
         }
-        if let action = model.state.action {
+        if let action = model.action {
             VStack(alignment: .leading, spacing: 6) {
                 switch action {
                 case .useChromeSignIn:
@@ -280,7 +282,7 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 // The different-account state already offers the same page as its button.
-                if model.state.action != .openCodeRabbit {
+                if model.action != .openCodeRabbit {
                     Button {
                         model.openDashboard()
                     } label: {
@@ -294,7 +296,8 @@ struct PopoverView: View {
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
-                .disabled(model.busy)
+                // Before the owner pressed Use Chrome Sign-In there is nothing a refresh may read.
+                .disabled(model.busy || !model.enrolled)
             }
             .buttonStyle(.link).font(.system(size: 12))
             VStack(alignment: .leading, spacing: 2) {
