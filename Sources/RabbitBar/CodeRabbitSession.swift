@@ -114,9 +114,6 @@ protocol ChromeSessionStore: Sendable {
 enum VaultError: Error, Equatable {
     /// macOS would have to ask before releasing the item, which a background read never allows.
     case locked
-    /// The login keychain itself is locked right now. It unlocks when the owner unlocks the Mac, so the next read
-    /// can succeed without anyone pressing anything.
-    case unavailable
     /// Any other Keychain failure. `code` is `keychain:`, the operation (`read`, `add` or `delete`) and the
     /// macOS status number, which together say where it failed without any text from the system.
     case failed(code: String)
@@ -595,8 +592,7 @@ actor CodeRabbitSession: UsageSession {
     /// A log-safe name for an error: its seam's own code, or the error domain and number. Never its description.
     private static func code(of error: Error) -> String {
         switch error {
-        case VaultError.locked: return "keychain:permission"
-        case VaultError.unavailable: return "keychain:locked"
+        case VaultError.locked: return "keychain:locked"
         case VaultError.failed(let code): return code
         case ChromeStoreError.unreadable(let code): return code
         case ChromeStoreError.permissionNeeded: return "chrome:permission"
@@ -692,32 +688,6 @@ private struct EmptyChromeStore: ChromeSessionStore {
     func removeLeftoverCopies() {}
 }
 
-/// Tells a locked login keychain apart from a missing permission.
-///
-/// A read that forbids prompts fails with the same status in both cases. A locked keychain unlocks when the owner
-/// unlocks the Mac, so it must not put the app into the permission-needed state, which waits for a button. The two
-/// real stores ask here before they report a missing permission.
-private enum LoginKeychain {
-    /// Whether the default keychain is locked right now. `false` when its status cannot be read.
-    static var isLocked: Bool { (KeychainStatus.self as KeychainStatusReading.Type).isDefaultKeychainLocked() }
-}
-
-/// The requirement ``LoginKeychain`` calls through. It exists so that the one status call macOS offers, which is
-/// deprecated together with the rest of the file-based keychain API, is not named at the call site.
-private protocol KeychainStatusReading {
-    static func isDefaultKeychainLocked() -> Bool
-}
-
-private enum KeychainStatus: KeychainStatusReading {
-    /// Reads the lock bit of the default keychain's status.
-    @available(macOS, deprecated: 10.10, message: "SecKeychainGetStatus has no replacement for the login keychain")
-    static func isDefaultKeychainLocked() -> Bool {
-        var status = SecKeychainStatus()
-        guard SecKeychainGetStatus(nil, &status) == errSecSuccess else { return false }
-        return status & kSecUnlockStateStatus == 0
-    }
-}
-
 /// RabbitBar's own Keychain item: a generic password in the login keychain, service `io.laststance.RabbitBar`,
 /// account `cr-session`, holding the session id and its expiry.
 ///
@@ -757,8 +727,7 @@ private struct KeychainSessionVault: SessionVault {
         case errSecItemNotFound:
             return nil
         case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
-            // macOS gives the same status for a locked keychain and for an item that would need a prompt.
-            throw LoginKeychain.isLocked ? VaultError.unavailable : VaultError.locked
+            throw VaultError.locked
         default:
             throw VaultError.failed(code: "keychain:read:\(status)")
         }
@@ -815,8 +784,6 @@ struct ChromeCookieStore: ChromeSessionStore {
                     .filter { $0.name == CodeRabbitUsage.sessionCookieName && !$0.value.isEmpty }
                     .map { SessionCredential(value: $0.value, expires: $0.expires) }
             } catch BrowserCookieError.accessDenied {
-                // A locked keychain refuses the key too, and that passes by itself; a missing permission does not.
-                if LoginKeychain.isLocked { throw ChromeStoreError.unreadable(code: "keychain:locked") }
                 throw ChromeStoreError.permissionNeeded
             } catch BrowserCookieError.notFound {
                 continue

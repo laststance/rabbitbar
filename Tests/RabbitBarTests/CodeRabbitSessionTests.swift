@@ -1732,7 +1732,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         XCTAssertNil(forwarded)
     }
 
-    // MARK: A session the server rejects at the usage query, and a locked keychain
+    // MARK: A session the server rejects at the usage query
 
     // Value: protects=a session rejected at the usage query, after its identity passed, is forgotten and the read
     //   ends as sign-in expired; fails_when=forget is skipped or the outcome ignores the freshly bound owner;
@@ -1795,30 +1795,5 @@ final class CodeRabbitSessionTests: XCTestCase {
             "cr-session=sess_fake_stored", "cr-session=sess_fake_stored", "cr-session=sess_fake_stored",
             "cr-session=sess_fake_newer", "cr-session=sess_fake_newer", "cr-session=sess_fake_newer"
         ])
-    }
-
-    // Value: protects=a login keychain that is only locked is a passing failure, not a missing permission, so
-    //   background reads go on; fails_when=VaultError.unavailable is reported as permission needed;
-    //   why_new=the vault tests script a missing permission and a failed read only; seam=none;
-    //   no_claim=how the real Keychain reports a locked keychain (scripted vault)
-    func testALockedKeychainIsAPassingFailureAndNotAMissingPermission() async throws {
-        // Arrange
-        let defaults = isolatedDefaults()
-        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
-        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
-        let clock = TestClock(start)
-        let transport = ScriptedTransport(clock: clock)
-        let chrome = ScriptedChromeStore()
-        let session = makeSession(defaults: defaults, vault: ScriptedVault(loadError: .unavailable), chrome: chrome,
-                                  transport: transport, clock: clock)
-
-        // Act
-        let result = await session.read(.scheduled)
-
-        // Assert
-        XCTAssertEqual(result.outcome, .unexpected(code: "keychain:locked"))
-        XCTAssertTrue(result.status.enrolled)
-        XCTAssertEqual(chrome.interactiveFlags, [])
-        XCTAssertEqual(transport.requests, [])
     }
 }
