@@ -311,6 +311,31 @@ private final class ControlledLoginItem: LoginItemService {
         XCTAssertTrue(model.needsChromeTab)
     }
 
+    func testAnOlderFailedOpenKeepsTheSignInInstructionsThatANewerRefreshShowed() async throws {
+        // Arrange an Open that is still waiting on Chrome when a newer Refresh finds the user signed out.
+        let chrome = ControlledDashboard()
+        var pendingOpen: CheckedContinuation<DashboardOpen, Never>?
+        chrome.open = { _ in await withCheckedContinuation { pendingOpen = $0 } }
+        let model = makeModel(source: source, chromeSource: chrome, defaults: defaults)
+        let open = model.openDashboard()
+        try await waitUntil { pendingOpen != nil }
+        let refresh = model.refresh()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(returning: PageResult(
+            state: "signin", account: nil, organization: nil, rate: nil, activity: nil,
+            message: "Sign in to CodeRabbit in Chrome."))
+        await refresh.value
+        XCTAssertTrue(model.needsSignIn)
+
+        // Act
+        try XCTUnwrap(pendingOpen).resume(returning: .failed("Chrome could not open the dashboard."))
+        await open.value
+
+        // Assert
+        XCTAssertEqual(model.status, "Sign in to CodeRabbit in Chrome.")
+        XCTAssertTrue(model.needsSignIn)
+    }
+
     func testFailedOpenPreservesTheVerifiedReadingAndShowsTheBrowserRecovery() async throws {
         // Arrange
         let chrome = ControlledDashboard()
@@ -848,6 +873,30 @@ private final class ControlledLoginItem: LoginItemService {
         XCTAssertEqual(source.requests.map { $0.0 }, [.read, .check])
         XCTAssertEqual(model.rate?.hourly, 12)
         XCTAssertFalse(model.needsSignIn)
+        XCTAssertEqual(model.status, "")
+    }
+
+    func testSignInDuringARefreshThatFailsOfflineStillGetsOneFreshCheck() async throws {
+        // Arrange a verified earlier reading, then a refresh that is pending when sign-in completes.
+        let model = makeModel(source: source, defaults: defaults)
+        let first = model.refresh()
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(returning: reading(10))
+        await first.value
+        let refresh = model.refresh()
+        try await waitUntil { self.source.reads.count == 1 }
+
+        // Act
+        source.onDashboardReady?()
+        source.reads.removeFirst().resume(throwing: DashboardError.transport("The network connection was lost."))
+        await refresh.value
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(returning: reading(12))
+        try await waitUntil { !model.busy }
+
+        // Assert
+        XCTAssertEqual(source.requests.map { $0.0 }, [.read, .read, .check])
+        XCTAssertEqual(model.rate?.hourly, 12)
         XCTAssertEqual(model.status, "")
     }
 

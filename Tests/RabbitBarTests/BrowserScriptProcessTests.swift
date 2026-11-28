@@ -123,7 +123,7 @@ final class BrowserScriptProcessTests: XCTestCase {
     }
 
     func testTimeoutKillsAndReapsTheStartedHelper() async throws {
-        // Arrange a helper that records its PID, then outlives the deadline.
+        // Arrange a helper that records its PID, then outlives a deadline long enough for any queued launch to start.
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -134,7 +134,7 @@ final class BrowserScriptProcessTests: XCTestCase {
             // exec keeps sleep in the same process as the shell that wrote its PID.
             _ = try await BrowserScriptProcess.run(executable: URL(fileURLWithPath: "/bin/sh"),
                                                     arguments: ["-c", #"printf %s "$$" > "$1"; exec /bin/sleep 30"#,
-                                                                "fixture", pidFile.path], timeout: 0.5)
+                                                                "fixture", pidFile.path], timeout: 3)
             XCTFail("An unresponsive helper must stop the pending refresh")
         } catch BrowserScriptProcess.Failure.timedOut { }
 

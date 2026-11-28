@@ -136,6 +136,8 @@ struct UsageReadDiagnostic {
     private var verifiedThisRun = false
     private var canRecordVisibleRate = false
     private var signInCompletedDuringRead = false
+    // Counts verified readings, so a finished read can tell whether it verified the session itself.
+    private var verifiedReadCount = 0
     private var boundChromeTab: Int?
     private var latestOpen: UUID?
     private var verifiedChromeReadRevision = 0
@@ -265,6 +267,7 @@ struct UsageReadDiagnostic {
         let started = Task { [weak self, source] in
             guard let self else { return }
             let requestID = UUID()
+            let verifiedBefore = self.verifiedReadCount
             let start = DispatchTime.now().uptimeNanoseconds
             var outcome = UsageReadDiagnostic.Outcome.superseded
             // Discarded generations still performed a read. Coalesced callers never create another event.
@@ -282,7 +285,8 @@ struct UsageReadDiagnostic {
             let reopened = chromeVisit.map { $0 != self.visitID } ?? false
             var recheckVisit = reopened
             defer {
-                let retry = recheckVisit || (self.signInCompletedDuringRead && !self.verifiedThisRun)
+                // A sign-in during this read needs one check unless this read itself verified the session.
+                let retry = recheckVisit || (self.signInCompletedDuringRead && self.verifiedReadCount == verifiedBefore)
                 self.signInCompletedDuringRead = false
                 self.busy = false
                 self.task = nil
@@ -470,6 +474,7 @@ struct UsageReadDiagnostic {
                                   tabID: document?.tabID, documentTimeOrigin: document?.timeOrigin)
         record = snapshot
         verifiedThisRun = true
+        verifiedReadCount += 1
         canRecordVisibleRate = validRate != nil
         needsSignIn = false
         needsChromeTab = false
@@ -551,6 +556,8 @@ struct UsageReadDiagnostic {
     }
 
     private func forgetIdentity() {
+        // An Open started for the revoked identity can no longer replace the recovery instructions.
+        verifiedChromeReadRevision += 1
         clearPresentation()
         needsSignIn = false
         needsChromeTab = false
