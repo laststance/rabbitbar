@@ -44,11 +44,28 @@ struct ActivityReading: Codable, Equatable {
             // Compare ISO calendar labels without reinterpreting them in the Mac's timezone.
             guard day.date.count == 10, day.date > last,
                   day.date.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil,
+                  Self.isCalendarDate(day.date),
                   [day.within, day.limited, day.credits].allSatisfy({ (0...100_000_000).contains($0) })
             else { return false }
             last = day.date
         }
         return true
+    }
+
+    /// Rejects labels such as `2026-02-30` that match the ISO shape but name no Gregorian day.
+    ///
+    /// The page reader applies the same rule. This check protects saved panels restored by the native app.
+    ///
+    /// @param label - A `YYYY-MM-DD` label whose shape the caller has already checked.
+    /// @returns Whether the label names a real day. Leap days such as `2024-02-29` remain valid.
+    private static func isCalendarDate(_ label: String) -> Bool {
+        let parts = label.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        // UTC keeps the check independent of the Mac's timezone and daylight-saving transitions.
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        let components = DateComponents(calendar: calendar, year: parts[0], month: parts[1], day: parts[2])
+        return components.isValidDate
     }
 }
 

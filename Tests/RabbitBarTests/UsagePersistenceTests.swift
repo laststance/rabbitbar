@@ -413,6 +413,21 @@ private final class RevocationPreferences: UserDefaults {
             let saved = try JSONDecoder().decode(SavedUsage.self, from: savedBytes)
             XCTAssertEqual(saved.previousVisitRate, 12)
             try UsageCache(defaults: defaults, failureDirectory: markers, bootSessionID: priorBoot).save(saved, for: .app)
+            // A real restart also drops the kernel grant. Keep the receipt and preferences, as the restart test does.
+            let keys = [UsageBrowser.app.cacheKey, UsageBrowser.app.cacheKey + "-offline-grant-v1",
+                        UsageBrowser.app.cacheKey + "-boot-session-v1"]
+            let persisted = keys.map { defaults.object(forKey: $0) }
+            let receipt = markers.appendingPathComponent("app-offline-receipt")
+            let receiptBytes = try Data(contentsOf: receipt)
+            UsageCache(defaults: defaults, failureDirectory: markers).discard(.app)
+            for (key, value) in zip(keys, persisted) { defaults.set(value, forKey: key) }
+            XCTAssertTrue(defaults.synchronize())
+            try receiptBytes.write(to: receipt)
+            // This boot may use the former visit as a comparison, but it cannot restore the panels.
+            let restarted = UsageCache(defaults: defaults, failureDirectory: markers).snapshot(for: .app)
+            XCTAssertEqual(restarted?.previousVisitRate, 12)
+            XCTAssertNil(restarted?.rate)
+            XCTAssertNil(restarted?.activity)
         }
         let plist = preferences.appendingPathComponent("before.plist")
         XCTAssertTrue(files.fileExists(atPath: plist.path), "The fixture needs the physical preference snapshot before the fault.")

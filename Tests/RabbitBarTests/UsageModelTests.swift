@@ -365,12 +365,9 @@ private final class ControlledLoginItem: LoginItemService {
         XCTAssertNil(second.rate)
         XCTAssertNil(second.activityRetrieved)
 
-        // Arrange a cold start after expiry, a damaged record, and a valid-looking record from another organization.
+        // Arrange a cold start after expiry and a damaged record.
         XCTAssertNil(store.data(forKey: UsageBrowser.app.cacheKey))
-        let foreign = SavedUsage(account: "fixture-A", organization: "other-organization", rate: reading(10).rate,
-                                 rateRetrieved: observed, activity: reading(10).activity, activityRetrieved: observed,
-                                 previousVisitRate: nil)
-        for invalidData: Data? in [nil, Data("invalid-json".utf8), try JSONEncoder().encode(foreign)] {
+        for invalidData: Data? in [nil, Data("invalid-json".utf8)] {
             store.set(invalidData, forKey: UsageBrowser.app.cacheKey)
             let relaunch = makeModel(source: source, defaults: store, cacheFailureDirectory: markers)
 
@@ -387,6 +384,34 @@ private final class ControlledLoginItem: LoginItemService {
             XCTAssertNil(relaunch.rateRetrieved)
             XCTAssertEqual(relaunch.status, "Unable to reach dashboard")
         }
+    }
+
+    func testAnOfflineRelaunchRefusesARestorableSnapshotFromAnotherOrganization() async throws {
+        // Arrange a committed snapshot whose panels the cache itself would restore.
+        let store = defaults
+        let markers = testCacheDirectory(for: store)
+        let observed = Date()
+        let foreign = SavedUsage(account: "fixture-A", organization: "other-organization", rate: reading(10).rate,
+                                 rateRetrieved: observed, activity: reading(10).activity, activityRetrieved: observed,
+                                 previousVisitRate: nil)
+        let cache = UsageCache(defaults: store, failureDirectory: markers)
+        try cache.save(foreign, for: .app)
+        XCTAssertEqual(cache.snapshot(for: .app)?.rate?.hourly, 10)
+        XCTAssertNotNil(cache.snapshot(for: .app)?.activity)
+        let relaunch = makeModel(source: source, defaults: store, cacheFailureDirectory: markers)
+
+        // Act
+        let pending = relaunch.refresh()
+        try await waitUntil { self.source.reads.count == 1 }
+        source.reads.removeFirst().resume(throwing: DashboardError.transport("Unable to reach dashboard"))
+        await pending.value
+
+        // Assert
+        XCTAssertNil(relaunch.account)
+        XCTAssertNil(relaunch.organization)
+        XCTAssertNil(relaunch.rate)
+        XCTAssertNil(relaunch.activity)
+        XCTAssertEqual(relaunch.status, "Unable to reach dashboard")
     }
 
     func testUnreadableChartKeepsVerifiedRefillRateAndDoesNotInventChartDate() async throws {
@@ -524,9 +549,19 @@ private final class ControlledLoginItem: LoginItemService {
                                   rate: sample.rate, rateRetrieved: old, activity: sample.activity,
                                   activityRetrieved: old, previousVisitRate: 7,
                                   tabID: savedTab, documentTimeOrigin: savedTab == nil ? nil : 1_699_999_999_000.25)
-            store.set(try JSONEncoder().encode(saved), forKey: UsageBrowser.chrome.cacheKey)
+            let markers = testCacheDirectory(for: store)
+            if let savedTab {
+                // Commit the different-tab record so the cache keeps its tab and dates; only the tab ID differs.
+                let cache = UsageCache(defaults: store, failureDirectory: markers)
+                try cache.save(saved, for: .chrome)
+                XCTAssertEqual(cache.snapshot(for: .chrome)?.tabID, savedTab)
+                XCTAssertEqual(cache.snapshot(for: .chrome)?.rateRetrieved, old)
+            } else {
+                store.set(try JSONEncoder().encode(saved), forKey: UsageBrowser.chrome.cacheKey)
+            }
             let chrome = ControlledDashboard()
-            let model = makeModel(source: source, chromeSource: chrome, defaults: store, now: { now })
+            let model = makeModel(source: source, chromeSource: chrome, defaults: store, now: { now },
+                                  cacheFailureDirectory: markers)
 
             // Act
             model.willOpen()

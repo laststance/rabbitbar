@@ -79,6 +79,15 @@ function openDashboard(chrome, windows, pinned, expectedOwner, readerPath) {
     } else {
         let scopeScript;
         let verifiedDocument;
+        let restoreID = null;
+        // A rejected Open returns the window to the tab the user had selected before RabbitBar changed it.
+        const decline = () => {
+            if (restoreID !== null && restoreID !== bound?.id) {
+                const previous = window.tabs.id().findIndex(value => chromeTabID(value) === restoreID);
+                if (previous >= 0) window.activeTabIndex = previous + 1;
+            }
+            return notice("chooseTab", chooseMessage);
+        };
         if (bound) {
             const url = bound.tab.url();
             if (!canFocus(url)) return notice("chooseTab", chooseMessage);
@@ -99,23 +108,23 @@ function openDashboard(chrome, windows, pinned, expectedOwner, readerPath) {
             // Tabs may be reordered while the page confirms its owner. Resolve the chosen ID immediately before selection.
             const index = window.tabs.id().findIndex(value => chromeTabID(value) === bound.id);
             if (index < 0) return notice("chooseTab", chooseMessage);
+            // Read the index rather than activeTab so restoring adds no extra inspection of the tab itself.
+            restoreID = chromeTabID(window.tabs.id()[window.activeTabIndex() - 1]);
             window.activeTabIndex = index + 1;
         }
         const activeID = chromeTabID(window.activeTab.id());
         const target = bound || matches.find(item => item.id === activeID);
         // Chrome can change activeTab between Apple Events. Inspect only the chosen ID, then confirm it still has focus.
         const selected = target?.id === activeID ? boundTab([window], target.id) : null;
-        if (!selected) return notice("chooseTab", chooseMessage);
+        if (!selected) return decline();
         const finalURL = selected.tab.url();
-        if (!canFocus(finalURL)) return notice("chooseTab", chooseMessage);
+        if (!canFocus(finalURL)) return decline();
         // The same tab can finish another navigation or switch owners between selection and foregrounding.
         if (expectedOwner && (scopeScript || personalURLs.includes(finalURL))) {
             if (!scopeScript || !personalURLs.includes(finalURL) ||
-                selected.tab.execute({ javascript: scopeScript }) !== verifiedDocument) return notice("chooseTab", chooseMessage);
+                selected.tab.execute({ javascript: scopeScript }) !== verifiedDocument) return decline();
         }
-        if (chromeTabID(window.activeTab.id()) !== selected.id) {
-            return notice("chooseTab", chooseMessage);
-        }
+        if (chromeTabID(window.activeTab.id()) !== selected.id) return decline();
     }
     window.index = 1;
     chrome.activate();

@@ -10,7 +10,16 @@ import XCTest
     var requestedURLs: [URL] = []
     var onLoad: (() -> Void)?
     var documentSample: PageResult?
+    var holdsScopeReplies = false
+    private var heldScopeReply: (@MainActor @Sendable (Any?, Error?) -> Void)?
     override var url: URL? { currentURL }
+
+    /// Delivers a held scope-only reply, modelling a visible account check that finishes after other work.
+    func releaseScopeReply(with sample: PageResult) {
+        let reply = heldScopeReply
+        heldScopeReply = nil
+        reply?(String(decoding: try! JSONEncoder().encode(sample), as: UTF8.self), nil)
+    }
 
     override func load(_ request: URLRequest) -> WKNavigation? {
         if let url = request.url { requestedURLs.append(url) }
@@ -21,6 +30,10 @@ import XCTest
     override func __callAsyncJavaScript(_ functionBody: String, arguments: [String: Any]?,
                                         inFrame frame: WKFrameInfo?, in contentWorld: WKContentWorld,
                                         completionHandler: (@MainActor @Sendable (Any?, Error?) -> Void)?) {
+        if holdsScopeReplies, arguments?["scopeOnly"] as? Bool == true {
+            heldScopeReply = completionHandler
+            return
+        }
         guard let sample = documentSample, arguments?["scopeOnly"] != nil else {
             super.__callAsyncJavaScript(functionBody, arguments: arguments, inFrame: frame,
                                         in: contentWorld, completionHandler: completionHandler)
@@ -634,5 +647,105 @@ import XCTest
         session.observeVisibleResponse(response(503, at: dashboard), isMainFrame: false)
         session.prepareExistingWindowForOpen()
         XCTAssertEqual(web.requestedURLs, [dashboard])
+    }
+
+    func testNavigatingTheVisibleDashboardToABlankPageRevokesItsOfflineData() async throws {
+        // Arrange
+        let suite = "DashboardSessionTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let markers = testCacheDirectory(for: defaults)
+        let hidden = scriptedReader(reading(rate: rate))
+        let source = session(for: hidden)
+        let visible = scriptedReader(reading(rate: rate))
+        source.attachVisibleSource(visible)
+        let model = UsageModel(source: source, defaults: defaults, cacheFailureDirectory: markers)
+        await model.refresh().value
+        XCTAssertEqual(model.rate?.hourly, 10)
+
+        // Act
+        visible.currentURL = try XCTUnwrap(URL(string: "about:blank"))
+        source.webView(visible, didFinish: nil)
+        hidden.onLoad = { [weak hidden, weak source] in
+            if let hidden { source?.webView(hidden, didFailProvisionalNavigation: nil, withError: URLError(.notConnectedToInternet)) }
+        }
+        await model.refresh().value
+
+        // Assert
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.activity)
+        XCTAssertNil(UsageCache(defaults: defaults, failureDirectory: markers).snapshot(for: .app))
+        let blocked = try await source.read(.check, tabID: nil)
+        XCTAssertEqual(blocked.state, "scope")
+    }
+
+    func testAHiddenReadCannotPublishTheFormerAccountWhileTheVisibleAccountCheckIsPending() async throws {
+        let day = UsageDay(date: "2026-11-27", within: 3, limited: 2, credits: 0)
+        let chart = ActivityReading(period: "Nov 27", timezone: "Asia/Tokyo", days: [day])
+        let former = reading(rate: rate, activity: chart)
+        let next = PageResult(state: "ready", account: "next-owner", organization: "laststance",
+                              rate: nil, activity: nil, message: nil)
+        for accountChanged in [true, false] {
+            // Arrange a complete hidden sample for the confirmed account while the visible check is still running.
+            let hidden = scriptedReader(former)
+            let visible = scriptedReader(former)
+            visible.holdsScopeReplies = true
+            var polls = 0
+            let session = DashboardSession(newWebView: { _ in hidden }, sleep: { duration in
+                if duration == .seconds(30) { try await Task.sleep(for: .seconds(4)); return }
+                polls += 1
+                // The visible check finishes only after the hidden sample was already taken.
+                if polls == 1 { visible.releaseScopeReply(with: accountChanged ? next : former) }
+                await Task.yield()
+            })
+            session.attachVisibleSource(visible)
+            session.receiveVisibleScope(former, newerSignalPending: false)
+            reportNavigation(in: hidden, to: session)
+            session.scheduleVisibleProbe()
+
+            // Act
+            let result = await Task { try await session.read(.read, tabID: nil) }.result
+
+            // Assert
+            if accountChanged {
+                guard case .failure(is CancellationError) = result else {
+                    return XCTFail("The former account's figures must not be published after the account changed")
+                }
+            } else {
+                let unchanged = try result.get()
+                XCTAssertEqual(unchanged.account, "app-owner")
+                XCTAssertEqual(unchanged.rate?.hourly, 10)
+            }
+            XCTAssertGreaterThan(polls, 0)
+        }
+    }
+
+    func testOpenStillRetriesAFailedProviderPopupWhoseReplacementWasCancelledBeforeCommitting() throws {
+        // Arrange
+        _ = NSApplication.shared
+        let source = scriptedReader(reading(rate: rate))
+        let session = DashboardSession(newWebView: { _ in source })
+        let main = session.windowForOpen(among: [])
+        let popup = RecordingPopupWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: true)
+        let page = scriptedReader(reading(rate: rate))
+        let provider = try XCTUnwrap(URL(string: "https://github.com/login/oauth/authorize"))
+        page.currentURL = provider
+        popup.contentView = page
+        let first = try XCTUnwrap(page.loadHTMLString("<p>First sign-in</p>", baseURL: nil))
+        session.webView(page, didStartProvisionalNavigation: first)
+        session.decideResponse(in: page, response: response(503, at: provider), isMainFrame: true) { _ in }
+        let replacement = try XCTUnwrap(page.loadHTMLString("<p>Retried sign-in</p>", baseURL: nil))
+        session.webView(page, didStartProvisionalNavigation: replacement)
+        // While the replacement may still recover the popup, Open leaves the dashboard alone.
+        XCTAssertTrue(session.windowForOpen(among: [popup]) === main)
+        XCTAssertEqual(source.requestedURLs, [dashboard])
+
+        // Act
+        session.webView(page, didFailProvisionalNavigation: replacement, withError: URLError(.cancelled))
+        let opened = session.windowForOpen(among: [popup])
+
+        // Assert
+        XCTAssertTrue(opened === main)
+        XCTAssertEqual(source.requestedURLs, [dashboard, dashboard])
     }
 }

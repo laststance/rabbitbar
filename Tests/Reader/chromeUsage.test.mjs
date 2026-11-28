@@ -73,7 +73,9 @@ function browser(profiles, modes = []) {
                             }
                             sampled = true;
                             // Keep returning the last rendered state when hydration stops advancing.
-                            const reading = readings[Math.min(readingIndex++, readings.length - 1)];
+                            const { dropIdentity, ...reading } = readings[Math.min(readingIndex++, readings.length - 1)];
+                            // A reading can model a page whose owner disappeared while a figure stayed rendered.
+                            if (dropIdentity) return { ...reading, account: "", organization: "" };
                             return { ...reading, account: sampleAccount, organization: sampleOrganization };
                         },
                     });
@@ -113,6 +115,7 @@ function browser(profiles, modes = []) {
                 assert.equal(mode, "normal", "never inspect an incognito window's active tab");
                 return tabs[selected];
             },
+            get activeTabIndex() { return () => selected + 1; },
             set activeTabIndex(next) { selected = next - 1; events.push("select " + tabs[selected].id()); },
             set index(index) { events.push("front " + windowIndex + " " + index); },
         };
@@ -231,7 +234,7 @@ test("a tab ID larger than the safe integer range cannot be published or silentl
     assert.deepEqual(chrome.events, []);
 });
 
-test("a restored Open withholds focus if the selected document or account changes during selection", () => {
+test("a restored Open withholds focus and keeps the user's tab if the selected document or account changes during selection", () => {
     for (const [nextOwner, sameDocument] of [["fixture-7", false], ["changed-owner", true]]) {
         // Arrange a confirmed dashboard behind another tab. Only the selected document is inspected.
         const chrome = browser([[{ id: 9 }], [{ id: 6, url: other }, { id: 7, replaceAfterSample: nextOwner, sameDocument }]]);
@@ -244,6 +247,9 @@ test("a restored Open withholds focus if the selected document or account change
         assert.deepEqual([...new Set(chrome.scriptExecutions)], [7]);
         assert.deepEqual(chrome.panelReads, []);
         assert.equal(chrome.events.some(event => event === "activate" || event.startsWith("front ")), false);
+        // The rejected Open hands the background window back to the tab that was active before it.
+        assert.deepEqual(chrome.events.filter(event => event.startsWith("select ")), ["select 7", "select 6"]);
+        assert.equal(chrome.windows[1].activeTab.id(), 6);
     }
 });
 
@@ -699,7 +705,7 @@ test("Chrome publishes the verified refill rate that appears just before its fin
     assert.equal(result.tabID, 11);
 });
 
-test("Chrome withholds an earlier partial when the dashboard loses its identity at the deadline", () => {
+test("Chrome withholds an earlier partial when the dashboard returns to loading at the deadline", () => {
     // Arrange: the previously identified page no longer yields personal data on the terminal poll.
     const loading = { state: "loading", rate: null, activity: null };
     const rateOnly = { state: "ready", rate: { hourly: 7 }, activity: null };
@@ -711,6 +717,22 @@ test("Chrome withholds an earlier partial when the dashboard loses its identity 
     // Assert
     assert.equal(result.state, "unavailable");
     assert.equal(result.rate, undefined);
+});
+
+test("Chrome withholds an earlier partial when the dashboard loses its owner at the deadline", () => {
+    // Arrange: the terminal poll still renders a rate, but the page no longer identifies its signed-in owner.
+    const loading = { state: "loading", rate: null, activity: null };
+    const rateOnly = { state: "ready", rate: { hourly: 7 }, activity: null };
+    const ownerless = { ...rateOnly, dropIdentity: true };
+    const dashboard = browser([[{ id: 12, readings: [...Array(60).fill(loading), ...Array(6).fill(rateOnly), ownerless] }]]);
+
+    // Act
+    const result = dashboard.run("check");
+
+    // Assert
+    assert.equal(result.state, "chooseTab");
+    assert.equal(result.rate, undefined);
+    assert.equal(result.account, undefined);
 });
 
 

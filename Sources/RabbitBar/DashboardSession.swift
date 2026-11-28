@@ -45,10 +45,26 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         var navigation: WKNavigation?
         var phase = VisibleLoad.ready
         var needsSourceRetry = false
+        private var retryBeforeReplacement = false
 
         func fail(atProvider: Bool) {
             if phase != .failed { needsSourceRetry = atProvider }
             phase = .failed
+        }
+
+        /// A new navigation in a failed popup may recover it, so Open stops retrying the dashboard meanwhile.
+        func startReplacement() {
+            guard phase == .failed else { return }
+            phase = .recovering
+            retryBeforeReplacement = needsSourceRetry
+            needsSourceRetry = false
+        }
+
+        /// A replacement cancelled before it commits leaves the earlier failure, including its pending retry.
+        func cancelReplacement() {
+            guard phase == .recovering else { return }
+            phase = .failed
+            needsSourceRetry = retryBeforeReplacement
         }
     }
 
@@ -243,6 +259,13 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         return url
     }
 
+    /// The visible window's own departure test. Unlike the hidden reader's initial empty view,
+    /// an explicit `about:blank` navigation leaves the Personal Usage document behind.
+    private static func visibleDeparture(_ url: URL?) -> URL? {
+        if let url, url.absoluteString == "about:blank" { return url }
+        return outsidePersonalView(url)
+    }
+
     private func notice(_ state: String, _ message: String) -> PageResult {
         PageResult(state: state, account: nil, organization: nil, rate: nil, activity: nil, message: message)
     }
@@ -336,6 +359,8 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
                             blockVisible(notice("scope", "Confirm the account in Personal Usage."))
                             return
                         }
+                        // A pending visible check may report another account. Sample again once it settles.
+                        if source != nil, sourceProbe != nil || scopeChangedDuringProbe { break }
                         confirmedIdentity = [account, org]
                         needsInitialRead = false
                         if value.rate != nil && value.activity != nil || attempt >= 7 {
@@ -374,7 +399,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
 
     /// A main-frame departure from Personal Usage revokes its offline data, including before a sign-in redirect commits.
     @discardableResult private func rejectVisibleScope(at url: URL?) -> Bool {
-        guard let destination = Self.outsidePersonalView(url) else { return false }
+        guard let destination = Self.visibleDeparture(url) else { return false }
         cancelVisibleProbe()
         let login = Self.isSignInDestination(destination)
         if login { resumePersonalView = true }
@@ -425,7 +450,11 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         web.callAsyncJavaScript(script, arguments: [:], in: nil, in: .defaultClient, completionHandler: { _ in })
     }
 
-    fileprivate func scheduleVisibleProbe() {
+    /// Starts a scope-only check of the visible window, or marks a newer DOM signal while one is running.
+    ///
+    /// Called by the page's DOM observer through `ScopeSignal` and after each visible navigation finishes.
+    /// A hidden read waits while this check is pending so it cannot publish a sample older than the window's account.
+    func scheduleVisibleProbe() {
         guard visibleLoad == .ready, !visibleDocumentDenied, let web = source, !web.isLoading,
               let url = web.url, Self.isDashboard(url) else { return }
         guard sourceProbe == nil else { scopeChangedDuringProbe = true; return }
@@ -481,10 +510,7 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
         } else {
             let tracked = popupLoad(for: webView)
             tracked.navigation = navigation
-            if tracked.phase == .failed {
-                tracked.phase = .recovering
-                tracked.needsSourceRetry = false
-            }
+            tracked.startReplacement()
         }
     }
 
@@ -625,7 +651,12 @@ final class DashboardSession: NSObject, UsageSource, WKNavigationDelegate, WKUID
 
     private func failedNavigation(_ web: WKWebView, navigation: WKNavigation?, error: Error) {
         let ns = error as NSError
-        if ns.domain == NSURLErrorDomain, ns.code == NSURLErrorCancelled { return }
+        if ns.domain == NSURLErrorDomain, ns.code == NSURLErrorCancelled {
+            // Only the popup's current replacement can hand the earlier failure back to Open.
+            if web !== source, web !== reader, let tracked = popupLoads.object(forKey: web),
+               navigation === tracked.navigation { tracked.cancelReplacement() }
+            return
+        }
         // A failed provisional request can leave the web view reporting its previous URL.
         let failedURL = (ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL)
             ?? (ns.userInfo[NSURLErrorFailingURLStringErrorKey] as? String).flatMap(URL.init(string:))

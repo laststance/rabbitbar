@@ -19,9 +19,10 @@ import XCTest
                 }, runScript: { _ in
                     reopen?()
                     scriptReturned = true
+                    // Supply the document proof as well, so only the launch confirmation can reject this sample.
                     let sample = PageResult(state: "ready", account: "former-owner", organization: "laststance",
                         rate: RateReading(hourly: 7, used: 1, threshold: 4, percent: 25, observed: nil),
-                        activity: nil, message: nil, tabID: 12)
+                        activity: nil, message: nil, tabID: 12, documentTimeOrigin: 1_700_000_000_000)
                     return try JSONEncoder().encode(sample)
                 })
             let model = UsageModel(source: DashboardSession(), chromeSource: source, defaults: defaults,
@@ -40,7 +41,35 @@ import XCTest
             XCTAssertNil(model.rate)
             XCTAssertNil(defaults.string(forKey: UsageModel.chromeOwnerKey))
             XCTAssertNil(UsageCache(defaults: defaults, failureDirectory: markers).snapshot(for: .chrome))
+            // The final launch confirmation ran and observed the new Chrome process.
+            XCTAssertEqual(postReadChecks, 2)
         }
+    }
+
+    func testAStableChromeLaunchAcceptsTheSameSampleAtFinalConfirmation() async throws {
+        // Arrange the same payload as the relaunch test, with one Chrome launch throughout.
+        let suite = "RabbitBarChromeStable-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let markers = testCacheDirectory(for: defaults)
+        let source = ChromeDashboardSource(locateBrowser: { _ in URL(fileURLWithPath: "/fixture/Chrome.app") },
+            browserIsRunning: { _ in true }, browserInstance: { _ in "original launch" }, runScript: { _ in
+                let sample = PageResult(state: "ready", account: "former-owner", organization: "laststance",
+                    rate: RateReading(hourly: 7, used: 1, threshold: 4, percent: 25, observed: nil),
+                    activity: nil, message: nil, tabID: 12, documentTimeOrigin: 1_700_000_000_000)
+                return try JSONEncoder().encode(sample)
+            })
+        let model = UsageModel(source: DashboardSession(), chromeSource: source, defaults: defaults,
+                               cacheFailureDirectory: markers)
+
+        // Act
+        await model.refresh().value
+
+        // Assert
+        XCTAssertFalse(model.needsChromeTab)
+        XCTAssertEqual(model.account, "former-owner")
+        XCTAssertEqual(model.rate?.hourly, 7)
+        XCTAssertEqual(defaults.string(forKey: UsageModel.chromeOwnerKey), "former-owner")
     }
 
     func testMissingChromeIdentifiesTheAppWindowOptionBeforeAttemptingAutomation() async {

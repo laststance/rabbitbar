@@ -147,7 +147,8 @@
     const timezone = period.match(/\(([\w+\-./]+)\)\s*\.?$/)?.[1];
     const endpointDates = [...period.matchAll(datePattern)].map(calendarDate);
     if (!timezone || endpointDates.length !== 2 || endpointDates.some(date => !date)) return null;
-    const plot = only(elements(figure, '[role="group"][aria-label="Daily activity plot"]'));
+    // A hidden duplicate, such as an outgoing chart, must not make the displayed plot ambiguous.
+    const plot = only(elements(figure, '[role="group"][aria-label="Daily activity plot"]').filter(visible));
     const days = elements(plot, "button").map(readDay);
     if (!days.length || days.some(day => !day)) return null;
     days.sort((a, b) => a.date.localeCompare(b.date));

@@ -97,4 +97,25 @@ final class ActivitySelectionTests: XCTestCase {
         XCTAssertEqual(chosen?.date, "2026-03-01")
         XCTAssertEqual(expiredChoice?.date, "2026-03-02")
     }
+
+    func testASavedChartNamingAnImpossibleDateCannotBeRestoredWhileARealLeapDayCan() {
+        // Arrange
+        func chart(_ date: String) -> ActivityReading {
+            ActivityReading(period: "Feb", timezone: "Asia/Tokyo",
+                            days: [UsageDay(date: date, within: 1, limited: 0, credits: 0)])
+        }
+
+        // Act
+        let impossible = chart("2026-02-30")
+        let nonLeapDay = chart("2026-02-29")
+        let zeroMonth = chart("2026-00-10")
+        let leapDay = chart("2024-02-29")
+
+        // Assert
+        XCTAssertFalse(impossible.isValid)
+        XCTAssertFalse(nonLeapDay.isValid)
+        XCTAssertFalse(zeroMonth.isValid)
+        XCTAssertTrue(leapDay.isValid)
+        XCTAssertEqual(leapDay.days.first?.date, "2024-02-29")
+    }
 }

@@ -75,6 +75,10 @@ const fixtures = {
   duplicateDate: { html: markup.replace("Nov 23, 2026: 6", "Nov 22, 2026: 6") },
   gap: { html: markup.replace(/<button aria-label="Nov 23[^<]+<\/button>/, "") },
   wrongInterval: { html: markup.replace("Nov 24, 2026, 10:00", "Nov 25, 2026, 10:00") },
+  hiddenSecondPlot: { html: markup.replace("</div></figure>", '</div><div hidden role="group" aria-label="Daily activity plot">' +
+    '<button aria-label="Nov 22, 2026: 1 review events; 1 within limit; 0 rate limited; 0 continued with credits."></button></div></figure>') },
+  twoVisiblePlots: { html: markup.replace("</div></figure>", '</div><div role="group" aria-label="Daily activity plot">' +
+    '<button aria-label="Nov 22, 2026: 1 review events; 1 within limit; 0 rate limited; 0 continued with credits."></button></div></figure>') },
   unknownObservation: {},
 };
 
@@ -254,7 +258,13 @@ for (const name of ["noRate", "negativePercent", "badComma"]) {
   });
 }
 
-for (const name of ["missingOutcome", "badTotal", "duplicateDate", "gap", "wrongInterval"]) {
+test("a hidden second daily plot leaves the displayed chart readable", () => {
+  // Assert
+  assert.equal(results.hiddenSecondPlot.state, "ready");
+  assert.deepEqual(results.hiddenSecondPlot.activity.days, results.own.activity.days);
+});
+
+for (const name of ["missingOutcome", "badTotal", "duplicateDate", "gap", "wrongInterval", "twoVisiblePlots"]) {
   test(`${name} leaves the verified refill rate available without inventing chart values`, () => {
     assert.equal(results[name].state, "ready");
     assert.equal(results[name].rate.hourly, 10);
