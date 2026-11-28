@@ -172,10 +172,12 @@ struct UsageReadDiagnostic {
     /// Whether the owner completed Use Chrome Sign-In. Until then Refresh has nothing it may read.
     var enrolled: Bool { sessionStatus.enrolled }
 
-    /// The button the popover offers. Before enrollment it is always Use Chrome Sign-In, whatever the last
-    /// read ended in, because that press is the only read allowed then.
+    /// The button the popover offers. Before enrollment it is Use Chrome Sign-In, whatever the last read ended
+    /// in, because that press is the only read allowed then. A blocked data folder is the one exception, enrolled
+    /// or not: its button opens System Settings, and ``offersChromeSignInRetry`` keeps Use Chrome Sign-In under it
+    /// for an owner who is not enrolled.
     var action: UsageAction? {
-        // A blocked data folder is the one state Use Chrome Sign-In cannot get past, enrolled or not.
+        // macOS has to let RabbitBar into the folder first, so the way on starts in System Settings.
         if state == .chromeDataBlocked { return state.action }
         return sessionStatus.enrolled ? state.action : .useChromeSignIn
     }
