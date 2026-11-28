@@ -253,6 +253,27 @@ test("a restored Open withholds focus and keeps the user's tab if the selected d
     }
 });
 
+test("a restored Open keeps the user's tab when Chrome detaches the selected tab after selection", () => {
+    // Arrange a confirmed dashboard whose final owner check fails because Chrome detached the tab.
+    const chrome = browser([[{ id: 9 }], [{ id: 6, url: other }, { id: 7 }]]);
+    const [selected] = chrome.windows[1].tabs.whose({ id: "7" })();
+    const execute = selected.execute;
+    let executions = 0;
+    selected.execute = request => {
+        if (++executions === 2) throw Object.assign(new Error("Invalid object"), { errorNumber: -1728 });
+        return execute(request);
+    };
+
+    // Act
+    const opened = chrome.run("open", 7, "fixture-7");
+
+    // Assert
+    assert.equal(opened.state, "chooseTab");
+    assert.equal(chrome.events.includes("activate"), false);
+    assert.deepEqual(chrome.events.filter(event => event.startsWith("select ")), ["select 7", "select 6"]);
+    assert.equal(chrome.windows[1].activeTab.id(), 6);
+});
+
 test("Open selects the chosen tab by its latest index after the owner check", () => {
     // Arrange a two-tab window that is reordered while the owner is being checked.
     const chrome = browser([[{ id: 9 }], [{ id: 6, url: other }, { id: 7, reorderAfterSample: true }]]);

@@ -112,19 +112,25 @@ function openDashboard(chrome, windows, pinned, expectedOwner, readerPath) {
             restoreID = chromeTabID(window.tabs.id()[window.activeTabIndex() - 1]);
             window.activeTabIndex = index + 1;
         }
-        const activeID = chromeTabID(window.activeTab.id());
-        const target = bound || matches.find(item => item.id === activeID);
-        // Chrome can change activeTab between Apple Events. Inspect only the chosen ID, then confirm it still has focus.
-        const selected = target?.id === activeID ? boundTab([window], target.id) : null;
-        if (!selected) return decline();
-        const finalURL = selected.tab.url();
-        if (!canFocus(finalURL)) return decline();
-        // The same tab can finish another navigation or switch owners between selection and foregrounding.
-        if (expectedOwner && (scopeScript || personalURLs.includes(finalURL))) {
-            if (!scopeScript || !personalURLs.includes(finalURL) ||
-                selected.tab.execute({ javascript: scopeScript }) !== verifiedDocument) return decline();
+        try {
+            const activeID = chromeTabID(window.activeTab.id());
+            const target = bound || matches.find(item => item.id === activeID);
+            // Chrome can change activeTab between Apple Events. Inspect only the chosen ID, then confirm it still has focus.
+            const selected = target?.id === activeID ? boundTab([window], target.id) : null;
+            if (!selected) return decline();
+            const finalURL = selected.tab.url();
+            if (!canFocus(finalURL)) return decline();
+            // The same tab can finish another navigation or switch owners between selection and foregrounding.
+            if (expectedOwner && (scopeScript || personalURLs.includes(finalURL))) {
+                if (!scopeScript || !personalURLs.includes(finalURL) ||
+                    selected.tab.execute({ javascript: scopeScript }) !== verifiedDocument) return decline();
+            }
+            if (chromeTabID(window.activeTab.id()) !== selected.id) return decline();
+        } catch (error) {
+            // A failed Apple Event after selection also hands the window back. The original error still decides the notice.
+            try { decline(); } catch { /* The window may be gone; report the first failure. */ }
+            throw error;
         }
-        if (chromeTabID(window.activeTab.id()) !== selected.id) return decline();
     }
     window.index = 1;
     chrome.activate();
