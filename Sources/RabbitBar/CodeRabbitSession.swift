@@ -611,7 +611,6 @@ actor CodeRabbitSession: UsageSession {
         case VaultError.failed(let code): return code
         case ChromeStoreError.unreadable(let code): return code
         case ChromeStoreError.permissionNeeded: return "chrome:permission"
-        case ChromeStoreError.dataBlocked: return "chrome:data_blocked"
         default:
             let underlying = error as NSError
             return "\(underlying.domain):\(underlying.code)"
@@ -803,6 +802,22 @@ struct ChromeCookieStore: ChromeSessionStore {
         }
     }
 
+    /// Decides what an empty list of Chrome profiles means.
+    ///
+    /// The cookie library returns no profile both for a Chrome that never ran and for a data folder that macOS
+    /// keeps from RabbitBar. ``sessions(interactive:now:)`` passes what the library found, and the folder is asked
+    /// only when that list is empty, because macOS shows a notification for every look at a blocked folder.
+    ///
+    /// - Parameters:
+    ///   - stores: The profiles the library found.
+    ///   - isBlocked: Whether macOS keeps RabbitBar from Chrome's data folder. Called only for an empty list.
+    /// - Returns: `stores`, unchanged.
+    /// - Throws: ``ChromeStoreError/dataBlocked`` when no profile was found and the folder is blocked.
+    static func readable<Store>(_ stores: [Store], isBlocked: () -> Bool) throws -> [Store] {
+        if stores.isEmpty, isBlocked() { throw ChromeStoreError.dataBlocked }
+        return stores
+    }
+
     /// Whether an error from listing a folder means that the system refused the read.
     ///
     /// Called by ``chromeDataIsBlocked(list:)``. Foundation reports the refusal as `fileReadNoPermission`, with
@@ -827,10 +842,9 @@ struct ChromeCookieStore: ChromeSessionStore {
                                        includeExpired: false, referenceDate: now)
         var found: [SessionCredential] = []
         var unreadable = false
-        let stores = client.stores(for: .chrome)
         // The library lists Chrome's data folder and takes a refused listing for a Chrome without profiles. macOS 27
         // refuses that listing until the owner allows it, which must not look like a missing sign-in.
-        if stores.isEmpty, Self.chromeDataIsBlocked() { throw ChromeStoreError.dataBlocked }
+        let stores = try Self.readable(client.stores(for: .chrome)) { Self.chromeDataIsBlocked() }
         for store in stores {
             do {
                 // The library never gets to prompt: the key was granted just above, or must already be readable.
