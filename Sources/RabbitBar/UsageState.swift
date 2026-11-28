@@ -140,7 +140,7 @@ enum UsageState: Equatable {
         case .differentAccount:
             return "CodeRabbit is signed in to a different account or organization. Switch to laststance in CodeRabbit, then press Refresh."
         case .formatChanged:
-            return "CodeRabbit changed its usage data, so RabbitBar can’t read it until it is updated."
+            return "CodeRabbit changed its usage data. RabbitBar needs an update before it can read it."
         case .unavailable:
             return showsReading
                 ? "Couldn’t refresh Personal Usage · Showing the last saved reading. Refresh to retry."
@@ -151,7 +151,7 @@ enum UsageState: Equatable {
                 ? "Offline · Showing the last reading from this session. Refresh to retry."
                 : "Offline · Showing the last saved reading. Refresh to retry."
         case .unexpected:
-            return "RabbitBar hit an unexpected error. The log has the details."
+            return "RabbitBar hit an unexpected error. The log has the details. Press Refresh to try again."
         }
     }
 

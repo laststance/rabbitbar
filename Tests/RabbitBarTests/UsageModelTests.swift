@@ -131,6 +131,7 @@ private final class DiagnosticLog {
 
     /// Gives a read that should not start a chance to start, before asserting that none did.
     private func settle() async throws {
+        // gstack-timing-ok: the wait backs a negative assertion (nothing started), so a slower machine can only pass.
         try await Task.sleep(nanoseconds: 50_000_000)
     }
 
@@ -576,7 +577,7 @@ private final class DiagnosticLog {
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.rateRetrieved, Self.launchDate)
         XCTAssertNil(model.previousRate)
-        XCTAssertEqual(model.message, "CodeRabbit changed its usage data, so RabbitBar can’t read it until it is updated.")
+        XCTAssertEqual(model.message, "CodeRabbit changed its usage data. RabbitBar needs an update before it can read it.")
     }
 
     func testAnUnavailableServerKeepsTheDatedReadingAndSaysTheRefreshFailed() async throws {
@@ -651,7 +652,7 @@ private final class DiagnosticLog {
         XCTAssertFalse(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.rateRetrieved, Self.launchDate)
-        XCTAssertEqual(model.message, "RabbitBar hit an unexpected error. The log has the details.")
+        XCTAssertEqual(model.message, "RabbitBar hit an unexpected error. The log has the details. Press Refresh to try again.")
     }
 
     // MARK: First launch, upgrade and relaunch

@@ -86,6 +86,13 @@ struct PopoverView: View {
                 // A sentence or button above the panels is set apart from them.
                 if hasStatePanel, model.showsReading || (model.busy && !model.readingSignIn) { Divider() }
                 if model.showsReading {
+                    if model.dimsReading {
+                        // Says in words what the dimming means, for the eye and for VoiceOver alike.
+                        Label("Last saved reading", systemImage: "clock")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .padding(.horizontal, 17).padding(.top, 8)
+                            .accessibilityIdentifier("RabbitBar.lastReading")
+                    }
                     VStack(alignment: .leading, spacing: 0) {
                         ratePanel
                         Divider()
@@ -99,9 +106,8 @@ struct PopoverView: View {
                             unavailable("Daily activity")
                         }
                     }
-                    // A reading that can no longer be refreshed without the owner is drawn dimmed.
-                    .opacity(model.dimsReading ? 0.45 : 1)
-                    .accessibilityHint(model.dimsReading ? "Last saved reading" : "")
+                    // A reading that can no longer be refreshed without the owner is drawn dimmed, and stays legible.
+                    .opacity(model.dimsReading ? 0.6 : 1)
                 } else if model.busy, !model.readingSignIn {
                     // The read that Use Chrome Sign-In started already reports its progress under that button.
                     HStack(spacing: 8) {
@@ -281,8 +287,8 @@ struct PopoverView: View {
     private var footer: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                // The different-account state already offers the same page as its button.
-                if model.action != .openCodeRabbit {
+                // A state that offers its own button into Chrome shows one route there, not two.
+                if model.action != .openCodeRabbit, model.action != .signIn {
                     Button {
                         model.openDashboard()
                     } label: {
@@ -290,7 +296,10 @@ struct PopoverView: View {
                     }
                 }
                 Spacer()
-                if model.busy { ProgressView().controlSize(.mini) }
+                // One indicator per read: the footer's only when no progress line is on screen above.
+                if model.busy, model.showsReading, !model.readingSignIn {
+                    ProgressView().controlSize(.mini).accessibilityLabel("Refreshing")
+                }
                 Button {
                     model.refresh()
                 } label: {

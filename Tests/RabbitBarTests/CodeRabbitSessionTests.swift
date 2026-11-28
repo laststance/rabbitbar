@@ -1671,4 +1671,154 @@ final class CodeRabbitSessionTests: XCTestCase {
         XCTAssertEqual(result.outcome, .differentAccount)
         XCTAssertEqual(try vault.load(), stored)
     }
+
+    // MARK: The real transport's guards (no request leaves the process in these tests)
+
+    // Value: protects=the session cookie is only ever sent as a GET over HTTPS to app.coderabbit.ai;
+    //   fails_when=the host, scheme or method guard in URLSessionTransport.send is removed or loosened;
+    //   why_new=every other test replaces the transport, so nothing exercised its own guard; seam=none;
+    //   no_claim=a real request to CodeRabbit (the guard refuses before any network call)
+    func testTheRealTransportRefusesAnyRequestThatIsNotAGetToTheCodeRabbitHostOverHTTPS() async {
+        // Arrange
+        let transport = URLSessionTransport()
+        var otherHost = URLRequest(url: URL(string: "https://example.invalid/trpc/session.getSession")!)
+        otherHost.httpMethod = "GET"
+        var plainHTTP = URLRequest(url: URL(string: "http://app.coderabbit.ai/trpc/session.getSession")!)
+        plainHTTP.httpMethod = "GET"
+        var post = URLRequest(url: URL(string: "https://app.coderabbit.ai/trpc/session.getSession")!)
+        post.httpMethod = "POST"
+
+        // Act
+        var refusals: [URLError.Code] = []
+        for request in [otherHost, plainHTTP, post] {
+            do {
+                _ = try await transport.send(request, timeout: 1)
+                XCTFail("The transport sent \(request.httpMethod ?? "") \(request.url?.absoluteString ?? "")")
+            } catch let error as URLError {
+                refusals.append(error.code)
+            } catch {
+                XCTFail("Unexpected error \(error)")
+            }
+        }
+
+        // Assert
+        XCTAssertEqual(refusals, [.badURL, .badURL, .badURL])
+    }
+
+    // Value: protects=a redirect is never followed, so the Cookie header never travels to another URL;
+    //   fails_when=the redirect delegate passes the new request on instead of nil;
+    //   why_new=the session tests only classify a 3xx reply the fake transport hands them; seam=none;
+    //   no_claim=URLSession calling the delegate (called directly here with a task that is never started)
+    func testTheRealTransportsRedirectDelegateFollowsNoRedirect() {
+        // Arrange
+        let delegate = RedirectRefuser()
+        let original = URL(string: "https://app.coderabbit.ai/trpc/session.getSession")!
+        let task = URLSession(configuration: .ephemeral).dataTask(with: original)
+        let redirect = HTTPURLResponse(url: original, statusCode: 302, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Location": "https://example.invalid/login"])!
+        var forwarded: URLRequest? = URLRequest(url: original)
+        var answered = false
+
+        // Act
+        delegate.urlSession(URLSession.shared, task: task, willPerformHTTPRedirection: redirect,
+                            newRequest: URLRequest(url: URL(string: "https://example.invalid/login")!)) { request in
+            forwarded = request
+            answered = true
+        }
+        task.cancel()
+
+        // Assert
+        XCTAssertTrue(answered)
+        XCTAssertNil(forwarded)
+    }
+
+    // MARK: A session the server rejects at the usage query, and a locked keychain
+
+    // Value: protects=a session rejected at the usage query, after its identity passed, is forgotten and the read
+    //   ends as sign-in expired; fails_when=forget is skipped or the outcome ignores the freshly bound owner;
+    //   why_new=every other test answers the usage query with 200 or a format error; seam=none;
+    //   no_claim=the live server's behaviour (scripted replies)
+    func testASessionTheServerRejectsAtTheUsageQueryIsForgottenAndTheReadEndsSignInExpired() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let vault = ScriptedVault()
+        let clock = TestClock(start)
+        let chrome = ScriptedChromeStore(
+            [SessionCredential(value: "sess_fake_chrome", expires: instant("2026-11-30T10:00:00Z"))])
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(try fixtureReply("user"))],
+            getHistory: [.reply(try fixtureReply("error_unauthorized", status: 401))]
+        ])
+        let session = makeSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.signIn)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .signInExpired)
+        XCTAssertEqual(result.status, SessionStatus(enrolled: true, owner: "github:1000001", signedInUntil: nil))
+        XCTAssertNil(try vault.load())
+        XCTAssertEqual(defaults.string(forKey: CodeRabbitSession.ownerKey), "github:1000001")
+        XCTAssertEqual(transport.requests.map(\.procedure), [getSession, getUser, getHistory])
+    }
+
+    // Value: protects=a stored session rejected at the usage query is deleted and replaced by a newer one from
+    //   Chrome in the same read; fails_when=a 401 at the usage query is treated as a plain failure;
+    //   why_new=the stored-session tests reject the session at its first request only; seam=none;
+    //   no_claim=the live server's behaviour (scripted replies)
+    func testAStoredSessionRejectedAtTheUsageQueryIsReplacedByANewerOneFromChrome() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let expiry = instant("2026-11-30T10:00:00Z")
+        let vault = MemorySessionVault(SessionCredential(value: "sess_fake_stored", expires: expiry))
+        let clock = TestClock(start)
+        let chrome = ScriptedChromeStore([SessionCredential(value: "sess_fake_newer", expires: expiry)])
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session")), .reply(try fixtureReply("session"))],
+            getUser: [.reply(try fixtureReply("user")), .reply(try fixtureReply("user"))],
+            getHistory: [.reply(try fixtureReply("error_unauthorized", status: 401)),
+                         .reply(try fixtureReply("history_bounded"))]
+        ])
+        let session = makeSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert
+        guard case .ready = result.outcome else { return XCTFail("Expected a reading, got \(result.outcome)") }
+        XCTAssertEqual(try vault.load(), SessionCredential(value: "sess_fake_newer", expires: expiry))
+        XCTAssertEqual(chrome.interactiveFlags, [false])
+        XCTAssertEqual(transport.requests.map(\.cookie), [
+            "cr-session=sess_fake_stored", "cr-session=sess_fake_stored", "cr-session=sess_fake_stored",
+            "cr-session=sess_fake_newer", "cr-session=sess_fake_newer", "cr-session=sess_fake_newer"
+        ])
+    }
+
+    // Value: protects=a login keychain that is only locked is a passing failure, not a missing permission, so
+    //   background reads go on; fails_when=VaultError.unavailable is reported as permission needed;
+    //   why_new=the vault tests script a missing permission and a failed read only; seam=none;
+    //   no_claim=how the real Keychain reports a locked keychain (scripted vault)
+    func testALockedKeychainIsAPassingFailureAndNotAMissingPermission() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock = TestClock(start)
+        let transport = ScriptedTransport(clock: clock)
+        let chrome = ScriptedChromeStore()
+        let session = makeSession(defaults: defaults, vault: ScriptedVault(loadError: .unavailable), chrome: chrome,
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .unexpected(code: "keychain:locked"))
+        XCTAssertTrue(result.status.enrolled)
+        XCTAssertEqual(chrome.interactiveFlags, [])
+        XCTAssertEqual(transport.requests, [])
+    }
 }
