@@ -21,8 +21,6 @@ jobs:
           persist-credentials: false
       - name: Test the native app
         run: swift test
-      - name: Test the official-page and Chrome readers with local fixtures
-        run: node --test Tests/Reader/*.test.mjs
       - name: Verify the installable Apple Silicon bundle
         env:
           RABBITBAR_INSTALL_DIR: ${{ runner.temp }}/rabbitbar-install

@@ -29,7 +29,8 @@ private struct DisclosureEscape: NSViewRepresentable {
     }
 }
 
-/// Presents the verified Personal Usage panels when the owner opens the menu bar rabbit.
+/// Presents the current `UsageState` when the owner opens the menu bar rabbit: the sentence and button of the
+/// state, and the last verified reading shown, dimmed or hidden as that state asks.
 struct PopoverView: View {
     @ObservedObject var model: UsageModel
     @State private var detail: UsageDetail?
@@ -47,15 +48,9 @@ struct PopoverView: View {
                 }
                 Spacer()
                 Menu {
-                    if model.canChooseBrowser {
-                        Picker("Read Usage From", selection: Binding(get: { model.browser }, set: model.chooseBrowser)) {
-                            Text("Google Chrome").tag(UsageBrowser.chrome)
-                            Text("App Window").tag(UsageBrowser.app)
-                        }
-                        if model.browser == .chrome {
-                            Button("Use Current Chrome Tab") { model.chooseCurrentChromeTab() }
-                                .disabled(model.busy)
-                        }
+                    if let until = model.signedInUntil {
+                        // Information only: the sign-in ends at the cookie's expiry.
+                        Text("Signed in until \(Self.signedInUntilText(until))")
                         Divider()
                     }
                     Toggle("Launch at Login", isOn: Binding(
@@ -81,45 +76,35 @@ struct PopoverView: View {
             if !model.loginMessage.isEmpty {
                 Text(model.loginMessage).font(.caption).padding(.horizontal, 17).padding(.top, 8)
             }
-            if !model.status.isEmpty {
-                Label {
-                    Text(model.status).multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: model.busy ? "arrow.triangle.2.circlepath" : "info.circle")
-                }
-                .font(.callout).foregroundStyle(.secondary)
-                .padding(.horizontal, 17).padding(.top, 10)
-            }
+            statePanel
 
-            if model.needsChromeTab {
-                Button("Use Current Chrome Tab") { model.chooseCurrentChromeTab() }
-                    .buttonStyle(.borderedProminent).disabled(model.busy)
-                    .padding(.horizontal, 17).padding(.vertical, 10)
-                footer
-            } else if model.needsSignIn {
-                Button(model.browser == .chrome ? "Sign In with Chrome" : "Sign In to CodeRabbit") { model.openDashboard() }
-                    .buttonStyle(.borderedProminent)
-                    .padding(.horizontal, 17).padding(.vertical, 14)
+            if model.state == .firstLaunch {
+                // First launch offers its one button and nothing to refresh.
+                EmptyView()
             } else {
-                if model.rate == nil && model.activity == nil && model.busy {
+                if model.showsReading {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ratePanel
+                        Divider()
+                        if let activity = model.activity, !activity.days.isEmpty {
+                            DailyActivityView(activity: activity, showsPeriod: Binding(
+                                get: { detail == .period }, set: { detail = $0 ? .period : nil }
+                            ))
+                                .id(model.visitID)
+                                .padding(.horizontal, 17).padding(.vertical, 10)
+                        } else {
+                            unavailable("Daily activity")
+                        }
+                    }
+                    // A reading that can no longer be refreshed without the owner is drawn dimmed.
+                    .opacity(model.dimsReading ? 0.45 : 1)
+                    .accessibilityHint(model.dimsReading ? "Last saved reading" : "")
+                } else if model.busy {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("Reading Personal Usage…")
+                        Text(model.readingSignIn ? "Reading your sign-in from Chrome…" : "Reading Personal Usage…")
                     }
                     .font(.callout).padding(.horizontal, 17).padding(.vertical, 12)
-                } else if model.rate != nil || model.activity != nil {
-                    ratePanel
-                    Divider()
-                    if let activity = model.activity, !activity.days.isEmpty {
-                        DailyActivityView(activity: activity, showsPeriod: Binding(
-                            get: { detail == .period }, set: { detail = $0 ? .period : nil }
-                        ))
-                            .id(model.visitID)
-                            .padding(.horizontal, 17).padding(.vertical, 10)
-                    } else {
-                        unavailable("Daily activity")
-                    }
                 }
                 Divider()
                 footer
@@ -129,6 +114,73 @@ struct PopoverView: View {
         .fixedSize(horizontal: false, vertical: true)
         .onChange(of: model.visitID) { detail = nil }
         .onChange(of: model.account) { detail = nil }
+    }
+
+    /// The sentence of the current state, what the owner just tried, a save warning, and the state's one button.
+    @ViewBuilder private var statePanel: some View {
+        let message = model.message
+        if !message.isEmpty {
+            Label {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(message)
+                    // The rule's name lets the owner report exactly what changed.
+                    if case .formatChanged(let rule) = model.state {
+                        Text("Rule: \(rule)").font(.caption).monospaced()
+                            .accessibilityIdentifier("RabbitBar.rule")
+                    }
+                }
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: model.busy ? "arrow.triangle.2.circlepath" : "info.circle")
+            }
+            .font(.callout).foregroundStyle(.secondary)
+            .padding(.horizontal, 17).padding(.top, 10)
+            .accessibilityIdentifier("RabbitBar.message")
+        }
+        if !model.notice.isEmpty {
+            Label(model.notice, systemImage: "exclamationmark.triangle")
+                .font(.callout).foregroundStyle(.secondary)
+                .padding(.horizontal, 17).padding(.top, 8)
+        }
+        if let warning = model.cacheWarning {
+            Text(warning).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 17).padding(.top, 8)
+        }
+        if let action = model.state.action {
+            VStack(alignment: .leading, spacing: 6) {
+                switch action {
+                case .useChromeSignIn:
+                    Button("Use Chrome Sign-In") { model.useChromeSignIn() }
+                        .buttonStyle(.borderedProminent).disabled(model.readingSignIn)
+                    if model.readingSignIn {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Reading your sign-in from Chrome…")
+                        }
+                        .font(.callout)
+                    }
+                    Text(UsageState.keychainHint).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                case .signIn:
+                    Button {
+                        model.signInToCodeRabbit()
+                    } label: {
+                        HStack(spacing: 3) { Text("Sign In to CodeRabbit"); Image(systemName: "arrow.up.right") }
+                    }
+                    .buttonStyle(.borderedProminent)
+                case .openCodeRabbit:
+                    Button {
+                        model.openDashboard()
+                    } label: {
+                        HStack(spacing: 3) { Text("Open CodeRabbit"); Image(systemName: "arrow.up.right") }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(.horizontal, 17).padding(.vertical, 12)
+        }
     }
 
     @ViewBuilder private var ratePanel: some View {
@@ -152,28 +204,34 @@ struct PopoverView: View {
                     }
                 }
                 HStack(spacing: 4) {
-                    Text("\(rate.used) out of \(rate.threshold) reviews used")
+                    Text(rate.usedText)
                         .accessibilityIdentifier("RabbitBar.count")
-                    Button {
-                        detail = detail == .refill ? nil : .refill
-                        helpFocused = true
-                    } label: {
-                        Image(systemName: "info.circle")
+                    // Only a band with an upper bound has a threshold to explain.
+                    if rate.threshold != nil {
+                        Button {
+                            detail = detail == .refill ? nil : .refill
+                            helpFocused = true
+                        } label: {
+                            Image(systemName: "info.circle")
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("About the usage bar")
+                        .accessibilityValue(detail == .refill ? "Expanded" : "Collapsed")
+                        .focusable().focused($helpFocused)
+                        .accessibilityFocused($helpAccessibilityFocused)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("About the usage bar")
-                    .accessibilityValue(detail == .refill ? "Expanded" : "Collapsed")
-                    .focusable().focused($helpFocused)
-                    .accessibilityFocused($helpAccessibilityFocused)
                     Spacer()
-                    Text("\(number(rate.percent))% used").fontWeight(.semibold)
-                        .accessibilityIdentifier("RabbitBar.percent")
+                    if let percent = rate.percent {
+                        Text("\(number(percent))% used").fontWeight(.semibold)
+                            .accessibilityIdentifier("RabbitBar.percent")
+                    }
                 }
                 .font(.system(size: 11.5))
-                ProgressView(value: rate.percent, total: 100)
+                // An open-ended band has no threshold, so its bar is full, as on the official card.
+                ProgressView(value: rate.percent ?? 100, total: 100)
                     .tint(.secondary).controlSize(.small).accessibilityHidden(true)
-                if detail == .refill {
-                    Text("\(rate.used) included reviews count toward the current refill-rate band’s threshold of \(rate.threshold).")
+                if detail == .refill, let threshold = rate.threshold {
+                    Text("\(rate.used) included reviews count toward the current refill-rate band’s threshold of \(threshold).")
                         .font(.caption).foregroundStyle(.secondary)
                         .background(DisclosureEscape {
                             detail = nil
@@ -189,11 +247,20 @@ struct PopoverView: View {
             .onAppear { model.notePresentedRate(rate) }
             .onChange(of: model.rateRetrieved) { model.notePresentedRate(rate) }
             .onChange(of: model.account) { model.notePresentedRate(rate) }
+        } else if model.noActivity {
+            // A week without reviews is a result of its own, not a missing panel.
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Refill rate").font(.headline)
+                Text(RateReading.noActivityText).font(.callout).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("RabbitBar.noActivity")
+            }
+            .padding(.horizontal, 17).padding(.vertical, 10)
         } else {
             unavailable("Refill rate")
         }
     }
 
+    /// Stands in for a panel that a saved reading does not hold. A live reading always has both panels.
     private func unavailable(_ name: String) -> some View {
         Text("\(name) unavailable").font(.callout).foregroundStyle(.secondary)
             .padding(.horizontal, 17).padding(.vertical, 12)
@@ -218,11 +285,12 @@ struct PopoverView: View {
             }
             .buttonStyle(.link).font(.system(size: 12))
             VStack(alignment: .leading, spacing: 2) {
+                let hasRefill = model.rate != nil || model.noActivity
                 if let rateTime = model.rateRetrieved, let chartTime = model.activityRetrieved,
-                   rateTime == chartTime, model.rate != nil, model.activity != nil {
+                   rateTime == chartTime, hasRefill, model.activity != nil {
                     Text("Retrieved \(rateTime.formatted(date: .abbreviated, time: .shortened))")
                 } else {
-                    if let date = model.rateRetrieved, model.rate != nil {
+                    if let date = model.rateRetrieved, hasRefill {
                         Text("Refill rate retrieved \(date.formatted(date: .abbreviated, time: .shortened))")
                     }
                     if let date = model.activityRetrieved, model.activity != nil {
@@ -237,6 +305,19 @@ struct PopoverView: View {
 
     private func number(_ value: Double) -> String {
         value.formatted(.number.precision(.fractionLength(0...2)))
+    }
+
+    /// The end of the sign-in as the menu shows it, for example "Tue 2:16 AM".
+    ///
+    /// - Parameters:
+    ///   - date: The expiry of the stored session.
+    ///   - locale: The locale to format in; tests pin it.
+    ///   - timeZone: The time zone to format in; tests pin it.
+    static func signedInUntilText(_ date: Date, locale: Locale = .autoupdatingCurrent,
+                                  timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        var style = Date.FormatStyle(locale: locale, timeZone: timeZone)
+        style = style.weekday(.abbreviated).hour().minute()
+        return date.formatted(style)
     }
 }
 

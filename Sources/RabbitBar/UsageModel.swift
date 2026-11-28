@@ -3,24 +3,6 @@ import Combine
 import OSLog
 import ServiceManagement
 
-enum DashboardRead: String {
-    case read, check, pick
-}
-
-enum DashboardOpen {
-    case opened
-    case chooseTab(String)
-    case failed(String)
-}
-
-/// Both browser sources return the same verified dashboard reading.
-@MainActor protocol UsageSource: AnyObject {
-    var onDashboardReady: (() -> Void)? { get set }
-    var onIdentityInvalidated: (() -> Void)? { get set }
-    func read(_ intent: DashboardRead, tabID: Int?) async throws -> PageResult
-    func openDashboard(tabID: Int?) async -> DashboardOpen
-}
-
 /// The settings switch reads registration and changes it only after an explicit user action.
 protocol LoginItemService {
     var status: SMAppService.Status { get }
@@ -33,8 +15,9 @@ extension SMAppService: LoginItemService {}
 private extension SavedUsage {
     /// Cache restoration and offline display require each panel's retrieval date to be at or before the current time.
     mutating func discardPanelsWithoutValidDates(asOf time: Date) {
-        if rate == nil || rateRetrieved.map({ $0 <= time }) != true {
+        if !hasRefill || rateRetrieved.map({ $0 <= time }) != true {
             rate = nil
+            noActivity = nil
             rateRetrieved = nil
         }
         if activity == nil || activityRetrieved.map({ $0 <= time }) != true {
@@ -44,182 +27,259 @@ private extension SavedUsage {
     }
 }
 
-private extension PageResult {
-    /// Chrome reports the tab and the sampled document's performance.timeOrigin for each verified reading.
-    var chromeDocument: (tabID: Int, timeOrigin: Double)? {
-        guard let tabID, tabID > 0, let origin = documentTimeOrigin, origin.isFinite, origin > 0 else { return nil }
-        return (tabID, origin)
-    }
-}
-
-enum UsageBrowser: String {
-    case chrome, app
-
-    var cacheKey: String {
-        switch self {
-        case .app: return "verified-personal-usage-v1"
-        case .chrome: return "verified-chrome-personal-usage-v1"
-        }
-    }
-}
-
-/// One local event per source read. Its fields cannot contain dashboard text, identities or tab IDs.
+/// One local event per read. Its fields cannot contain response text, identities or the session.
 struct UsageReadDiagnostic {
-    enum Outcome: String {
-        case ready, partial, unavailable, signIn, unverified, chooseTab, offline, cancelled, superseded
-        case cacheWriteFailed, cacheMarkerUnavailable
-    }
-
-    let browser: UsageBrowser
-    let operation: DashboardRead
-    let outcome: Outcome
+    let trigger: ReadTrigger
+    let outcome: ReadLogCode
+    /// `rule=…`, `status=…` or `error=…` for the three outcomes that name their cause.
+    let detail: String?
     let durationMilliseconds: UInt64
     let requestID: UUID
+    let version: String
 
     private static let logger = Logger(subsystem: "io.laststance.RabbitBar", category: "UsageRead")
 
-    /// Emits the coordinator's final outcome once a real browser read completes.
+    /// The whole log line, for example
+    /// `trigger=refresh outcome=format_changed rule=band_label duration_ms=412 request_id=… version=1.2.0`.
+    var line: String {
+        var fields = ["trigger=\(trigger.rawValue)", "outcome=\(outcome.rawValue)"]
+        if let detail { fields.append(detail) }
+        fields += ["duration_ms=\(durationMilliseconds)", "request_id=\(requestID.uuidString)", "version=\(version)"]
+        return fields.joined(separator: " ")
+    }
+
+    /// Emits the read's final outcome once. Every field is a code or a number, so the line is public.
     func log() {
-        Self.logger.notice("""
-            source=\(browser.rawValue, privacy: .public) operation=\(operation.rawValue, privacy: .public) \
-            outcome=\(outcome.rawValue, privacy: .public) duration_ms=\(durationMilliseconds) \
-            request_id=\(requestID.uuidString, privacy: .public)
-            """)
+        Self.logger.notice("\(line, privacy: .public)")
     }
 }
 
-/// Coordinates verified readings, local cache and the rate actually seen on the previous visit.
+/// Decides when to read, keeps the last verified reading and the rate actually seen on the previous visit,
+/// and publishes what the popover shows.
+///
+/// It reaches the session through one call, ``UsageSession/read(_:)``, and never sees a cookie. Reads start when
+/// the popover opens, when the owner presses Refresh or a sign-in button, on the 30-minute schedule, after the Mac
+/// wakes, and every 3 seconds while RabbitBar waits for a sign-in in Chrome. Only one read runs at a time.
 @MainActor final class UsageModel: ObservableObject {
+    /// The page CodeRabbit shows the same numbers on.
+    static let dashboardURL = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!
+    /// CodeRabbit's sign-in page.
+    static let loginURL = URL(string: "https://app.coderabbit.ai/login")!
+    /// How often the background schedule reads, and how old the last read may be before a wake triggers one.
+    static let refreshInterval: TimeInterval = 30 * 60
+    /// The pause between two looks into Chrome while waiting for a sign-in.
+    static let waitStep: TimeInterval = 3
+    /// The number of looks in one wait: two minutes at 3 seconds.
+    static let waitChecks = 40
+    /// Preference key set once the leftovers of the 1.1.1 sources have been removed.
+    static let legacyCleanupKey = "legacy-sources-removed-v1"
+
+    @Published private(set) var state: UsageState
+    @Published private(set) var busy = false
+    /// True while the read that Use Chrome Sign-In started is running.
+    @Published private(set) var readingSignIn = false
+    /// True while RabbitBar looks into Chrome every few seconds for a new sign-in.
+    @Published private(set) var waitingForSignIn = false
     @Published private(set) var rate: RateReading?
+    /// True when the reading on screen found no review activity in the window.
+    @Published private(set) var noActivity = false
     @Published private(set) var activity: ActivityReading?
     @Published private(set) var rateRetrieved: Date?
     @Published private(set) var activityRetrieved: Date?
     @Published private(set) var previousRate: Double?
     @Published private(set) var account: String?
     @Published private(set) var organization: String?
-    @Published private var readStatus = ""
+    /// When the stored sign-in ends, for the menu.
+    @Published private(set) var signedInUntil: Date?
+    /// A message about something the owner just tried, such as opening Chrome. It lasts until the next visit.
+    @Published private(set) var notice = ""
     @Published private var cacheFailure: UsageCache.Failure?
-    private(set) var status: String {
-        get {
-            guard let cacheFailure, account != nil else { return readStatus }
-            let warning = cacheFailure == .markerUnavailable
-                ? "Couldn’t save this reading. Check that RabbitBar can write to its Application Support folder."
-                : "Couldn’t save this reading for the next visit."
-            return readStatus.isEmpty ? warning : "\(readStatus) \(warning)"
-        }
-        set { readStatus = newValue }
-    }
-    @Published private(set) var needsSignIn = false
-    @Published private(set) var needsChromeTab = false
-    @Published private(set) var busy = false
     @Published private(set) var visitID = 0
     @Published private(set) var loginEnabled = false
     @Published private(set) var loginMessage = ""
 
-    @Published private(set) var browser: UsageBrowser
-    private let nativeSource: UsageSource
-    private let chromeSource: UsageSource?
-    var canChooseBrowser: Bool { chromeSource != nil }
-    private var source: UsageSource { browser == .chrome ? chromeSource ?? nativeSource : nativeSource }
+    /// Set by `AppDelegate`. Called when the read that Use Chrome Sign-In started has finished, because the macOS
+    /// prompt takes focus and closes the transient popover.
+    var onShowRequested: (() -> Void)?
+
+    private let session: UsageSession
     private let defaults: UserDefaults
     private let cache: UsageCache
     private let recordDiagnostic: (UsageReadDiagnostic) -> Void
     private let now: () -> Date
     private let loginItem: LoginItemService
-    private static let preference = "personal-usage-browser"
+    private let openInChrome: (URL) async -> Bool
+    private let pause: (TimeInterval) async -> Void
+    private let version: String
+
+    private var sessionStatus: SessionStatus
     private var record: SavedUsage?
     private var generation = 0
     private var task: Task<Void, Never>?
+    private var runningTrigger: ReadTrigger?
+    private var waitTask: Task<Void, Never>?
     private var visitVisible = false
     private var displayedRate: Double?
     private var visitAnchor: Double?
     private var verifiedThisRun = false
     private var canRecordVisibleRate = false
-    private var signInCompletedDuringRead = false
-    // Counts verified readings, so a finished read can tell whether it verified the session itself.
-    private var verifiedReadCount = 0
-    private var boundChromeTab: Int?
-    private var latestOpen: UUID?
-    private var verifiedChromeReadRevision = 0
-    static let chromeOwnerKey = "confirmed-chrome-personal-owner"
+    /// Set by a valid session of another account or organization; only a verified reading clears it.
+    private var hiddenForOtherAccount = false
+    /// A look into Chrome came due while another read was running; that read gets one fresh check when it ends.
+    private var checkAgainAfterRead = false
+    /// End of a 429 wait. The schedule does not read before it.
+    private var retryAfter: Date?
+    private var lastReadEnded: Date?
+    private var scheduler: NSBackgroundActivityScheduler?
+    private var wakeObserver: NSObjectProtocol?
 
-    /// The installed app reuses a source-only failure marker across launches alongside its existing preferences.
-    convenience init(source: UsageSource, chromeSource: UsageSource? = nil) {
-        self.init(source: source, chromeSource: chromeSource, defaults: .standard,
-                  cacheFailureDirectory: URL.applicationSupportDirectory.appending(path: "io.laststance.RabbitBar/FailedCacheWrites"))
+    /// The sentence for the current state, or the waiting line while RabbitBar looks for a new sign-in.
+    var message: String {
+        if waitingForSignIn, state.awaitsSignIn { return UsageState.waitingText }
+        return state.message(showsReading: showsReading, savedThisSession: cacheFailure != nil)
     }
 
-    /// An injected preferences suite stays isolated. Reopen it with the same marker directory to model a relaunch.
-    init(source: UsageSource, chromeSource: UsageSource? = nil, defaults: UserDefaults,
+    /// Whether a reading is on screen.
+    var showsReading: Bool { rate != nil || noActivity || activity != nil }
+
+    /// Whether the reading on screen is drawn dimmed.
+    var dimsReading: Bool { state.reading == .dimmed }
+
+    /// A warning that the reading on screen could not be saved for the next visit.
+    var cacheWarning: String? {
+        guard let cacheFailure, account != nil else { return nil }
+        return cacheFailure == .markerUnavailable
+            ? "Couldn’t save this reading. Check that RabbitBar can write to its Application Support folder."
+            : "Couldn’t save this reading for the next visit."
+    }
+
+    /// Creates the model and settles what is on screen before the first read.
+    ///
+    /// Three things happen here, in this order. The leftovers of the 1.1.1 sources are removed once. Without a
+    /// bound owner the saved reading is discarded, because RabbitBar keeps nothing without one. With an owner and
+    /// the enrollment mark, the saved reading of that owner is shown with its date, after a restart too.
+    ///
+    /// - Parameters:
+    ///   - session: The owner of the CodeRabbit session.
+    ///   - defaults: Preferences for the cache. An injected suite stays isolated; reopen it with the same marker
+    ///     directory to model a relaunch.
+    ///   - now: The clock.
+    ///   - loginItem: The Launch at Login registration.
+    ///   - cacheFailureDirectory: Where the cache keeps its markers and receipt.
+    ///   - legacyFiles: Files and folders the 1.1.1 sources left on disk, removed with the upgrade cleanup.
+    ///   - openInChrome: Opens a URL in Google Chrome and reports whether that worked.
+    ///   - pause: Waits between two looks into Chrome; tests step it by hand.
+    ///   - version: The app version for the log line.
+    ///   - recordDiagnostic: Receives one diagnostic per read.
+    init(session: UsageSession, defaults: UserDefaults,
          now: @escaping () -> Date = Date.init, loginItem: LoginItemService = SMAppService.mainApp,
          cacheFailureDirectory: URL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+         legacyFiles: [URL] = [],
+         openInChrome: @escaping (URL) async -> Bool = UsageModel.openInChrome,
+         pause: @escaping (TimeInterval) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
+         version: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
          recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { $0.log() }) {
-        nativeSource = source
-        self.chromeSource = chromeSource
-        (chromeSource as? ChromeDashboardSource)?.selectionDefaults = defaults
+        self.session = session
         self.defaults = defaults
         self.cache = UsageCache(defaults: defaults, failureDirectory: cacheFailureDirectory)
         self.recordDiagnostic = recordDiagnostic
         self.now = now
         self.loginItem = loginItem
-        // Preserve a working app-owned session on upgrade. New installations use the passkey-capable browser.
-        let stored = defaults.string(forKey: Self.preference).flatMap(UsageBrowser.init(rawValue:))
-        let firstBrowser: UsageBrowser = defaults.data(forKey: UsageBrowser.app.cacheKey) == nil ? .chrome : .app
-        browser = chromeSource == nil ? .app : stored ?? firstBrowser
-        // An open browser window can sign out even while its usage is not on screen.
-        source.onIdentityInvalidated = { [weak self] in self?.invalidateSession(for: .app) }
-        chromeSource?.onIdentityInvalidated = { [weak self] in self?.invalidateSession(for: .chrome) }
-        attachSource()
-    }
+        self.openInChrome = openInChrome
+        self.pause = pause
+        self.version = version
+        let launch = session.launchStatus
+        sessionStatus = launch
+        signedInUntil = launch.signedInUntil
+        state = launch.enrolled ? .ready : .firstLaunch
 
-    private func attachSource() {
-        record = nil
-        cacheFailure = nil
-        if var saved = cache.snapshot(for: browser),
-           !saved.account.isEmpty, saved.organization.lowercased() == "laststance" {
+        removeLegacyState(files: legacyFiles)
+        if launch.owner == nil {
+            // The reset rule: without a bound owner RabbitBar keeps no reading.
+            cache.discard()
+        } else if var saved = cache.snapshot(), saved.account == launch.owner,
+                  saved.organization.lowercased() == CodeRabbitSession.organization {
             saved.discardPanelsWithoutValidDates(asOf: now())
             if saved.rate?.isValid != false, saved.activity?.isValid != false { record = saved }
         }
-        source.onDashboardReady = { [weak self] in self?.checkAfterSignIn() }
-    }
-
-    /// Switching profiles or browser stores must never publish a result left in flight by the old source.
-    func chooseBrowser(_ choice: UsageBrowser) {
-        guard choice != browser, choice == .app || canChooseBrowser else { return }
-        saveDisplayedRate()
-        source.onDashboardReady = nil
-        generation += 1
-        task?.cancel()
-        task = nil
-        busy = false
-        signInCompletedDuringRead = false
-        clearPresentation()
-        status = ""
-        needsSignIn = false
-        needsChromeTab = false
-        browser = choice
-        defaults.set(choice.rawValue, forKey: Self.preference)
-        attachSource()
         visitAnchor = record?.previousVisitRate
-        refresh()
+        // First launch shows no numbers, also after an upgrade that kept the 1.1.1 record.
+        present()
     }
 
-    /// AppKit starts a visit here. Chrome must reconfirm its external session before showing any figures.
+    /// Removes what the 1.1.1 sources left behind, once: the browser choice, the bound tab, the App Window record
+    /// and the WebKit data of the app-owned session.
+    private func removeLegacyState(files: [URL]) {
+        guard !defaults.bool(forKey: Self.legacyCleanupKey) else { return }
+        defaults.removeObject(forKey: "personal-usage-browser")
+        defaults.removeObject(forKey: "confirmed-chrome-personal-tab-v1")
+        cache.discardAppWindowRecord()
+        for file in files { try? FileManager.default.removeItem(at: file) }
+        defaults.set(true, forKey: Self.legacyCleanupKey)
+    }
+
+    // MARK: Schedule
+
+    /// Starts the 30-minute schedule and the wake observer, and reads once. Called once by `AppDelegate`.
+    ///
+    /// The schedule is an `NSBackgroundActivityScheduler`, so macOS may move a run by some minutes. A plain timer
+    /// stops during sleep and can be slowed by App Nap.
+    func activate() {
+        let background = NSBackgroundActivityScheduler(identifier: "io.laststance.RabbitBar.refresh")
+        background.repeats = true
+        background.interval = Self.refreshInterval
+        background.tolerance = 5 * 60
+        background.qualityOfService = .utility
+        background.schedule { [weak self] completion in
+            // The completion handler runs on every path, or macOS stops scheduling the activity.
+            Task { @MainActor in
+                await self?.scheduledRead()?.value
+                completion(.finished)
+            }
+        }
+        scheduler = background
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.didWake() }
+        }
+        scheduledRead()
+    }
+
+    /// One background read, when one may run: not at first launch, not while permission is needed, and not
+    /// during a 429 wait. The schedule, the launch and the wake call it.
+    ///
+    /// - Returns: The read, or `nil` when none was started.
+    @discardableResult func scheduledRead() -> Task<Void, Never>? {
+        // Only the owner's press of Use Chrome Sign-In reads in these two states.
+        guard readsWithoutThePress else { return nil }
+        // A 429 holds back every read the owner did not ask for.
+        if let retryAfter, now() < retryAfter { return nil }
+        return load(.scheduled)
+    }
+
+    /// One catch-up read after the Mac wakes, when the last read is older than the schedule's interval.
+    @discardableResult func didWake() -> Task<Void, Never>? {
+        if let lastReadEnded, now().timeIntervalSince(lastReadEnded) < Self.refreshInterval { return nil }
+        return scheduledRead()
+    }
+
+    /// Whether a read may start without the owner pressing Use Chrome Sign-In.
+    private var readsWithoutThePress: Bool { sessionStatus.enrolled && state != .permissionNeeded }
+
+    // MARK: Visits
+
+    /// AppKit starts a visit here. The last reading stays on screen while a new read runs.
     func willOpen() {
         visitID += 1
         visitAnchor = record?.previousVisitRate
         displayedRate = nil
-        // Chrome can change accounts externally. The App Window may reuse a verified reading for one minute.
-        let expiredReading = (rate != nil || activity != nil) && !isFresh
-        if browser == .chrome || expiredReading {
-            clearPresentation()
-            needsSignIn = false
-            needsChromeTab = false
-            status = ""
-        }
-        updateDelta()
+        notice = ""
+        // The system clock may have moved back since the reading was saved.
+        present()
         updateLoginState()
-        if !isFresh { load(.check) }
+        guard readsWithoutThePress, !isFresh else { return }
+        load(.popover)
     }
 
     func didShow() {
@@ -237,7 +297,7 @@ struct UsageReadDiagnostic {
 
     func didClose() { saveDisplayedRate() }
 
-    /// Closing or leaving a source records only the verified rate the owner actually saw there.
+    /// Closing records only the verified rate the owner actually saw.
     private func saveDisplayedRate() {
         if let displayedRate, var saved = record {
             saved.previousVisitRate = displayedRate
@@ -247,122 +307,227 @@ struct UsageReadDiagnostic {
         displayedRate = nil
     }
 
-    /// Coalesces refresh requests. Await the returned task to observe when this read was applied or discarded.
-    @discardableResult func refresh() -> Task<Void, Never> { load(.read) }
+    // MARK: Reads
 
-    /// Settings and the source-recovery button let the owner explicitly bind the active official Chrome tab.
-    func chooseCurrentChromeTab() {
-        guard browser == .chrome, !busy else { return }
-        latestOpen = nil
-        load(.pick)
+    /// Refresh, pressed by the owner. It ends a 429 wait once. Coalesces with a read already running.
+    ///
+    /// - Returns: The read. Await it to observe when the result was applied.
+    @discardableResult func refresh() -> Task<Void, Never> {
+        // Before the owner pressed Use Chrome Sign-In there is nothing a refresh may read.
+        guard sessionStatus.enrolled else { return Task {} }
+        return load(.refresh)
     }
 
-    @discardableResult private func load(_ intent: DashboardRead) -> Task<Void, Never> {
+    /// Use Chrome Sign-In: the only read that may show the Keychain prompt.
+    ///
+    /// A silent read that is still running cannot do what the press asks for, so it is cancelled and logged as
+    /// `cancelled`. When the read finishes, the popover is asked back on screen.
+    ///
+    /// - Returns: The read.
+    @discardableResult func useChromeSignIn() -> Task<Void, Never> {
+        if task != nil, runningTrigger != .signIn { cancelRead() }
+        return load(.signIn)
+    }
+
+    /// Drops the running read: its result will change nothing.
+    private func cancelRead() {
+        generation += 1
+        task?.cancel()
+        task = nil
+        runningTrigger = nil
+        busy = false
+        readingSignIn = false
+        checkAgainAfterRead = false
+    }
+
+    @discardableResult private func load(_ trigger: ReadTrigger) -> Task<Void, Never> {
+        // One read at a time: opening and refreshing during a read share it.
         if let task { return task }
         busy = true
+        readingSignIn = trigger == .signIn
+        runningTrigger = trigger
         let owner = generation
-        let readingBrowser = browser
-        let chromeVisit = browser == .chrome ? visitID : nil
-        let tabID = browser == .chrome ? boundChromeTab : nil
-        let started = Task { [weak self, source] in
+        let started = Task { [weak self, session] in
             guard let self else { return }
             let requestID = UUID()
-            let verifiedBefore = self.verifiedReadCount
             let start = DispatchTime.now().uptimeNanoseconds
-            var outcome = UsageReadDiagnostic.Outcome.superseded
-            // Discarded generations still performed a read. Coalesced callers never create another event.
+            var code = ReadLogCode.cancelled
+            var detail: String?
+            // A cancelled read still performed a read. Coalesced callers never create another event.
             defer {
                 let elapsed = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-                self.recordDiagnostic(UsageReadDiagnostic(browser: readingBrowser, operation: intent,
-                    outcome: outcome, durationMilliseconds: elapsed, requestID: requestID))
+                self.recordDiagnostic(UsageReadDiagnostic(trigger: trigger, outcome: code, detail: detail,
+                                                          durationMilliseconds: elapsed, requestID: requestID,
+                                                          version: self.version))
             }
-            let observation: Result<PageResult, Error>
-            do { observation = .success(try await source.read(intent, tabID: tabID)) }
-            catch { observation = .failure(error) }
+            let result = await session.read(trigger)
             guard owner == self.generation else { return }
-
-            // A reopened Chrome visit may belong to another profile even if the first load is still pending.
-            let reopened = chromeVisit.map { $0 != self.visitID } ?? false
-            var recheckVisit = reopened
-            defer {
-                // A sign-in during this read needs one check unless this read itself verified the session.
-                let retry = recheckVisit || (self.signInCompletedDuringRead && self.verifiedReadCount == verifiedBefore)
-                self.signInCompletedDuringRead = false
-                self.busy = false
-                self.task = nil
-                if retry { self.load(.check) }
-            }
-            if reopened {
-                guard intent == .pick else { return }
-                // Only a completed selection can bind a tab for the new visit. Preserve errors from the attempted pick.
-                if case .success(let result) = observation {
-                    guard let identity = result.verifiedIdentity,
-                          let tabID = result.tabID, tabID > 0 else {
-                        recheckVisit = false
-                        self.requestChromeTab(result.message ?? "Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab.")
-                        outcome = .chooseTab
-                        return
-                    }
-                    if !self.bindChromeTab(result, account: identity.account) {
-                        recheckVisit = false
-                        outcome = .chooseTab
-                    }
-                    return
-                }
-                recheckVisit = false
-            }
-            switch observation {
-            case .success(let result):
-                outcome = self.receive(result, intent: intent)
-            case .failure(let error):
-                switch error {
-                case DashboardError.transport(let reason):
-                    self.showOffline(reason)
-                    outcome = .offline
-                case DashboardError.unavailable(let reason):
-                    self.clearPresentation()
-                    self.needsSignIn = false
-                    self.needsChromeTab = false
-                    self.status = reason
-                    outcome = .unavailable
-                default:
-                    self.clearPresentation()
-                    self.status = "Couldn’t read Personal Usage. Open the dashboard or refresh to try again."
-                    outcome = error is CancellationError ? .cancelled : .unavailable
-                }
-            }
+            (code, detail) = self.receive(result)
+            self.lastReadEnded = self.now()
+            self.busy = false
+            self.readingSignIn = false
+            self.task = nil
+            self.runningTrigger = nil
+            // The macOS prompt closed the popover; show the result without another click.
+            if trigger == .signIn { self.onShowRequested?() }
+            // A look into Chrome that came due during this read still happens, unless this read found the session.
+            let again = self.checkAgainAfterRead && self.state != .ready
+            self.checkAgainAfterRead = false
+            if again { self.load(.waiting) }
         }
         task = started
         return started
     }
 
-    /// Opens the active source and presents an explicit Chrome tab choice in the requesting session.
+    /// Applies one read's outcome and returns what the log line says about it.
+    private func receive(_ result: SessionRead) -> (ReadLogCode, String?) {
+        sessionStatus = result.status
+        signedInUntil = result.status.signedInUntil
+        switch result.outcome {
+        case .superseded:
+            // The session changed under this read, so it wrote nothing and what is on screen stays.
+            return (.superseded, nil)
+        case .ready(let reading, let account, let organization):
+            return (accept(reading, account: account, organization: organization), nil)
+        case .noSignIn: settle(.noSignIn)
+        case .signInExpired: settle(.signInExpired)
+        case .permissionNeeded: settle(.permissionNeeded)
+        case .differentAccount: settle(.differentAccount)
+        case .formatChanged(let rule): settle(.formatChanged(rule: rule))
+        case .unavailable(let status, let until):
+            retryAfter = until
+            settle(.unavailable(status: status))
+        case .offline: settle(.offline)
+        case .unexpected(let code): settle(.unexpected(code: code))
+        }
+        return (state.logCode ?? .unexpected, state.logDetail)
+    }
+
+    /// Enters a state that carries no new reading and draws the saved one the way that state asks for.
+    private func settle(_ next: UsageState) {
+        state = next
+        // Another account's session hides the reading until the owner's account is verified again.
+        if next == .differentAccount { hiddenForOtherAccount = true }
+        // A saved reading on screen is not the rate of this visit, and it carries no comparison.
+        canRecordVisibleRate = false
+        present()
+        previousRate = nil
+        // The wait goes on while a sign-in is still missing or the network is in the way.
+        switch next {
+        case .noSignIn, .signInExpired, .offline, .unavailable: break
+        default: endWait()
+        }
+    }
+
+    /// Takes a verified reading: saves it, shows it and keeps the previous-visit comparison for the same person.
+    private func accept(_ reading: CodeRabbitUsage.UsageReading, account: String, organization: String) -> ReadLogCode {
+        // Keep a prior-visit comparison only across observations of precisely the same person and organization.
+        let same = record?.account == account && record?.organization.lowercased() == organization.lowercased()
+        if !same { visitAnchor = nil; displayedRate = nil }
+        let timestamp = now()
+        let rate = reading.refill.rate
+        let snapshot = SavedUsage(account: account, organization: organization,
+                                  rate: rate, rateRetrieved: timestamp,
+                                  activity: reading.activity, activityRetrieved: timestamp,
+                                  previousVisitRate: same ? record?.previousVisitRate : nil,
+                                  noActivity: rate == nil ? true : nil)
+        record = snapshot
+        verifiedThisRun = true
+        hiddenForOtherAccount = false
+        retryAfter = nil
+        canRecordVisibleRate = rate != nil
+        state = .ready
+        endWait()
+        // A failed commit clears the old comparison before the new reading becomes visible.
+        persist()
+        show(snapshot)
+        switch cacheFailure {
+        case .markerUnavailable: return .cacheMarkerUnavailable
+        case .write: return .cacheWriteFailed
+        case nil: return .ready
+        }
+    }
+
+    private var isFresh: Bool {
+        guard verifiedThisRun, state == .ready, cacheFailure == nil,
+              let rateRetrieved, let activityRetrieved else { return false }
+        let elapsed = now().timeIntervalSince(min(rateRetrieved, activityRetrieved))
+        return (0...60).contains(elapsed)
+    }
+
+    // MARK: Chrome
+
+    /// Opens CodeRabbit's sign-in page in Google Chrome and looks for the new session every 3 seconds for two
+    /// minutes. Called by Sign In to CodeRabbit.
+    ///
+    /// - Returns: The task that opens Chrome. The wait runs on after it.
+    @discardableResult func signInToCodeRabbit() -> Task<Void, Never> {
+        Task { [weak self] in
+            guard let self, await self.open(Self.loginURL) else { return }
+            self.beginWait()
+        }
+    }
+
+    /// Opens the official Personal Usage page in Google Chrome. Called by Open Personal Usage and Open CodeRabbit.
     @discardableResult func openDashboard() -> Task<Void, Never> {
-        let request = UUID()
-        latestOpen = request
-        let owner = generation
-        let visit = visitID
-        let revision = verifiedChromeReadRevision
-        let tab = browser == .chrome ? boundChromeTab : nil
-        return Task { [weak self, source] in
-            let result = await source.openDashboard(tabID: tab)
-            guard let self, latestOpen == request, generation == owner, visitID == visit,
-                  verifiedChromeReadRevision == revision, browser == .chrome, boundChromeTab == tab else { return }
-            switch result {
-            case .opened: return
-            case .failed(let message):
-                status = message
-            case .chooseTab(let message):
-                // A reading already in flight for that missing or ambiguous tab can no longer restore its figures.
-                generation += 1
-                task?.cancel()
-                task = nil
-                busy = false
-                signInCompletedDuringRead = false
-                requestChromeTab(message)
+        Task { [weak self] in _ = await self?.open(Self.dashboardURL) }
+    }
+
+    /// Opens a page in Google Chrome, the only browser whose store RabbitBar reads. A failure keeps what is on
+    /// screen and says why.
+    private func open(_ url: URL) async -> Bool {
+        let opened = await openInChrome(url)
+        notice = opened ? "" : "Google Chrome isn’t installed."
+        return opened
+    }
+
+    /// Asks Launch Services to open a URL with Google Chrome. No Apple event is sent, so macOS never asks for
+    /// permission to control Chrome.
+    ///
+    /// - Parameter url: The page to open.
+    /// - Returns: `false` when Chrome is not installed or the open failed.
+    static func openInChrome(_ url: URL) async -> Bool {
+        guard let chrome = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") else {
+            return false
+        }
+        return await withCheckedContinuation { continuation in
+            NSWorkspace.shared.open([url], withApplicationAt: chrome, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                continuation.resume(returning: error == nil)
             }
         }
     }
+
+    /// Looks into Chrome every 3 seconds for two minutes, until a session is found or the state stops waiting for
+    /// one. After that, opening the popover and the schedule keep looking.
+    private func beginWait() {
+        waitTask?.cancel()
+        waitingForSignIn = true
+        waitTask = Task { [weak self] in
+            for _ in 0..<Self.waitChecks {
+                await self?.pause(Self.waitStep)
+                guard let self, !Task.isCancelled else { return }
+                if self.task != nil {
+                    // Another read is running; it gets one fresh check when it ends without a session.
+                    self.checkAgainAfterRead = true
+                    continue
+                }
+                await self.load(.waiting).value
+                guard !Task.isCancelled else { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.waitingForSignIn = false
+            self.waitTask = nil
+        }
+    }
+
+    private func endWait() {
+        waitTask?.cancel()
+        waitTask = nil
+        waitingForSignIn = false
+    }
+
+    // MARK: Settings
+
     func quit() { NSApp.terminate(nil) }
 
     /// Changes the login item only from the user's switch. Read back macOS's effective setting.
@@ -385,193 +550,57 @@ struct UsageReadDiagnostic {
             ? "Allow this app in System Settings → General → Login Items & Extensions." : ""
     }
 
-    private var isFresh: Bool {
-        guard verifiedThisRun, status.isEmpty, let rateRetrieved, let activityRetrieved else { return false }
-        let elapsed = now().timeIntervalSince(min(rateRetrieved, activityRetrieved))
-        return (0...60).contains(elapsed)
-    }
+    // MARK: Presentation
 
-    private func checkAfterSignIn() {
-        if task != nil { signInCompletedDuringRead = true }
-        else if !isFresh { refresh() }
-    }
-
-    private func invalidateSession(for owner: UsageBrowser) {
-        // Discard a signed-out store's saved identity without disturbing another store's live read.
-        guard owner == browser else {
-            cache.discard(owner)
+    /// Draws the last verified reading the way the current state asks for, or clears it.
+    ///
+    /// A saved reading appears only after the owner enrolled, only for the bound owner, and never while another
+    /// account's session is the last thing Chrome showed.
+    private func present() {
+        // The system clock may have moved back since this record was restored or read.
+        record?.discardPanelsWithoutValidDates(asOf: now())
+        guard state.reading != .hidden, !hiddenForOtherAccount, sessionStatus.enrolled,
+              let record, record.account == sessionStatus.owner,
+              record.hasRefill || record.activity != nil else {
+            clearPresentation()
             return
         }
-        generation += 1
-        task?.cancel()
-        task = nil
-        busy = false
-        signInCompletedDuringRead = false
-        forgetIdentity()
-        status = "Confirm your laststance account in Personal Usage."
-    }
-
-    /// A confirmed explicit selection may switch accounts before the reopened popover gets its own reading.
-    private func bindChromeTab(_ sample: PageResult, account: String) -> Bool {
-        // Chrome may exit between delivering the sample and the coordinator accepting it.
-        if let chrome = chromeSource as? ChromeDashboardSource, !chrome.confirmSelection(sample, account: account) {
-            requestChromeTab("Chrome changed while reading. Select your Personal Usage tab, then choose Use Current Chrome Tab.")
-            return false
-        }
-        // A connection error on the next read must never bring the former owner's figures back.
-        if let record, record.account != account { forgetIdentity() }
-        boundChromeTab = sample.tabID
-        verifiedChromeReadRevision += 1
-        defaults.set(account, forKey: Self.chromeOwnerKey)
-        return true
-    }
-
-    private func receive(_ result: PageResult, intent: DashboardRead) -> UsageReadDiagnostic.Outcome {
-        if browser == .chrome, result.state == "chooseTab" {
-            requestChromeTab(result.message ?? "Select your Personal Usage tab in Chrome, then choose Use Current Chrome Tab.")
-            return .chooseTab
-        }
-        guard let (identity, org) = result.verifiedIdentity else {
-            forgetIdentity()
-            needsSignIn = result.state == "signin"
-            status = result.message ?? (needsSignIn ? "Sign in to see your Personal Usage." : "Open Personal Usage and confirm your laststance account.")
-            if needsSignIn { return .signIn }
-            return result.state == "scope" || result.state == "ready" ? .unverified : .unavailable
-        }
-        if browser == .chrome {
-            // A browser may reuse a tab after a profile change. Only an explicit choice can replace its owner.
-            let expected = defaults.string(forKey: Self.chromeOwnerKey) ?? record?.account
-            if let expected, expected != identity, intent != .pick {
-                requestChromeTab("The Chrome account changed. Select your Personal Usage tab, then choose Use Current Chrome Tab.")
-                return .chooseTab
-            }
-            guard bindChromeTab(result, account: identity) else { return .chooseTab }
-        }
-        // Keep a prior-visit comparison only across observations of precisely the same person and organization.
-        let same = record?.account == identity && record?.organization.lowercased() == org.lowercased()
-        if !same { visitAnchor = nil; displayedRate = nil }
-        let validRate = result.rate.flatMap { $0.isValid ? $0 : nil }
-        let validActivity = result.activity.flatMap { $0.isValid ? $0 : nil }
-        let timestamp = now()
-        let document = browser == .chrome ? result.chromeDocument : nil
-        // The helper may reuse a document that Chrome reloaded after our previous visit.
-        let matchesSavedDocument = document.map {
-            $0.tabID == record?.tabID && $0.timeOrigin == record?.documentTimeOrigin
-        } ?? false
-        let sameDocument = same && result.reusedDocument == true && matchesSavedDocument
-        func retrievalDate(_ previous: Date?, unchanged: Bool) -> Date {
-            guard sameDocument, unchanged, let previous, (0...60).contains(timestamp.timeIntervalSince(previous)) else {
-                return timestamp
-            }
-            return previous
-        }
-        let rateTime = retrievalDate(record?.rateRetrieved, unchanged: validRate == record?.rate)
-        let chartTime = retrievalDate(record?.activityRetrieved, unchanged: validActivity == record?.activity)
-        let snapshot = SavedUsage(account: identity, organization: org,
-                                  rate: validRate, rateRetrieved: validRate == nil ? nil : rateTime,
-                                  activity: validActivity, activityRetrieved: validActivity == nil ? nil : chartTime,
-                                  previousVisitRate: same ? record?.previousVisitRate : nil,
-                                  tabID: document?.tabID, documentTimeOrigin: document?.timeOrigin)
-        record = snapshot
-        verifiedThisRun = true
-        verifiedReadCount += 1
-        canRecordVisibleRate = validRate != nil
-        needsSignIn = false
-        needsChromeTab = false
-        let outcome: UsageReadDiagnostic.Outcome
-        switch (validRate, validActivity) {
-        case (nil, nil):
-            status = result.message ?? "Refill rate and daily activity are unavailable."
-            outcome = .unavailable
-        case (nil, _):
-            status = "Refill rate unavailable. You can inspect the official dashboard."
-            outcome = .partial
-        case (_, nil):
-            status = "Daily activity unavailable. You can inspect the official dashboard."
-            outcome = .partial
-        default:
-            status = ""
-            outcome = .ready
-        }
-        // A failed commit clears the old comparison before the new reading becomes visible.
-        persist()
-        show(snapshot)
-        switch cacheFailure {
-        case .markerUnavailable: return .cacheMarkerUnavailable
-        case .write: return .cacheWriteFailed
-        case nil: return outcome
-        }
+        show(record)
     }
 
     private func show(_ snapshot: SavedUsage) {
         account = snapshot.account
         organization = snapshot.organization
         rate = snapshot.rate
+        noActivity = snapshot.noActivity == true
         rateRetrieved = snapshot.rateRetrieved
         activity = snapshot.activity
         activityRetrieved = snapshot.activityRetrieved
         updateDelta()
     }
 
+    /// The comparison belongs to a reading verified in this run; a saved one shows none.
     private func updateDelta() {
-        previousRate = rate != nil && rate?.hourly != visitAnchor ? visitAnchor : nil
-    }
-
-    private func showOffline(_ reason: String) {
-        // The system clock may have moved back since this snapshot was restored or read.
-        record?.discardPanelsWithoutValidDates(asOf: now())
-        if let record, record.rate != nil || record.activity != nil {
-            show(record)
-        } else {
-            clearPresentation()
-        }
-        canRecordVisibleRate = false
-        previousRate = nil
-        needsSignIn = false
-        let cached = rate != nil || activity != nil
-        if cached, cacheFailure != nil { status = "Offline · Showing the last reading from this session. Refresh to retry." }
-        else { status = cached ? "Offline · Showing the last saved reading. Refresh to retry." : reason }
+        let live = state == .ready && verifiedThisRun
+        previousRate = live && rate != nil && rate?.hourly != visitAnchor ? visitAnchor : nil
     }
 
     private func clearPresentation() {
         account = nil
         organization = nil
         rate = nil
+        noActivity = false
         activity = nil
         rateRetrieved = nil
         activityRetrieved = nil
         previousRate = nil
-        verifiedThisRun = false
         canRecordVisibleRate = false
-    }
-
-    private func requestChromeTab(_ message: String) {
-        // An Open started before this choice was required can no longer replace its instructions.
-        verifiedChromeReadRevision += 1
-        clearPresentation()
-        displayedRate = nil
-        needsSignIn = false
-        needsChromeTab = true
-        status = message
-    }
-
-    private func forgetIdentity() {
-        // An Open started for the revoked identity can no longer replace the recovery instructions.
-        verifiedChromeReadRevision += 1
-        clearPresentation()
-        needsSignIn = false
-        needsChromeTab = false
-        record = nil
-        visitAnchor = nil
-        displayedRate = nil
-        cache.discard(browser)
-        cacheFailure = nil
     }
 
     private func persist() {
         guard let record else { return }
         do {
-            try cache.save(record, for: browser)
+            try cache.save(record)
             cacheFailure = nil
         } catch {
             // Keep the verified live reading, but a failed save cannot vouch for the preceding visit.

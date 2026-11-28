@@ -358,6 +358,24 @@ enum CodeRabbitUsage {
     }
 }
 
+extension CodeRabbitUsage.Refill {
+    /// The refill card in the app's own type, as `UsageModel` saves and shows it.
+    ///
+    /// - Returns: The reading for a bounded or an open-ended band, or `nil` when the window held no activity.
+    var rate: RateReading? {
+        switch self {
+        case .bounded(let hourly, let used, let threshold, let percent, _, let observedText):
+            return RateReading(hourly: hourly, used: used, threshold: threshold, percent: Double(percent),
+                               observed: observedText)
+        case .openEnded(let hourly, let used, _, let observedText):
+            // No upper bound: the card shows the count alone.
+            return RateReading(hourly: hourly, used: used, threshold: nil, percent: nil, observed: observedText)
+        case .noActivity:
+            return nil
+        }
+    }
+}
+
 // MARK: Wire shapes
 
 /// Payload of `session.getSession` under the envelope. Only `currentOrgId` is declared, so tokens are never decoded.

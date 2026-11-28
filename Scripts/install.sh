@@ -146,13 +146,12 @@ cleanup() {
     rm -rf "$stage"
 }
 trap cleanup EXIT
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS"
 install -m 755 "$products/RabbitBar" "$app/Contents/MacOS/RabbitBar"
 install -m 644 Packaging/Info.plist "$app/Contents/Info.plist"
-ditto "$products/RabbitBar_RabbitBar.bundle" "$app/Contents/Resources/RabbitBar_RabbitBar.bundle"
 choose_identity
-codesign --force --sign "$sign_identity" --options runtime --timestamp=none \
-    --entitlements Packaging/RabbitBar.entitlements "$app" >&2
+# The app needs no entitlement: it sends no Apple events and runs outside the sandbox.
+codesign --force --sign "$sign_identity" --options runtime --timestamp=none "$app" >&2
 codesign --verify --strict "$app" >&2
 if [[ -L "$dest" ]]; then
     echo "install: A symbolic link occupies $dest. fix: remove that link or set RABBITBAR_INSTALL_DIR, then rerun ./Scripts/install.sh" >&2

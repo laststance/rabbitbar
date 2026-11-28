@@ -1,0 +1,162 @@
+import Foundation
+
+/// The code one read writes to the log as `outcome=`.
+///
+/// The first nine are the states a read can end in. The last four are outcomes of the read itself that leave the
+/// state as it was: a read that a newer session overtook, a read the owner replaced, and two failed cache writes.
+/// A test pins this list and checks that the README's table names every code.
+enum ReadLogCode: String, CaseIterable {
+    case ready
+    case noSignIn = "no_sign_in"
+    case signInExpired = "sign_in_expired"
+    case permissionNeeded = "permission_needed"
+    case differentAccount = "different_account"
+    case formatChanged = "format_changed"
+    case unavailable
+    case offline
+    case unexpected
+    case superseded
+    case cancelled
+    case cacheWriteFailed = "cache_write_failed"
+    case cacheMarkerUnavailable = "cache_marker_unavailable"
+}
+
+/// How a state draws the last verified reading.
+enum ReadingPresentation {
+    /// With its retrieval date, as usual.
+    case shown
+    /// With its retrieval date and dimmed, because it can no longer be refreshed without the owner.
+    case dimmed
+    /// Not at all.
+    case hidden
+}
+
+/// The one button a state offers besides Refresh.
+enum UsageAction {
+    /// Reads Chrome's cookie store with the Keychain prompt allowed.
+    case useChromeSignIn
+    /// Opens CodeRabbit's sign-in page in Google Chrome and waits for the new session.
+    case signIn
+    /// Opens CodeRabbit in Google Chrome so the owner can switch account or organization.
+    case openCodeRabbit
+}
+
+/// What the popover shows. `UsageModel` publishes one value and `PopoverView` switches on it.
+///
+/// A read in progress is not a state of its own: the model publishes `busy` beside it, so the last reading stays
+/// on screen while the read runs.
+enum UsageState: Equatable {
+    /// The owner has not completed Use Chrome Sign-In in this version.
+    case firstLaunch
+    /// A verified reading exists.
+    case ready
+    /// Chrome holds no usable CodeRabbit sign-in and no owner is bound.
+    case noSignIn
+    /// The stored session ended and Chrome holds no newer one.
+    case signInExpired
+    /// macOS did not release the Chrome Safe Storage key, or would have had to ask.
+    case permissionNeeded
+    /// A valid session belongs to another account, or has another organization selected.
+    case differentAccount
+    /// A response broke the validation rule named here.
+    case formatChanged(rule: String)
+    /// The server refused or was busy.
+    case unavailable(status: String)
+    /// The request did not reach the server in time.
+    case offline
+    /// Chrome's store or RabbitBar's Keychain item could not be read or written.
+    case unexpected(code: String)
+
+    /// The log code of a read that ended in this state. First launch is never the end of a read.
+    var logCode: ReadLogCode? {
+        switch self {
+        case .firstLaunch: return nil
+        case .ready: return .ready
+        case .noSignIn: return .noSignIn
+        case .signInExpired: return .signInExpired
+        case .permissionNeeded: return .permissionNeeded
+        case .differentAccount: return .differentAccount
+        case .formatChanged: return .formatChanged
+        case .unavailable: return .unavailable
+        case .offline: return .offline
+        case .unexpected: return .unexpected
+        }
+    }
+
+    /// The extra log field of the three states that name their cause, so it can be found without the source.
+    var logDetail: String? {
+        switch self {
+        case .formatChanged(let rule): return "rule=\(rule)"
+        case .unavailable(let status): return "status=\(status)"
+        case .unexpected(let code): return "error=\(code)"
+        default: return nil
+        }
+    }
+
+    /// How the last verified reading is drawn.
+    var reading: ReadingPresentation {
+        switch self {
+        case .ready, .unavailable, .offline, .unexpected:
+            return .shown
+        case .signInExpired, .permissionNeeded, .formatChanged:
+            return .dimmed
+        case .firstLaunch, .noSignIn, .differentAccount:
+            // Expiry says nothing about whose data it is; another account does, so its reading is hidden.
+            return .hidden
+        }
+    }
+
+    /// The button this state offers.
+    var action: UsageAction? {
+        switch self {
+        case .firstLaunch, .permissionNeeded: return .useChromeSignIn
+        case .noSignIn, .signInExpired: return .signIn
+        case .differentAccount: return .openCodeRabbit
+        default: return nil
+        }
+    }
+
+    /// Whether RabbitBar keeps looking in Chrome for a new sign-in while in this state (session rule 5).
+    var awaitsSignIn: Bool { self == .noSignIn || self == .signInExpired }
+
+    /// The sentence the popover shows for this state.
+    ///
+    /// - Parameters:
+    ///   - showsReading: Whether a saved reading is on screen below the sentence.
+    ///   - savedThisSession: Whether that reading could not be written to disk, so it lasts only until RabbitBar quits.
+    /// - Returns: The text, or an empty string when the state needs none.
+    func message(showsReading: Bool, savedThisSession: Bool = false) -> String {
+        switch self {
+        case .ready:
+            return ""
+        case .firstLaunch:
+            return "RabbitBar reads your CodeRabbit sign-in from Google Chrome, so your usage appears here even when Chrome is closed."
+        case .noSignIn:
+            return "No CodeRabbit sign-in was found in Chrome."
+        case .signInExpired:
+            return "Your CodeRabbit sign-in has ended. Sign in again in Chrome."
+        case .permissionNeeded:
+            return "RabbitBar needs permission to use “Chrome Safe Storage” to read your CodeRabbit sign-in. Press Use Chrome Sign-In and choose Always Allow."
+        case .differentAccount:
+            return "CodeRabbit is signed in to a different account or organization. Switch to laststance in CodeRabbit, then press Refresh."
+        case .formatChanged:
+            return "CodeRabbit changed its usage data, so RabbitBar can’t read it until it is updated."
+        case .unavailable:
+            return showsReading
+                ? "Couldn’t refresh Personal Usage · Showing the last saved reading. Refresh to retry."
+                : "Couldn’t read Personal Usage. Refresh to try again."
+        case .offline:
+            guard showsReading else { return "Couldn’t reach CodeRabbit. Check your connection, then press Refresh." }
+            return savedThisSession
+                ? "Offline · Showing the last reading from this session. Refresh to retry."
+                : "Offline · Showing the last saved reading. Refresh to retry."
+        case .unexpected:
+            return "RabbitBar hit an unexpected error. The log has the details."
+        }
+    }
+
+    /// Shown under Use Chrome Sign-In, so the macOS prompt is expected and answered in the way that lasts.
+    static let keychainHint = "macOS will ask for your Mac login password to use “Chrome Safe Storage”. Choose Always Allow."
+    /// Shown instead of a state's sentence while RabbitBar looks for a new sign-in every few seconds.
+    static let waitingText = "Waiting for your sign-in in Chrome…"
+}
