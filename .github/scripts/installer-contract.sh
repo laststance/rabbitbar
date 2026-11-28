@@ -1,0 +1,121 @@
+#!/bin/bash
+# Checks the contract of Scripts/install.sh: flags, stdout, STILL_RUNNING and RELAUNCH_FAILED.
+# Every install goes into a fresh temporary folder, and quit and relaunch use stand-in processes
+# and a fake `open`, so no real RabbitBar is ever started.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+export RABBITBAR_SIGN_IDENTITY="-"
+
+work="$(mktemp -d)"
+standin_pid=""
+finish() {
+    [[ -n "$standin_pid" ]] && kill -KILL "$standin_pid" 2>/dev/null || true
+    rm -rf "$work"
+}
+trap finish EXIT
+
+fail() {
+    echo "::error::installer contract: $1" >&2
+    for file in "$work"/out "$work"/err; do
+        [[ -f "$file" ]] && { echo "--- $file" >&2; cat "$file" >&2; }
+    done
+    exit 1
+}
+
+# Runs the installer with the given arguments; sets status, stdout in $work/out, stderr in $work/err.
+run_install() {
+    status=0
+    ./Scripts/install.sh "$@" >"$work/out" 2>"$work/err" || status=$?
+}
+
+# A fake `open` that only records its arguments, placed first on PATH.
+mkdir -p "$work/bin"
+cat >"$work/bin/open" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$FAKE_OPEN_LOG"
+exit 0
+EOF
+chmod +x "$work/bin/open"
+export PATH="$work/bin:$PATH"
+
+# A stand-in for RabbitBar: "ignore-term" ignores SIGTERM, otherwise SIGTERM ends it.
+cat >"$work/standin.c" <<'EOF'
+#include <signal.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "ignore-term") == 0) signal(SIGTERM, SIG_IGN);
+    for (;;) pause();
+}
+EOF
+cc -o "$work/standin" "$work/standin.c"
+
+# Creates <dir>/RabbitBar.app holding the stand-in with RabbitBar's bundle identifier.
+make_standin_bundle() {
+    local app="$1/RabbitBar.app"
+    mkdir -p "$app/Contents/MacOS"
+    cp "$work/standin" "$app/Contents/MacOS/RabbitBar"
+    /usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string io.laststance.RabbitBar' \
+        -c 'Add :CFBundleExecutable string RabbitBar' "$app/Contents/Info.plist" >/dev/null
+}
+
+echo "check: an unknown flag exits 2 with the usage line" >&2
+run_install --bogus
+[[ "$status" -eq 2 ]] || fail "--bogus exited $status, expected 2"
+grep -q "usage:" "$work/err" || fail "--bogus printed no usage line on stderr"
+[[ ! -s "$work/out" ]] || fail "--bogus printed on stdout"
+
+echo "check: --help exits 0 and names the flags and variables" >&2
+run_install --help
+[[ "$status" -eq 0 ]] || fail "--help exited $status, expected 0"
+for word in --open RABBITBAR_SIGN_IDENTITY RABBITBAR_INSTALL_DIR; do
+    grep -q -- "$word" "$work/out" || fail "--help does not name $word"
+done
+
+echo "check: a plain install prints exactly the installed path and launches nothing" >&2
+dir="$(mktemp -d "$work/plain.XXXXXX")"
+export FAKE_OPEN_LOG="$work/open-plain.log"
+RABBITBAR_INSTALL_DIR="$dir" run_install
+[[ "$status" -eq 0 ]] || fail "plain install exited $status"
+[[ "$(cat "$work/out")" == "$dir/RabbitBar.app" ]] || fail "stdout is not exactly the installed path"
+[[ "$(wc -l <"$work/out" | tr -d ' ')" -eq 1 ]] || fail "stdout has more than one line"
+grep -q "install: signed ad hoc" "$work/err" || fail "stderr does not say which signing was used"
+codesign --verify --strict "$dir/RabbitBar.app" || fail "the installed bundle does not verify"
+[[ ! -e "$FAKE_OPEN_LOG" ]] || fail "a plain install with nothing running called open"
+
+echo "check: a RabbitBar that ignores SIGTERM stops the install with STILL_RUNNING" >&2
+dir="$(mktemp -d "$work/still.XXXXXX")"
+make_standin_bundle "$dir"
+before="$(cd "$dir/RabbitBar.app" && find . -type f -exec shasum {} + | sort)"
+"$dir/RabbitBar.app/Contents/MacOS/RabbitBar" ignore-term &
+standin_pid=$!
+export FAKE_OPEN_LOG="$work/open-still.log"
+RABBITBAR_INSTALL_DIR="$dir" run_install
+[[ "$status" -ne 0 ]] || fail "STILL_RUNNING case exited 0"
+grep -q "(STILL_RUNNING)" "$work/err" || fail "stderr does not report STILL_RUNNING"
+[[ ! -s "$work/out" ]] || fail "STILL_RUNNING case printed on stdout"
+after="$(cd "$dir/RabbitBar.app" && find . -type f -exec shasum {} + | sort)"
+[[ "$before" == "$after" ]] || fail "the stand-in bundle was changed"
+kill -0 "$standin_pid" 2>/dev/null || fail "the stand-in is no longer running"
+kill -KILL "$standin_pid"
+wait "$standin_pid" 2>/dev/null || true
+standin_pid=""
+
+echo "check: a build that does not start ends with RELAUNCH_FAILED" >&2
+dir="$(mktemp -d "$work/relaunch.XXXXXX")"
+make_standin_bundle "$dir"
+"$dir/RabbitBar.app/Contents/MacOS/RabbitBar" &
+standin_pid=$!
+export FAKE_OPEN_LOG="$work/open-relaunch.log"
+RABBITBAR_INSTALL_DIR="$dir" run_install
+[[ "$status" -ne 0 ]] || fail "RELAUNCH_FAILED case exited 0"
+grep -q "(RELAUNCH_FAILED)" "$work/err" || fail "stderr does not report RELAUNCH_FAILED"
+[[ "$(cat "$work/out")" == "$dir/RabbitBar.app" ]] || fail "RELAUNCH_FAILED case did not print the installed path"
+[[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/RabbitBar.app" ]] || fail "open was not called once with the installed path"
+codesign --verify --strict "$dir/RabbitBar.app" || fail "the new build is not in place"
+# A reaped process has no state and an unreaped one shows "Z"; anything else is still alive.
+state="$(ps -o stat= -p "$standin_pid" || true)"
+[[ -z "$state" || "$state" == Z* ]] || fail "the stand-in did not quit on SIGTERM"
+standin_pid=""
+
+echo "installer contract: all checks passed" >&2

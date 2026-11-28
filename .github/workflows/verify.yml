@@ -10,8 +10,11 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 15
+    env:
+      # CI signs ad hoc on purpose and never passes --open.
+      RABBITBAR_SIGN_IDENTITY: "-"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,3 +35,5 @@ jobs:
           test ! -e "$app/RabbitBar.app"
           codesign --verify --strict "$app"
           lipo "$app/Contents/MacOS/RabbitBar" -verify_arch arm64
+      - name: Check the installer's contract (flags, stdout, STILL_RUNNING, RELAUNCH_FAILED)
+        run: ./.github/scripts/installer-contract.sh
