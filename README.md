@@ -20,7 +20,7 @@ The prompt appears because Chrome encrypts its cookies with a key that it keeps 
 
 ## What RabbitBar reads and sends
 
-- It reads one cookie, `cr-session` for `app.coderabbit.ai`, from Chrome's cookie store. To do that it copies Chrome's cookie database to a folder named `sweet-cookie-kit-chrome-cookies-…` in your temporary directory, reads the copy and deletes it. The values in that copy stay encrypted. A copy left behind by an interrupted read is removed at the next launch or read, once it is a minute old.
+- It takes one cookie, `cr-session` for `app.coderabbit.ai`, from Chrome's cookie store. To do that it copies Chrome's cookie database to a folder named `sweet-cookie-kit-chrome-cookies-…` in your temporary directory, decrypts the cookies Chrome holds for `app.coderabbit.ai` in memory, keeps `cr-session`, drops the others at once and deletes the copy. The values in that copy stay encrypted. A folder with that name that an interrupted read left behind, RabbitBar's or another app's, is removed at the next launch or read, once it is a minute old.
 - It keeps that session in its own Keychain item: a generic password in the login keychain, service `io.laststance.RabbitBar`, account `cr-session`. Refreshes use this copy, so Chrome can be closed.
 - It sends three read-only `GET` requests to `https://app.coderabbit.ai/trpc/`: who the session belongs to, which organization is selected, and your own usage history. The `User-Agent` is `RabbitBar/<version>`. It follows no redirect and talks to no other host.
 - It never writes the cookie, Chrome's key or a response body to a log, a file or an error message.
@@ -107,7 +107,7 @@ RABBITBAR_SIGN_IDENTITY="<an identity from that list>" ./Scripts/install.sh --op
 
 Run the install command. No manual step is needed.
 
-- Your account and the previous-rate comparison are kept. The first popover after the upgrade shows **Use Chrome Sign-In** and no numbers.
+- If 1.1.1 read from Chrome, your account and the previous-rate comparison are kept. If it only used the App Window, both go with the App Window reading, and RabbitBar binds the account it sees at the first **Use Chrome Sign-In**. Either way the first popover after the upgrade shows **Use Chrome Sign-In** and no numbers.
 - On its first launch 1.2 removes what the old readers left behind: the browser choice, the chosen Chrome tab, the App Window reading, and the WebKit data and cookies of the App Window in `~/Library/WebKit`, `~/Library/HTTPStorages` and `~/Library/Caches`.
 - macOS still lists RabbitBar under **System Settings → Privacy & Security → Automation** for Google Chrome. RabbitBar no longer uses that permission; you can switch it off there.
 
