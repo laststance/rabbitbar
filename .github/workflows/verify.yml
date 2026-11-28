@@ -31,4 +31,4 @@ jobs:
           app="$RABBITBAR_INSTALL_DIR/RabbitBar.app"
           test ! -e "$app/RabbitBar.app"
           codesign --verify --strict "$app"
-          lipo -verify_arch arm64 "$app/Contents/MacOS/RabbitBar"
+          lipo "$app/Contents/MacOS/RabbitBar" -verify_arch arm64
