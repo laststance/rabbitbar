@@ -579,13 +579,14 @@ private final class ControlledLoginItem: LoginItemService {
     func testSwitchingToChromeKeepsItsOwnReadingAcrossRelaunchAndIgnoresLateAppResults() async throws {
         // Arrange
         let store = defaults
-        let original = makeModel(source: source, defaults: store)
+        let markers = testCacheDirectory(for: store)
+        let original = makeModel(source: source, defaults: store, cacheFailureDirectory: markers)
         original.refresh()
         try await waitUntil { self.source.reads.count == 1 }
         source.reads.removeFirst().resume(returning: reading(8))
         try await waitUntil { !original.busy }
         let chrome = ControlledDashboard()
-        let upgrade = makeModel(source: source, chromeSource: chrome, defaults: store)
+        let upgrade = makeModel(source: source, chromeSource: chrome, defaults: store, cacheFailureDirectory: markers)
         XCTAssertEqual(upgrade.browser, .app)
         let oldAppRefresh = upgrade.refresh()
         try await waitUntil { self.source.reads.count == 1 }
@@ -597,11 +598,18 @@ private final class ControlledLoginItem: LoginItemService {
         try await waitUntil { !upgrade.busy }
         source.reads.removeFirst().resume(returning: reading(99))
         await oldAppRefresh.value
-        let relaunch = makeModel(source: source, chromeSource: chrome, defaults: store)
+        let relaunch = makeModel(source: source, chromeSource: chrome, defaults: store, cacheFailureDirectory: markers)
+        XCTAssertNil(relaunch.rate)
+        // An offline first read on the relaunched model shows only Chrome's own saved reading.
+        let offline = relaunch.refresh()
+        try await waitUntil { chrome.reads.count == 1 }
+        chrome.reads.removeFirst().resume(throwing: DashboardError.transport("Offline"))
+        await offline.value
 
         // Assert
         XCTAssertEqual(relaunch.browser, .chrome)
-        XCTAssertNil(relaunch.rate)
+        XCTAssertEqual(relaunch.account, "fixture-B")
+        XCTAssertEqual(relaunch.rate?.hourly, 3)
         XCTAssertEqual(upgrade.rate?.hourly, 3)
         let appRecord = try JSONDecoder().decode(SavedUsage.self, from: XCTUnwrap(store.data(forKey: UsageBrowser.app.cacheKey)))
         let chromeRecord = try JSONDecoder().decode(SavedUsage.self, from: XCTUnwrap(store.data(forKey: UsageBrowser.chrome.cacheKey)))

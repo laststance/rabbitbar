@@ -127,14 +127,19 @@ struct UsageCache {
             let grant = offlineGrant(for: browser)
             let recordedBoot = defaults.string(forKey: browser.bootKey).flatMap(UUID.init(uuidString:))
             guard recordedBoot != nil || defaults.object(forKey: browser.bootKey) == nil,
-                  let value = defaults.string(forKey: browser.grantKey), let nonce = UUID(uuidString: value),
-                  try Data(contentsOf: grant.receipt) == grant.fingerprint(data: data, nonce: nonce, boot: recordedBoot)
+                  let value = defaults.string(forKey: browser.grantKey), let nonce = UUID(uuidString: value)
             else { return nil }
+            let receipt = try Data(contentsOf: grant.receipt)
+            guard receipt == grant.fingerprint(data: data, nonce: nonce, boot: recordedBoot) else { return nil }
+            let state = grant.state
+            // Another process's save writes its own receipt before activating the grant. A changed receipt means
+            // the observed grant belongs to that newer record, so the record decoded above is no longer current.
+            guard try Data(contentsOf: grant.receipt) == receipt else { return nil }
             // An absent grant in the same boot can mean sign-out. Only two known, different boots explain a restart.
             if let recordedBoot, let bootSessionID, recordedBoot != bootSessionID {
-                return grant.state == .missing ? saved.comparisonOnly : nil
+                return state == .missing ? saved.comparisonOnly : nil
             }
-            return grant.state == .active ? saved : nil
+            return state == .active ? saved : nil
         } catch {
             return nil
         }
