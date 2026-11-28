@@ -142,9 +142,11 @@ enum UsageState: Equatable {
         case .formatChanged:
             return "CodeRabbit changed its usage data. RabbitBar needs an update before it can read it."
         case .unavailable:
-            return showsReading
-                ? "Couldn’t refresh Personal Usage · Showing the last saved reading. Refresh to retry."
-                : "Couldn’t read Personal Usage. Refresh to try again."
+            guard showsReading else { return "Couldn’t read Personal Usage. Refresh to try again." }
+            // A reading that could not be written to disk is not a saved one.
+            return savedThisSession
+                ? "Couldn’t refresh Personal Usage · Showing the last reading from this session. Refresh to retry."
+                : "Couldn’t refresh Personal Usage · Showing the last saved reading. Refresh to retry."
         case .offline:
             guard showsReading else { return "Couldn’t reach CodeRabbit. Check your connection, then press Refresh." }
             return savedThisSession

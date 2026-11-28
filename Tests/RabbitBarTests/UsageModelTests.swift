@@ -33,20 +33,38 @@ private final class TestClock {
 /// `UsageModel` calls it from its wait task, off the main actor, so the state sits behind a lock.
 private final class ControlledPause: @unchecked Sendable {
     private let lock = NSLock()
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var waiting: [(id: UUID, continuation: CheckedContinuation<Void, Never>)] = []
 
     /// The number of pauses that wait for ``step()``.
     var pendingCount: Int { lock.withLock { waiting.count } }
 
+    /// Waits for ``step()``. A pause whose task is cancelled ends at once, as the real sleep does, so a wait the
+    /// model cancelled leaves no suspended task behind.
     func pause(_ seconds: TimeInterval) async {
-        await withCheckedContinuation { continuation in
-            lock.withLock { waiting.append(continuation) }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let cancelled: Bool = lock.withLock {
+                    // A pause that starts already cancelled never waits.
+                    if Task.isCancelled { return true }
+                    waiting.append((id, continuation))
+                    return false
+                }
+                if cancelled { continuation.resume() }
+            }
+        } onCancel: {
+            // Removal happens under the lock, so either this path or step() resumes the continuation, never both.
+            let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                guard let index = waiting.firstIndex(where: { $0.id == id }) else { return nil }
+                return waiting.remove(at: index).continuation
+            }
+            continuation?.resume()
         }
     }
 
     /// Ends the oldest pending pause, as if its 3 seconds had passed.
     func step() {
-        let continuation = lock.withLock { waiting.removeFirst() }
+        let continuation = lock.withLock { waiting.removeFirst().continuation }
         continuation.resume()
     }
 }
@@ -55,16 +73,41 @@ private final class ControlledPause: @unchecked Sendable {
 private final class ChromeOpener: @unchecked Sendable {
     private let lock = NSLock()
     private var urls: [URL] = []
-    private let succeeds: Bool
+    private let result: ChromeOpening
+    private var held: Bool
+    private var gate: CheckedContinuation<Void, Never>?
 
-    init(succeeds: Bool = true) { self.succeeds = succeeds }
+    /// - Parameters:
+    ///   - result: How every open ends.
+    ///   - held: Whether an open waits for ``release()`` before it answers, as Launch Services takes a moment.
+    init(result: ChromeOpening = .opened, held: Bool = false) {
+        self.result = result
+        self.held = held
+    }
 
     /// Every URL RabbitBar asked Chrome to open, oldest first.
     var opened: [URL] { lock.withLock { urls } }
 
-    func open(_ url: URL) async -> Bool {
-        lock.withLock { urls.append(url) }
-        return succeeds
+    func open(_ url: URL) async -> ChromeOpening {
+        await withCheckedContinuation { continuation in
+            let waits: Bool = lock.withLock {
+                urls.append(url)
+                if held { gate = continuation }
+                return held
+            }
+            if !waits { continuation.resume() }
+        }
+        return result
+    }
+
+    /// Lets a held open answer, and lets later opens answer at once.
+    func release() {
+        let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            held = false
+            defer { gate = nil }
+            return gate
+        }
+        continuation?.resume()
     }
 }
 
@@ -299,7 +342,7 @@ private final class DiagnosticLog {
 
         // Assert
         XCTAssertEqual(session.triggers, [.refresh, .waiting])
-        XCTAssertEqual(pause.pendingCount, 1)
+        XCTAssertEqual(pause.pendingCount, 0)
         XCTAssertEqual(model.rate?.hourly, 12)
         XCTAssertFalse(model.waitingForSignIn)
         XCTAssertEqual(model.message, "")
@@ -331,7 +374,7 @@ private final class DiagnosticLog {
 
         // Assert
         XCTAssertEqual(session.triggers, [.refresh, .refresh, .waiting])
-        XCTAssertEqual(pause.pendingCount, 1)
+        XCTAssertEqual(pause.pendingCount, 0)
         XCTAssertEqual(model.rate?.hourly, 12)
         XCTAssertFalse(model.waitingForSignIn)
         XCTAssertEqual(model.message, "")
@@ -411,7 +454,7 @@ private final class DiagnosticLog {
     func testAFailedOpenInChromeKeepsTheReadingAndSaysChromeIsNotInstalled() async throws {
         // Arrange
         let session = ControlledSession()
-        let opener = ChromeOpener(succeeds: false)
+        let opener = ChromeOpener(result: .notInstalled)
         let model = makeModel(session: session, defaults: isolatedDefaults(), opener: opener)
         let first = model.refresh()
         try await waitUntil { session.pendingCount == 1 }
@@ -1360,5 +1403,136 @@ private final class DiagnosticLog {
         XCTAssertEqual(second.rate?.hourly, 8)
         XCTAssertEqual(third.state, .ready)
         XCTAssertEqual(third.rate?.hourly, 8)
+    }
+
+    // MARK: Findings of the pull request review
+
+    func testAChromeThatFailsToOpenIsNotReportedAsMissing() async throws {
+        // Arrange
+        let opener = ChromeOpener(result: .failed)
+        let model = makeModel(session: ControlledSession(), defaults: isolatedDefaults(), opener: opener)
+
+        // Act
+        await model.openDashboard().value
+
+        // Assert
+        XCTAssertEqual(model.notice, "Couldn’t open Google Chrome.")
+    }
+
+    func testARefreshThatEndsOfflineAfterA429NoLongerHoldsTheScheduleBack() async throws {
+        // Arrange
+        let clock = TestClock(Date(timeIntervalSince1970: 1_000))
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), clock: clock)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.unavailable(status: "429", retryAfter: Date(timeIntervalSince1970: 1_600)))
+        await first.value
+        clock.now = Date(timeIntervalSince1970: 1_100)
+        let refresh = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.offline)
+        await refresh.value
+
+        // Act
+        clock.now = Date(timeIntervalSince1970: 1_200)
+        let scheduled = model.scheduledRead()
+        try await waitUntil { session.pendingCount == 1 }
+
+        // Assert
+        XCTAssertNotNil(scheduled)
+        XCTAssertEqual(session.triggers, [.refresh, .refresh, .scheduled])
+        session.complete(ready(10))
+        await scheduled?.value
+    }
+
+    func testNoSignInWaitStartsWhenAReadNeededPermissionWhileChromeWasOpening() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let opener = ChromeOpener(held: true)
+        let pause = ControlledPause()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), opener: opener, pause: pause)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.signInExpired)
+        await first.value
+        let signIn = model.signInToCodeRabbit()
+        try await waitUntil { opener.opened.count == 1 }
+        let refresh = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.permissionNeeded)
+        await refresh.value
+
+        // Act
+        opener.release()
+        await signIn.value
+        try await settle()
+
+        // Assert
+        XCTAssertEqual(model.state, .permissionNeeded)
+        XCTAssertFalse(model.waitingForSignIn)
+        XCTAssertEqual(pause.pendingCount, 0)
+        XCTAssertEqual(session.triggers, [.refresh, .refresh])
+    }
+
+    func testTheSignInWaitEndsAfterTwoMinutesHoweverLongEachLookTakes() async throws {
+        // Arrange
+        let clock = TestClock(Date(timeIntervalSince1970: 5_000))
+        let session = ControlledSession()
+        let pause = ControlledPause()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), clock: clock, pause: pause)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.signInExpired)
+        await first.value
+        await model.signInToCodeRabbit().value
+
+        // Act: every look takes 50 seconds, so the third pause ends 150 seconds after the wait began.
+        for elapsed in [50.0, 100.0] {
+            try await waitUntil { pause.pendingCount == 1 }
+            clock.now = Date(timeIntervalSince1970: 5_000 + elapsed)
+            pause.step()
+            try await waitUntil { session.pendingCount == 1 }
+            session.complete(.signInExpired)
+        }
+        try await waitUntil { pause.pendingCount == 1 }
+        clock.now = Date(timeIntervalSince1970: 5_150)
+        pause.step()
+        try await waitUntil { !model.waitingForSignIn }
+        try await settle()
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.refresh, .waiting, .waiting])
+        XCTAssertEqual(pause.pendingCount, 0)
+        XCTAssertEqual(model.state, .signInExpired)
+    }
+
+    func testAnUpgradeCleanupThatCouldNotRemoveTheOldSignInDataIsTriedAgainAtTheNextLaunch() throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let markers = testCacheDirectory(for: defaults)
+        let leftovers = FileManager.default.temporaryDirectory.appendingPathComponent("RabbitBarTests-" + UUID().uuidString)
+        let webKitFolder = leftovers.appendingPathComponent("io.laststance.RabbitBar")
+        try FileManager.default.createDirectory(at: webKitFolder, withIntermediateDirectories: true)
+        try Data("site data".utf8).write(to: webKitFolder.appendingPathComponent("data.db"))
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: leftovers.path)
+            try? FileManager.default.removeItem(at: leftovers)
+        }
+        // A folder that may not be written to refuses the removal of what it holds.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: leftovers.path)
+
+        // Act
+        _ = makeModel(session: ControlledSession(), defaults: defaults, markers: markers, legacyFiles: [webKitFolder])
+        let markedAfterTheFailedRemoval = defaults.bool(forKey: UsageModel.legacyCleanupKey)
+        let presentAfterTheFailedRemoval = FileManager.default.fileExists(atPath: webKitFolder.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: leftovers.path)
+        _ = makeModel(session: ControlledSession(), defaults: defaults, markers: markers, legacyFiles: [webKitFolder])
+
+        // Assert
+        XCTAssertFalse(markedAfterTheFailedRemoval)
+        XCTAssertTrue(presentAfterTheFailedRemoval)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: webKitFolder.path))
+        XCTAssertTrue(defaults.bool(forKey: UsageModel.legacyCleanupKey))
     }
 }

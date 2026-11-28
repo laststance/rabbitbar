@@ -62,6 +62,7 @@ private final class ScriptedTransport: HTTPTransport, @unchecked Sendable {
     private var steps: [String: [Step]]
     private var sent: [Sent] = []
     private var heldContinuation: CheckedContinuation<Void, Never>?
+    private var released = false
 
     /// - Parameters:
     ///   - clock: The clock `replyAfter` steps advance.
@@ -77,10 +78,12 @@ private final class ScriptedTransport: HTTPTransport, @unchecked Sendable {
     /// Whether a ``Step/held(_:)`` reply is waiting for ``release()``.
     var isHolding: Bool { lock.withLock { heldContinuation != nil } }
 
-    /// Lets the held reply arrive.
+    /// Lets the held reply arrive. A read that reaches the hold after this call does not wait either, so a test
+    /// that stopped early cannot leave a read suspended.
     func release() {
         let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
             defer { heldContinuation = nil }
+            released = true
             return heldContinuation
         }
         continuation?.resume()
@@ -111,11 +114,66 @@ private final class ScriptedTransport: HTTPTransport, @unchecked Sendable {
             return reply
         case .held(let reply):
             await withCheckedContinuation { continuation in
-                lock.withLock { heldContinuation = continuation }
+                let alreadyReleased = lock.withLock { () -> Bool in
+                    if released { return true }
+                    heldContinuation = continuation
+                    return false
+                }
+                if alreadyReleased { continuation.resume() }
             }
             return reply
         }
     }
+}
+
+/// Answers every request of a `URLSession` it is installed in, so a test of the real transport never reaches the
+/// network, and records what it was asked for.
+///
+/// `URLSessionTransport(protocolClasses:)` puts it ahead of the system's protocols. The two tests of the real
+/// transport's own guards use it: a request the guard let through would end here, inside the test process, and
+/// fail the test by being counted.
+private final class InterceptingProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var seen: [URLRequest] = []
+    private static var status = 200
+    private static var headers: [String: String] = [:]
+
+    /// Every request that reached the protocol since the last ``answer(status:headers:)``.
+    static var requests: [URLRequest] { lock.withLock { seen } }
+
+    /// Forgets earlier requests and sets what every following request is answered with.
+    static func answer(status: Int = 200, headers: [String: String] = [:]) {
+        lock.withLock {
+            seen = []
+            self.status = status
+            self.headers = headers
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let (status, headers) = Self.lock.withLock { () -> (Int, [String: String]) in
+            Self.seen.append(request)
+            return (Self.status, Self.headers)
+        }
+        guard let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                             headerFields: headers) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        // A redirect is offered to the session's delegate first, as the system's HTTP protocol does.
+        if (300..<400).contains(status), let location = headers["Location"], let target = URL(string: location) {
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("{}".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 /// Stands in for Chrome's cookie store: it returns a scripted list of sessions or throws a scripted error.
@@ -255,12 +313,20 @@ final class CodeRabbitSessionTests: XCTestCase {
         """.utf8)
     }
 
+    /// Thrown by ``waitUntil(_:file:line:)`` so that the test stops where its condition was not met.
+    private struct ConditionNotMet: Error {}
+
     /// Polls a condition for up to two seconds, for the one test that has to wait for a read to reach the network.
+    ///
+    /// - Throws: ``ConditionNotMet`` after recording the failure, so the test does not go on without its premise.
     private func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
         for _ in 0..<2000 where !condition() {
             try await Task.sleep(nanoseconds: 1_000_000)
         }
-        XCTAssertTrue(condition(), "Condition not met within two seconds", file: file, line: line)
+        guard condition() else {
+            XCTFail("Condition not met within two seconds", file: file, line: line)
+            throw ConditionNotMet()
+        }
     }
 
     // MARK: Stored session
@@ -1365,6 +1431,8 @@ final class CodeRabbitSessionTests: XCTestCase {
             getHistory: [.reply(try fixtureReply("history_bounded"))]
         ])
         let session = makeSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport, clock: clock)
+        // If the test stops early, read A must not stay suspended at the hold.
+        addTeardownBlock { transport.release() }
         let readA = Task { await session.read(.scheduled) }
         try await waitUntil { transport.isHolding }
         let readB = await session.read(.refresh)
@@ -1672,15 +1740,16 @@ final class CodeRabbitSessionTests: XCTestCase {
         XCTAssertEqual(try vault.load(), stored)
     }
 
-    // MARK: The real transport's guards (no request leaves the process in these tests)
+    // MARK: The real transport's guards (an intercepting URL protocol answers; nothing reaches the network)
 
     // Value: protects=the session cookie is only ever sent as a GET over HTTPS to app.coderabbit.ai;
     //   fails_when=the host, scheme or method guard in URLSessionTransport.send is removed or loosened;
-    //   why_new=every other test replaces the transport, so nothing exercised its own guard; seam=none;
-    //   no_claim=a real request to CodeRabbit (the guard refuses before any network call)
+    //   why_new=every other test replaces the transport, so nothing exercised its own guard;
+    //   seam=URLSessionTransport(protocolClasses:); no_claim=a real request to CodeRabbit
     func testTheRealTransportRefusesAnyRequestThatIsNotAGetToTheCodeRabbitHostOverHTTPS() async {
         // Arrange
-        let transport = URLSessionTransport()
+        InterceptingProtocol.answer(status: 200)
+        let transport = URLSessionTransport(protocolClasses: [InterceptingProtocol.self])
         var otherHost = URLRequest(url: URL(string: "https://example.invalid/trpc/session.getSession")!)
         otherHost.httpMethod = "GET"
         var plainHTTP = URLRequest(url: URL(string: "http://app.coderabbit.ai/trpc/session.getSession")!)
@@ -1703,33 +1772,28 @@ final class CodeRabbitSessionTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(refusals, [.badURL, .badURL, .badURL])
+        XCTAssertEqual(InterceptingProtocol.requests.count, 0)
     }
 
     // Value: protects=a redirect is never followed, so the Cookie header never travels to another URL;
-    //   fails_when=the redirect delegate passes the new request on instead of nil;
-    //   why_new=the session tests only classify a 3xx reply the fake transport hands them; seam=none;
-    //   no_claim=URLSession calling the delegate (called directly here with a task that is never started)
-    func testTheRealTransportsRedirectDelegateFollowsNoRedirect() {
+    //   fails_when=URLSessionTransport loses its redirect delegate, or the delegate passes the new request on;
+    //   why_new=the session tests only classify a 3xx reply the fake transport hands them;
+    //   seam=URLSessionTransport(protocolClasses:); no_claim=a real redirect from CodeRabbit
+    func testTheRealTransportDeliversARedirectAndSendsNothingToItsTarget() async throws {
         // Arrange
-        let delegate = RedirectRefuser()
-        let original = URL(string: "https://app.coderabbit.ai/trpc/session.getSession")!
-        let task = URLSession(configuration: .ephemeral).dataTask(with: original)
-        let redirect = HTTPURLResponse(url: original, statusCode: 302, httpVersion: "HTTP/1.1",
-                                       headerFields: ["Location": "https://example.invalid/login"])!
-        var forwarded: URLRequest? = URLRequest(url: original)
-        var answered = false
+        InterceptingProtocol.answer(status: 302, headers: ["Location": "https://example.invalid/login"])
+        let transport = URLSessionTransport(protocolClasses: [InterceptingProtocol.self])
+        var request = URLRequest(url: URL(string: "https://app.coderabbit.ai/trpc/session.getSession")!)
+        request.httpMethod = "GET"
+        request.setValue("cr-session=sess_fake_redirect", forHTTPHeaderField: "Cookie")
 
         // Act
-        delegate.urlSession(URLSession.shared, task: task, willPerformHTTPRedirection: redirect,
-                            newRequest: URLRequest(url: URL(string: "https://example.invalid/login")!)) { request in
-            forwarded = request
-            answered = true
-        }
-        task.cancel()
+        let reply = try await transport.send(request, timeout: 5)
 
         // Assert
-        XCTAssertTrue(answered)
-        XCTAssertNil(forwarded)
+        XCTAssertEqual(reply.status, 302)
+        XCTAssertEqual(InterceptingProtocol.requests.map { $0.url?.absoluteString },
+                       ["https://app.coderabbit.ai/trpc/session.getSession"])
     }
 
     // MARK: A session the server rejects at the usage query
@@ -1794,6 +1858,98 @@ final class CodeRabbitSessionTests: XCTestCase {
         XCTAssertEqual(transport.requests.map(\.cookie), [
             "cr-session=sess_fake_stored", "cr-session=sess_fake_stored", "cr-session=sess_fake_stored",
             "cr-session=sess_fake_newer", "cr-session=sess_fake_newer", "cr-session=sess_fake_newer"
+        ])
+    }
+
+    // MARK: What a read already learned stands (review of the pull request)
+
+    func testAStoredSessionWithAnotherOrganizationStaysADifferentAccountWhenAChromeSessionCannotBeChecked() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let stored = SessionCredential(value: "sess_fake_stored", expires: instant("2026-11-30T10:00:00Z"))
+        let vault = MemorySessionVault(stored)
+        let clock = TestClock(start)
+        let otherOrganization = HTTPReply(status: 200, body: userBody(
+            providerUserID: "1000001", userName: "octo-user", organizationID: "org_test_1",
+            organizationName: "another-organization"))
+        let transport = ScriptedTransport(clock: clock, [
+            // The stored session answers; the session from Chrome gets no answer.
+            getSession: [.reply(try fixtureReply("session")), .failure(URLError(.notConnectedToInternet))],
+            getUser: [.reply(otherOrganization)]
+        ])
+        let secondProfile = SessionCredential(value: "sess_fake_second_profile", expires: instant("2026-11-30T10:00:00Z"))
+        let session = makeSession(defaults: defaults, vault: vault, chrome: ScriptedChromeStore([secondProfile]),
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(try vault.load(), stored)
+        XCTAssertEqual(transport.requests.map(\.cookie), [
+            "cr-session=sess_fake_stored", "cr-session=sess_fake_stored", "cr-session=sess_fake_second_profile"
+        ])
+    }
+
+    func testAnotherAccountSeenInChromeStandsWhenALaterSessionCannotBeChecked() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock = TestClock(start)
+        let expiry = instant("2026-11-30T10:00:00Z")
+        let anotherAccount = HTTPReply(status: 200, body: userBody(
+            providerUserID: "2000002", userName: "other-user", organizationID: "org_test_1",
+            organizationName: "laststance"))
+        let transport = ScriptedTransport(clock: clock, [
+            // The first profile belongs to another account; the second profile gets no answer.
+            getSession: [.reply(try fixtureReply("session")), .failure(URLError(.notConnectedToInternet))],
+            getUser: [.reply(anotherAccount)]
+        ])
+        let chrome = ScriptedChromeStore([SessionCredential(value: "sess_fake_other_account", expires: expiry),
+                                          SessionCredential(value: "sess_fake_unanswered", expires: expiry)])
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: chrome,
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(transport.requests.map(\.cookie), [
+            "cr-session=sess_fake_other_account", "cr-session=sess_fake_other_account",
+            "cr-session=sess_fake_unanswered"
+        ])
+    }
+
+    func testACookieTheServerReplacedAndThenRejectedIsNotSentAgainFromAnotherChromeProfile() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock = TestClock(start)
+        let expiry = instant("2026-11-30T10:00:00Z")
+        let renewal = ReplyCookie(name: "cr-session", value: "sess_fake_renewed", expires: instant("2026-12-02T10:00:00Z"))
+        let transport = ScriptedTransport(clock: clock, [
+            // The server replaces the first profile's cookie, then rejects the replacement.
+            getSession: [.reply(try fixtureReply("session", cookies: [renewal]))],
+            getUser: [.reply(try fixtureReply("error_unauthorized", status: 401))]
+        ])
+        let chrome = ScriptedChromeStore([SessionCredential(value: "sess_fake_first_profile", expires: expiry),
+                                          SessionCredential(value: "sess_fake_renewed", expires: expiry)])
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: chrome,
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .signInExpired)
+        XCTAssertEqual(transport.requests.map(\.cookie), [
+            "cr-session=sess_fake_first_profile", "cr-session=sess_fake_renewed"
         ])
     }
 }

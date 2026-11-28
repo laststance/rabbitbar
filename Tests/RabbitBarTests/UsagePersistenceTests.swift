@@ -73,22 +73,29 @@ private struct UnregisteredLoginItem: LoginItemService {
                              now: @escaping () -> Date = { Date(timeIntervalSince1970: 300) },
                              recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { _ in }) -> UsageModel {
         UsageModel(session: session, defaults: defaults, now: now, loginItem: UnregisteredLoginItem(),
-                   cacheFailureDirectory: markers, openInChrome: { _ in true }, pause: { _ in },
+                   cacheFailureDirectory: markers, openInChrome: { _ in .opened }, pause: { _ in },
                    version: "1.2.0", recordDiagnostic: recordDiagnostic)
     }
 
     /// Waits until the model's read reaches the session, completes it with `outcome`, and waits for the model to
     /// apply the result.
     private func finish(_ read: Task<Void, Never>, on session: ControlledSession, with outcome: UsageOutcome) async throws {
+        guard try await readReachesSession(session) else { return XCTFail("The model never started its read.") }
+        session.complete(outcome)
+        await read.value
+    }
+
+    /// Waits up to two seconds for the model's read to reach the session.
+    ///
+    /// - Returns: Whether a read is waiting in the session. `false` means the model started none.
+    private func readReachesSession(_ session: ControlledSession) async throws -> Bool {
         var polls = 0
         // The read starts on the main actor and reaches the session on another executor.
         while session.pendingCount == 0, polls < 2_000 {
             try await Task.sleep(nanoseconds: 1_000_000)
             polls += 1
         }
-        guard session.pendingCount > 0 else { return XCTFail("The model never started its read.") }
-        session.complete(outcome)
-        await read.value
+        return session.pendingCount > 0
     }
 
     /// Creates preferences that can be made to fail their commit, removed at teardown.
@@ -822,7 +829,7 @@ private struct UnregisteredLoginItem: LoginItemService {
         // Act: each read waits 15 ms in the session before it ends.
         for outcome in outcomes {
             let read = model.refresh()
-            while session.pendingCount == 0 { try await Task.sleep(nanoseconds: 1_000_000) }
+            guard try await readReachesSession(session) else { return XCTFail("The model never started its read.") }
             // gstack-timing-ok: only a lower bound is asserted below, and a sleep never ends early.
             try await Task.sleep(nanoseconds: 15_000_000)
             try await finish(read, on: session, with: outcome)

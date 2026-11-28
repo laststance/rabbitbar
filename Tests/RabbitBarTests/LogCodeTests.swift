@@ -70,4 +70,15 @@ final class LogCodeTests: XCTestCase {
         XCTAssertEqual(withoutReading, "Couldn’t read Personal Usage. Refresh to try again.")
         XCTAssertEqual(withReading, "Couldn’t refresh Personal Usage · Showing the last saved reading. Refresh to retry.")
     }
+
+    func testAnUnavailableServerDoesNotCallAReadingSavedThatCouldNotBeWrittenToDisk() {
+        // Arrange
+        let state = UsageState.unavailable(status: "503")
+
+        // Act
+        let message = state.message(showsReading: true, savedThisSession: true)
+
+        // Assert
+        XCTAssertEqual(message, "Couldn’t refresh Personal Usage · Showing the last reading from this session. Refresh to retry.")
+    }
 }

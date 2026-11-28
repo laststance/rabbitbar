@@ -27,6 +27,18 @@ private extension SavedUsage {
     }
 }
 
+/// How a request to open a page in Google Chrome ended.
+///
+/// `UsageModel` shows a different sentence for a Chrome that is missing and one that would not open.
+enum ChromeOpening: Sendable {
+    /// Chrome took the page.
+    case opened
+    /// Launch Services knows no Google Chrome on this Mac.
+    case notInstalled
+    /// Chrome is installed, and Launch Services reported an error when asked to open the page.
+    case failed
+}
+
 /// One local event per read. Its fields cannot contain response text, identities or the session.
 struct UsageReadDiagnostic {
     let trigger: ReadTrigger
@@ -111,7 +123,7 @@ struct UsageReadDiagnostic {
     private let recordDiagnostic: (UsageReadDiagnostic) -> Void
     private let now: () -> Date
     private let loginItem: LoginItemService
-    private let openInChrome: (URL) async -> Bool
+    private let openInChrome: (URL) async -> ChromeOpening
     private let pause: (TimeInterval) async -> Void
     private let version: String
 
@@ -180,7 +192,7 @@ struct UsageReadDiagnostic {
     ///   - loginItem: The Launch at Login registration.
     ///   - cacheFailureDirectory: Where the cache keeps its markers and receipt.
     ///   - legacyFiles: Files and folders the 1.1.1 sources left on disk, removed with the upgrade cleanup.
-    ///   - openInChrome: Opens a URL in Google Chrome and reports whether that worked.
+    ///   - openInChrome: Opens a URL in Google Chrome and reports how that went.
     ///   - pause: Waits between two looks into Chrome; tests step it by hand.
     ///   - version: The app version for the log line.
     ///   - recordDiagnostic: Receives one diagnostic per read.
@@ -188,7 +200,7 @@ struct UsageReadDiagnostic {
          now: @escaping () -> Date = Date.init, loginItem: LoginItemService = SMAppService.mainApp,
          cacheFailureDirectory: URL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
          legacyFiles: [URL] = [],
-         openInChrome: @escaping (URL) async -> Bool = UsageModel.openInChrome,
+         openInChrome: @escaping (URL) async -> ChromeOpening = UsageModel.openInChrome,
          pause: @escaping (TimeInterval) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
          version: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
          recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { $0.log() }) {
@@ -227,15 +239,26 @@ struct UsageReadDiagnostic {
         present()
     }
 
-    /// Removes what the 1.1.1 sources left behind, once: the browser choice, the bound tab, the App Window record
-    /// and the WebKit data of the app-owned session.
+    /// Removes what the 1.1.1 sources left behind: the browser choice, the bound tab, the App Window record and the
+    /// WebKit data of the app-owned session. It runs at every launch until every file is gone, and never after.
     private func removeLegacyState(files: [URL]) {
         guard !defaults.bool(forKey: Self.legacyCleanupKey) else { return }
         defaults.removeObject(forKey: "personal-usage-browser")
         defaults.removeObject(forKey: "confirmed-chrome-personal-tab-v1")
         cache.discardAppWindowRecord()
-        for file in files { try? FileManager.default.removeItem(at: file) }
-        defaults.set(true, forKey: Self.legacyCleanupKey)
+        var everyFileGone = true
+        for file in files {
+            do {
+                try FileManager.default.removeItem(at: file)
+            } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                // Nothing was left at this path, which is what the cleanup is for.
+                continue
+            } catch {
+                everyFileGone = false
+            }
+        }
+        // The mark says the old sign-in data is gone. A removal that failed is tried again at the next launch.
+        if everyFileGone { defaults.set(true, forKey: Self.legacyCleanupKey) }
     }
 
     // MARK: Schedule
@@ -431,8 +454,9 @@ struct UsageReadDiagnostic {
         case .differentAccount: settle(.differentAccount)
         case .formatChanged(let rule): settle(.formatChanged(rule: rule))
         case .unavailable(let status, let until):
-            retryAfter = until
             settle(.unavailable(status: status))
+            // Set after settling: this outcome is the one that carries a wait.
+            retryAfter = until
         case .offline: settle(.offline)
         case .unexpected(let code): settle(.unexpected(code: code))
         }
@@ -442,6 +466,9 @@ struct UsageReadDiagnostic {
     /// Enters a state that carries no new reading and draws the saved one the way that state asks for.
     private func settle(_ next: UsageState) {
         state = next
+        // The session owns the 429 wait. A read that got an answer other than the wait itself ended it, so the
+        // schedule is not held back by a deadline the session has already dropped.
+        retryAfter = nil
         // Another account's session hides the reading until the owner's account is verified again.
         if next == .differentAccount {
             hiddenForOtherAccount = true
@@ -511,6 +538,9 @@ struct UsageReadDiagnostic {
     @discardableResult func signInToCodeRabbit() -> Task<Void, Never> {
         Task { [weak self] in
             guard let self, await self.open(Self.loginURL) else { return }
+            // A read may have ended while Chrome was opening. If it left a state that only Use Chrome Sign-In may
+            // read in, the wait would look into Chrome without that press, so it does not start.
+            guard self.readsWithoutThePress else { return }
             self.beginWait()
         }
     }
@@ -523,23 +553,31 @@ struct UsageReadDiagnostic {
     /// Opens a page in Google Chrome, the only browser whose store RabbitBar reads. A failure keeps what is on
     /// screen and says why.
     private func open(_ url: URL) async -> Bool {
-        let opened = await openInChrome(url)
-        notice = opened ? "" : "Google Chrome isn’t installed."
-        return opened
+        switch await openInChrome(url) {
+        case .opened:
+            notice = ""
+            return true
+        case .notInstalled:
+            notice = "Google Chrome isn’t installed."
+            return false
+        case .failed:
+            notice = "Couldn’t open Google Chrome."
+            return false
+        }
     }
 
     /// Asks Launch Services to open a URL with Google Chrome. No Apple event is sent, so macOS never asks for
     /// permission to control Chrome.
     ///
     /// - Parameter url: The page to open.
-    /// - Returns: `false` when Chrome is not installed or the open failed.
-    static func openInChrome(_ url: URL) async -> Bool {
+    /// - Returns: Whether Chrome opened the page, is not installed, or could not be opened.
+    static func openInChrome(_ url: URL) async -> ChromeOpening {
         guard let chrome = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") else {
-            return false
+            return .notInstalled
         }
         return await withCheckedContinuation { continuation in
             NSWorkspace.shared.open([url], withApplicationAt: chrome, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-                continuation.resume(returning: error == nil)
+                continuation.resume(returning: error == nil ? .opened : .failed)
             }
         }
     }
@@ -549,10 +587,14 @@ struct UsageReadDiagnostic {
     private func beginWait() {
         waitTask?.cancel()
         waitingForSignIn = true
+        // Each look takes as long as its read, so the looks are counted and the time is measured as well.
+        let deadline = now().addingTimeInterval(Self.waitStep * Double(Self.waitChecks))
         waitTask = Task { [weak self] in
             for _ in 0..<Self.waitChecks {
                 await self?.pause(Self.waitStep)
                 guard let self, !Task.isCancelled else { return }
+                // Two minutes have passed: the wait ends here, whatever the count says.
+                guard self.now() <= deadline else { break }
                 if self.task != nil {
                     // Another read is running; it gets one fresh check when it ends without a session.
                     self.checkAgainAfterRead = true

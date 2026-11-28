@@ -346,7 +346,11 @@ actor CodeRabbitSession: UsageSession {
         // A cookie the server replaced during these requests becomes the stored copy (session rule 3).
         if credential != stored, let failure = store(credential, pass: &pass) { return .finished(failure) }
         switch identity {
-        case .unauthorized: return .unauthorized
+        case .unauthorized:
+            // The value that got the 401 may be one the server sent during these requests; the caller rejects
+            // the stored one.
+            rejected.insert(credential.value)
+            return .unauthorized
         case .stopped(let outcome): return .finished(outcome)
         case .user(let user, let organizationMatches):
             // Account rules: only the bound owner, with laststance selected.
@@ -399,9 +403,13 @@ actor CodeRabbitSession: UsageSession {
             switch await identify(&credential, deadline: pass.deadline) {
             case .stopped(let outcome):
                 // A validation that failed or timed out does not count as tried; the read ends here.
-                return outcome
+                // What this read already saw stands, as it does when Chrome cannot be read: a session of another
+                // account or organization keeps the saved reading hidden.
+                return sawAnotherAccount ? .differentAccount : outcome
             case .unauthorized:
+                // The server may have replaced the cookie before it rejected the session, so both values are spent.
                 rejected.insert(candidate.value)
+                rejected.insert(credential.value)
             case .user(let user, let organizationMatches):
                 if organizationMatches, owner == nil || user.account == owner {
                     passing.append((credential, user))
@@ -861,8 +869,11 @@ struct ChromeCookieStore: ChromeSessionStore {
 struct URLSessionTransport: HTTPTransport {
     private let session: URLSession
 
-    init() {
+    /// - Parameter protocolClasses: URL protocols placed ahead of the system's. The app passes none; the tests
+    ///   pass one that answers every request itself, so no test ever reaches the network.
+    init(protocolClasses: [AnyClass]? = nil) {
         let configuration = URLSessionConfiguration.ephemeral
+        if let protocolClasses { configuration.protocolClasses = protocolClasses }
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
@@ -924,7 +935,7 @@ struct URLSessionTransport: HTTPTransport {
 
 /// Refuses every redirect, so the request's headers, the session cookie among them, never travel to another URL.
 /// The 3xx response itself is delivered to the caller.
-final class RedirectRefuser: NSObject, URLSessionTaskDelegate {
+private final class RedirectRefuser: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)

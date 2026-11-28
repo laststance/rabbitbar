@@ -41,7 +41,7 @@ import XCTest
         let now = moment
         return UsageModel(session: session, defaults: defaults, now: { now },
                           cacheFailureDirectory: testCacheDirectory(for: defaults),
-                          openInChrome: { _ in true },
+                          openInChrome: { _ in .opened },
                           // The wait never gets to its first look, so a waiting popover stays as it is.
                           pause: { _ in try? await Task.sleep(nanoseconds: 3_600_000_000_000) }, version: "1.2.0",
                           recordDiagnostic: { _ in })
