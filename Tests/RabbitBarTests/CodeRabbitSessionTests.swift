@@ -1019,6 +1019,48 @@ final class CodeRabbitSessionTests: XCTestCase {
         XCTAssertFalse(defaults.bool(forKey: CodeRabbitSession.enrollmentKey))
     }
 
+    func testChromeDataBlockedByMacOSIsNotReportedAsAMissingSignInAndDoesNotEnroll() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let chrome = ScriptedChromeStore(failing: .dataBlocked)
+        let clock = TestClock(start)
+        let transport = ScriptedTransport(clock: clock)
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: chrome,
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.signIn)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .chromeDataBlocked)
+        XCTAssertFalse(result.status.enrolled)
+        XCTAssertFalse(defaults.bool(forKey: CodeRabbitSession.enrollmentKey))
+        XCTAssertEqual(transport.requests, [])
+    }
+
+    func testChromeDataBlockedByMacOSAfterTheStoredSignInEndedIsNotReportedAsAnEndedSignIn() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let vault = MemorySessionVault(SessionCredential(value: "sess_fake_stored",
+                                                         expires: instant("2026-11-30T10:00:00Z")))
+        let chrome = ScriptedChromeStore(failing: .dataBlocked)
+        let clock = TestClock(start)
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("error_unauthorized", status: 401))]
+        ])
+        let session = makeSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .chromeDataBlocked)
+        XCTAssertEqual(result.status, SessionStatus(enrolled: true, owner: "github:1000001", signedInUntil: nil))
+        XCTAssertEqual(chrome.interactiveFlags, [false])
+    }
+
     func testAnUnreadableChromeStoreIsUnexpectedWithItsCode() async throws {
         // Arrange
         let defaults = isolatedDefaults()

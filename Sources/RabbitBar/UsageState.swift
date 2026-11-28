@@ -2,7 +2,7 @@ import Foundation
 
 /// The code one read writes to the log as `outcome=`.
 ///
-/// The first nine are the states a read can end in. The last four are outcomes of the read itself that leave the
+/// The first ten are the states a read can end in. The last four are outcomes of the read itself that leave the
 /// state as it was: a read that a newer session overtook, a read the owner replaced, and two failed cache writes.
 /// A test pins this list and checks that the README's table names every code.
 enum ReadLogCode: String, CaseIterable {
@@ -10,6 +10,7 @@ enum ReadLogCode: String, CaseIterable {
     case noSignIn = "no_sign_in"
     case signInExpired = "sign_in_expired"
     case permissionNeeded = "permission_needed"
+    case chromeDataBlocked = "chrome_data_blocked"
     case differentAccount = "different_account"
     case formatChanged = "format_changed"
     case unavailable
@@ -56,6 +57,9 @@ enum UsageState: Equatable {
     case signInExpired
     /// macOS did not release the Chrome Safe Storage key, or would have had to ask.
     case permissionNeeded
+    /// macOS refused the read of Chrome's data folder. It does so without asking (macOS 27), until the owner turns on
+    /// RabbitBar's Google Chrome switch under Files & Folders in System Settings.
+    case chromeDataBlocked
     /// A valid session belongs to another account, or has another organization selected.
     case differentAccount
     /// A response broke the validation rule named here.
@@ -75,6 +79,7 @@ enum UsageState: Equatable {
         case .noSignIn: return .noSignIn
         case .signInExpired: return .signInExpired
         case .permissionNeeded: return .permissionNeeded
+        case .chromeDataBlocked: return .chromeDataBlocked
         case .differentAccount: return .differentAccount
         case .formatChanged: return .formatChanged
         case .unavailable: return .unavailable
@@ -98,7 +103,7 @@ enum UsageState: Equatable {
         switch self {
         case .ready, .unavailable, .offline, .unexpected:
             return .shown
-        case .signInExpired, .permissionNeeded, .formatChanged:
+        case .signInExpired, .permissionNeeded, .chromeDataBlocked, .formatChanged:
             return .dimmed
         case .firstLaunch, .noSignIn, .differentAccount:
             // Expiry says nothing about whose data it is; another account does, so its reading is hidden.
@@ -109,7 +114,7 @@ enum UsageState: Equatable {
     /// The button this state offers.
     var action: UsageAction? {
         switch self {
-        case .firstLaunch, .permissionNeeded: return .useChromeSignIn
+        case .firstLaunch, .permissionNeeded, .chromeDataBlocked: return .useChromeSignIn
         case .noSignIn, .signInExpired: return .signIn
         case .differentAccount: return .openCodeRabbit
         default: return nil
@@ -137,6 +142,8 @@ enum UsageState: Equatable {
             return "Your CodeRabbit sign-in has ended. Sign in again in Chrome."
         case .permissionNeeded:
             return "RabbitBar needs your permission to read the CodeRabbit sign-in from Chrome."
+        case .chromeDataBlocked:
+            return "macOS blocked RabbitBar from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome for RabbitBar."
         case .differentAccount:
             return "CodeRabbit is signed in to a different account or organization. Switch to laststance in CodeRabbit, then press Refresh."
         case .formatChanged:

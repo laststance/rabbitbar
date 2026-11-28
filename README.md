@@ -18,6 +18,8 @@ The script builds RabbitBar, signs it, installs `~/Applications/RabbitBar.app` a
 
 The prompt appears because Chrome encrypts its cookies with a key that it keeps in your Keychain, and RabbitBar needs that key to read your CodeRabbit sign-in. With **Always Allow** it does not appear again. **Allow** lets RabbitBar in for one moment only, which is not enough: the popover then says that permission is needed, and you press the button once more.
 
+On macOS 27 there is one more step. macOS keeps other apps away from Chrome's data and does not ask, so the first press ends with a "Data Access Blocked" notification, and the popover says that macOS blocked RabbitBar from Google Chrome's data. Open **System Settings → Privacy & Security → Files & Folders**, turn on **Google Chrome** under RabbitBar, and let macOS reopen RabbitBar. Then press **Use Chrome Sign-In** again.
+
 ## What RabbitBar reads and sends
 
 - It takes one cookie, `cr-session` for `app.coderabbit.ai`, from Chrome's cookie store. To do that it copies Chrome's cookie database to a folder named `sweet-cookie-kit-chrome-cookies-…` in your temporary directory, decrypts the cookies Chrome holds for `app.coderabbit.ai` in memory, keeps `cr-session`, drops the others at once and deletes the copy. The values in that copy stay encrypted. A folder with that name that an interrupted read left behind, RabbitBar's or another app's, is removed at the next launch or read, once it is a minute old.
@@ -60,6 +62,7 @@ A line looks like `trigger=refresh outcome=ready duration_ms=412 request_id=… 
 | `no_sign_in` | "No CodeRabbit sign-in was found in Chrome." | Chrome holds no usable CodeRabbit sign-in, and RabbitBar has not seen your account yet. | Press **Sign In to CodeRabbit ↗** and sign in in Chrome. |
 | `sign_in_expired` | The last reading, dimmed | The 72 hours ended and Chrome holds no newer sign-in. | Press **Sign In to CodeRabbit ↗** and sign in in Chrome. |
 | `permission_needed` | The last reading, dimmed | macOS did not release the "Chrome Safe Storage" key, or would have had to ask. This also follows an install signed ad hoc. | Press **Use Chrome Sign-In** and choose **Always Allow**. |
+| `chrome_data_blocked` | The last reading, dimmed, and where to allow the access | macOS refused RabbitBar's read of Chrome's data folder. macOS 27 does this without asking, until you allow it. RabbitBar does not look again by itself, because macOS shows a notification for every look. | In System Settings, open Privacy & Security, then Files & Folders, and turn on **Google Chrome** under RabbitBar. Then press **Use Chrome Sign-In**. |
 | `different_account` | No reading | Chrome is signed in to another account, or another organization is selected in CodeRabbit. | Switch to laststance in CodeRabbit, then press **Refresh**. |
 | `format_changed` | The last reading, dimmed, and the rule's name | A response broke a rule. The line adds `rule=<name>`, for example `band_label`, `current_record_date` or `day_total`. | Update RabbitBar. Report the rule's name if no update exists. |
 | `unavailable` | The last reading and a warning | CodeRabbit refused or was busy. The line adds `status=<HTTP status or tRPC code>`. After a 429 the background reads pause for as long as CodeRabbit asks, at most 60 minutes. | Press **Refresh** later. |

@@ -308,7 +308,10 @@ struct UsageReadDiagnostic {
     }
 
     /// Whether a read may start without the owner pressing Use Chrome Sign-In.
-    private var readsWithoutThePress: Bool { sessionStatus.enrolled && state != .permissionNeeded }
+    private var readsWithoutThePress: Bool {
+        // A read that macOS has to be asked about, or that it refuses, waits for the owner's press.
+        sessionStatus.enrolled && state != .permissionNeeded && state != .chromeDataBlocked
+    }
 
     // MARK: Visits
 
@@ -451,6 +454,7 @@ struct UsageReadDiagnostic {
         case .noSignIn: settle(.noSignIn)
         case .signInExpired: settle(.signInExpired)
         case .permissionNeeded: settle(.permissionNeeded)
+        case .chromeDataBlocked: settle(.chromeDataBlocked)
         case .differentAccount: settle(.differentAccount)
         case .formatChanged(let rule): settle(.formatChanged(rule: rule))
         case .unavailable(let status, let until):

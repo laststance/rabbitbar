@@ -860,6 +860,75 @@ private final class DiagnosticLog {
         XCTAssertEqual(model.rate?.hourly, 10)
     }
 
+    func testChromeDataBlockedByMacOSKeepsTheDatedReadingDimmedAndSaysWhereToAllowTheAccess() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.chromeDataBlocked)
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .chromeDataBlocked)
+        XCTAssertEqual(model.action, .useChromeSignIn)
+        XCTAssertTrue(model.showsReading)
+        XCTAssertTrue(model.dimsReading)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.message, "macOS blocked RabbitBar from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome for RabbitBar.")
+    }
+
+    func testTheScheduleDoesNotReadWhileMacOSBlocksChromesData() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.chromeDataBlocked)
+        await first.value
+
+        // Act
+        let scheduled = model.scheduledRead()
+        try await settle()
+
+        // Assert
+        XCTAssertNil(scheduled)
+        XCTAssertEqual(session.triggers, [.refresh])
+        XCTAssertEqual(model.state, .chromeDataBlocked)
+    }
+
+    func testTheSignInWaitEndsWhenALookFindsChromesDataBlockedSoMacOSIsNotAskedEveryThreeSeconds() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let pause = ControlledPause()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), pause: pause)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.signInExpired)
+        await first.value
+        await model.signInToCodeRabbit().value
+        try await waitUntil { pause.pendingCount == 1 }
+
+        // Act
+        pause.step()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.chromeDataBlocked)
+        try await waitUntil { !model.busy }
+        try await settle()
+
+        // Assert
+        XCTAssertEqual(model.state, .chromeDataBlocked)
+        XCTAssertFalse(model.waitingForSignIn)
+        XCTAssertEqual(pause.pendingCount, 0)
+        XCTAssertEqual(session.triggers, [.refresh, .waiting])
+    }
+
     func testTheScheduleDoesNotReadWhilePermissionIsNeeded() async throws {
         // Arrange
         let session = ControlledSession()
