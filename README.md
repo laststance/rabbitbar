@@ -18,7 +18,7 @@ The script builds RabbitBar, signs it, installs `~/Applications/RabbitBar.app` a
 
 The prompt appears because Chrome encrypts its cookies with a key that it keeps in your Keychain, and RabbitBar needs that key to read your CodeRabbit sign-in. With **Always Allow** it does not appear again. **Allow** lets RabbitBar in for one moment only, which is not enough: the popover then says that permission is needed, and you press the button once more.
 
-On macOS 27 one step comes first. macOS keeps other apps away from Chrome's data and does not ask, so the first press ends with a "Data Access Blocked" notification, before any password prompt, and the popover says that macOS blocked RabbitBar from Google Chrome's data. Press **Open System Settings** there. It opens **Privacy & Security → Files & Folders**. Turn on **Google Chrome** under RabbitBar and let macOS reopen RabbitBar. Then follow the three steps above.
+On macOS 27 one step comes first. macOS keeps other apps away from Chrome's data and does not ask, so the first press ends with a "Data Access Blocked" notification, before any password prompt, and the popover says that macOS blocked RabbitBar from Google Chrome's data. Press **Open System Settings** there. It opens **Privacy & Security → Files & Folders**. Turn on **Google Chrome** under RabbitBar and let macOS reopen RabbitBar. Then follow the three steps above. If you chose **Later** when macOS offered to reopen RabbitBar, quit RabbitBar and open it again, or press **Use Chrome Sign-In** under the first button to try again.
 
 ## What RabbitBar reads and sends
 

@@ -895,13 +895,14 @@ private final class DiagnosticLog {
         // Assert
         XCTAssertEqual(model.state, .chromeDataBlocked)
         XCTAssertEqual(model.action, .openSystemSettings)
+        XCTAssertFalse(model.offersChromeSignInRetry)
         XCTAssertTrue(model.showsReading)
         XCTAssertTrue(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.message, "macOS blocked RabbitBar from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under RabbitBar.")
     }
 
-    func testChromeDataBlockedAtTheFirstPressOffersOpenSystemSettingsAndNotAnotherUseChromeSignIn() async throws {
+    func testChromeDataBlockedAtTheFirstPressOffersOpenSystemSettingsFirstAndUseChromeSignInAsTheNextStep() async throws {
         // Arrange
         let notEnrolled = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)
         let session = ControlledSession(launchStatus: notEnrolled)
@@ -916,6 +917,30 @@ private final class DiagnosticLog {
         // Assert
         XCTAssertEqual(model.state, .chromeDataBlocked)
         XCTAssertEqual(model.action, .openSystemSettings)
+        XCTAssertTrue(model.offersChromeSignInRetry)
+    }
+
+    func testAnOwnerBlockedAtTheFirstPressCanUseChromeSignInAgainWithoutQuittingRabbitBar() async throws {
+        // Arrange
+        let notEnrolled = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)
+        let session = ControlledSession(launchStatus: notEnrolled)
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let press = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.chromeDataBlocked, status: notEnrolled)
+        await press.value
+
+        // Act: the owner allowed the access and presses the second button.
+        let again = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10), status: SessionStatus(enrolled: true, owner: "github:1001", signedInUntil: nil))
+        await again.value
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.signIn, .signIn])
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertFalse(model.offersChromeSignInRetry)
     }
 
     func testOpenSystemSettingsOpensTheFilesAndFoldersPaneOfPrivacyAndSecurity() async throws {

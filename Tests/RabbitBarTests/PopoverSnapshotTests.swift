@@ -151,8 +151,14 @@ import XCTest
             try snapshot(model, named: name, in: folder)
         }
 
+        // Act: the same block at the first press, before any read got through.
+        let blockedSession = ControlledSession(launchStatus: notEnrolled)
+        let blocked = makeModel(blockedSession)
+        await finish(blocked.useChromeSignIn(), of: blockedSession, with: .chromeDataBlocked, status: notEnrolled)
+        try snapshot(blocked, named: "17-chrome-data-blocked-first-press", in: folder)
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 16)
+        XCTAssertEqual(written.count, 17)
     }
 }

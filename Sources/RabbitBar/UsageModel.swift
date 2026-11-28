@@ -180,6 +180,14 @@ struct UsageReadDiagnostic {
         return sessionStatus.enrolled ? state.action : .useChromeSignIn
     }
 
+    /// Whether the blocked state also offers Use Chrome Sign-In, as the step after Open System Settings.
+    ///
+    /// An owner who is blocked at the first press has no other control that reads again: Refresh works only
+    /// after a first read got through, and nothing reads by itself in this state. Without this button such an
+    /// owner would have to quit RabbitBar to try again. ``PopoverView`` draws it under Open System Settings. An
+    /// owner who completed a read tries again with Refresh.
+    var offersChromeSignInRetry: Bool { state == .chromeDataBlocked && !sessionStatus.enrolled }
+
     /// A warning that the reading on screen could not be saved for the next visit.
     var cacheWarning: String? {
         guard let cacheFailure, account != nil else { return nil }
