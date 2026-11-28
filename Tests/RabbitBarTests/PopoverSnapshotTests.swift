@@ -140,7 +140,8 @@ import XCTest
             ("12-format-changed", .formatChanged(rule: "band_label")),
             ("13-unavailable", .unavailable(status: "503", retryAfter: nil)),
             ("14-offline", .offline),
-            ("15-unexpected", .unexpected(code: "chrome:load_failed"))
+            ("15-unexpected", .unexpected(code: "chrome:load_failed")),
+            ("16-chrome-data-blocked", .chromeDataBlocked)
         ]
         for (name, outcome) in outcomes {
             let session = ControlledSession(launchStatus: enrolled)
@@ -150,8 +151,14 @@ import XCTest
             try snapshot(model, named: name, in: folder)
         }
 
+        // Act: the same block at the first press, before any read got through.
+        let blockedSession = ControlledSession(launchStatus: notEnrolled)
+        let blocked = makeModel(blockedSession)
+        await finish(blocked.useChromeSignIn(), of: blockedSession, with: .chromeDataBlocked, status: notEnrolled)
+        try snapshot(blocked, named: "17-chrome-data-blocked-first-press", in: folder)
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 15)
+        XCTAssertEqual(written.count, 17)
     }
 }

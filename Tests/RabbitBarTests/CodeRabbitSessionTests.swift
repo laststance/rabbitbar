@@ -1019,6 +1019,48 @@ final class CodeRabbitSessionTests: XCTestCase {
         XCTAssertFalse(defaults.bool(forKey: CodeRabbitSession.enrollmentKey))
     }
 
+    func testChromeDataBlockedByMacOSIsNotReportedAsAMissingSignInAndDoesNotEnroll() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let chrome = ScriptedChromeStore(failing: .dataBlocked)
+        let clock = TestClock(start)
+        let transport = ScriptedTransport(clock: clock)
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: chrome,
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.signIn)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .chromeDataBlocked)
+        XCTAssertFalse(result.status.enrolled)
+        XCTAssertFalse(defaults.bool(forKey: CodeRabbitSession.enrollmentKey))
+        XCTAssertEqual(transport.requests, [])
+    }
+
+    func testChromeDataBlockedByMacOSAfterTheStoredSignInEndedIsNotReportedAsAnEndedSignIn() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let vault = MemorySessionVault(SessionCredential(value: "sess_fake_stored",
+                                                         expires: instant("2026-11-30T10:00:00Z")))
+        let chrome = ScriptedChromeStore(failing: .dataBlocked)
+        let clock = TestClock(start)
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("error_unauthorized", status: 401))]
+        ])
+        let session = makeSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .chromeDataBlocked)
+        XCTAssertEqual(result.status, SessionStatus(enrolled: true, owner: "github:1000001", signedInUntil: nil))
+        XCTAssertEqual(chrome.interactiveFlags, [false])
+    }
+
     func testAnUnreadableChromeStoreIsUnexpectedWithItsCode() async throws {
         // Arrange
         let defaults = isolatedDefaults()
@@ -1736,6 +1778,33 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert
+        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(try vault.load(), stored)
+    }
+
+    func testAStoredSessionWithAnotherOrganizationStaysADifferentAccountWhenMacOSBlocksChromesData() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let stored = SessionCredential(value: "sess_fake_stored", expires: instant("2026-11-30T10:00:00Z"))
+        let vault = MemorySessionVault(stored)
+        let clock = TestClock(start)
+        let otherOrganization = HTTPReply(status: 200, body: userBody(
+            providerUserID: "1000001", userName: "octo-user", organizationID: "org_test_1",
+            organizationName: "another-organization"))
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(otherOrganization)]
+        ])
+        let session = makeSession(defaults: defaults, vault: vault,
+                                  chrome: ScriptedChromeStore(failing: .dataBlocked),
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert: the reading of another organization stays hidden, whatever kept Chrome from being read.
         XCTAssertEqual(result.outcome, .differentAccount)
         XCTAssertEqual(try vault.load(), stored)
     }

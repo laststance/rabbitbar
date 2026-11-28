@@ -169,13 +169,7 @@ struct PopoverView: View {
                 case .useChromeSignIn:
                     Button("Use Chrome Sign-In") { model.useChromeSignIn() }
                         .buttonStyle(.borderedProminent).disabled(model.readingSignIn)
-                    if model.readingSignIn {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("Reading your sign-in from Chrome…")
-                        }
-                        .font(.callout)
-                    }
+                    readingSignInRow
                     Text(UsageState.keychainHint).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 case .signIn:
@@ -192,12 +186,36 @@ struct PopoverView: View {
                         HStack(spacing: 3) { Text("Open CodeRabbit"); Image(systemName: "arrow.up.right") }
                     }
                     .buttonStyle(.borderedProminent)
+                case .openSystemSettings:
+                    Button {
+                        model.openChromeDataSettings()
+                    } label: {
+                        HStack(spacing: 3) { Text("Open System Settings"); Image(systemName: "arrow.up.right") }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    // The second step for an owner who never completed a read: Refresh is not theirs yet.
+                    if model.offersChromeSignInRetry {
+                        Button("Use Chrome Sign-In") { model.useChromeSignIn() }
+                            .disabled(model.readingSignIn)
+                        readingSignInRow
+                    }
                 }
             }
             .padding(.horizontal, 17).padding(.vertical, 12)
         } else if hasStatePanel {
             // Without a button the text still needs room below it.
             Color.clear.frame(height: 10)
+        }
+    }
+
+    /// The spinner under Use Chrome Sign-In while the read that button started is running.
+    @ViewBuilder private var readingSignInRow: some View {
+        if model.readingSignIn {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Reading your sign-in from Chrome…")
+            }
+            .font(.callout)
         }
     }
 
