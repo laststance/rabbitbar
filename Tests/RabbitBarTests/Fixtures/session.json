@@ -1,0 +1,29 @@
+{
+  "result": {
+    "data": {
+      "data": {
+        "cliSessionOwner": "cli_fake",
+        "accessToken": "tok_fake_access",
+        "refreshToken": "tok_fake_refresh",
+        "selfHosted": {
+          "hostUrl": "https://example.invalid"
+        },
+        "azure": {
+          "tenantId": "tenant_fake"
+        },
+        "firebase": {
+          "tenantId": "tenant_fake",
+          "token": "tok_fake_firebase"
+        },
+        "vercelSession": false,
+        "isCoderabbitSelfHosted": false,
+        "posthogSessionId": "ph_fake",
+        "oauthFlows": {},
+        "currentOrgId": "org_test_1",
+        "authKind": "provider",
+        "provider": "github"
+      },
+      "isSuccess": true
+    }
+  }
+}

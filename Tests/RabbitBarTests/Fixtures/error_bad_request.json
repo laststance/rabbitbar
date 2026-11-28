@@ -1,0 +1,11 @@
+{
+  "error": {
+    "message": "Organization header not found",
+    "code": -32600,
+    "data": {
+      "code": "BAD_REQUEST",
+      "httpStatus": 400,
+      "path": "rateLimit.reviewCapacityUserHistory"
+    }
+  }
+}

@@ -7,6 +7,6 @@ let package = Package(
     products: [.executable(name: "RabbitBar", targets: ["RabbitBar"])],
     targets: [
         .executableTarget(name: "RabbitBar", resources: [.process("Resources")]),
-        .testTarget(name: "RabbitBarTests", dependencies: ["RabbitBar"])
+        .testTarget(name: "RabbitBarTests", dependencies: ["RabbitBar"], resources: [.copy("Fixtures")])
     ]
 )

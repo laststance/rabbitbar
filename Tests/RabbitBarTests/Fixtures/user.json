@@ -1,0 +1,25 @@
+{
+  "result": {
+    "data": {
+      "data": {
+        "deployment": {
+          "kind": "saas"
+        },
+        "user": {
+          "id": "user_test_1",
+          "name": "Octo User",
+          "email": "octo@example.invalid",
+          "user_name": "octo-user",
+          "provider": "github",
+          "provider_user_id": "1000001"
+        },
+        "currentOrganization": {
+          "id": "org_test_1",
+          "organization_name": "laststance",
+          "provider": "github"
+        }
+      },
+      "isSuccess": true
+    }
+  }
+}
