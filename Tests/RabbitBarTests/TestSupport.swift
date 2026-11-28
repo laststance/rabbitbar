@@ -1,0 +1,79 @@
+import XCTest
+@testable import RabbitBar
+
+extension XCTestCase {
+    /// Returns a marker directory for an isolated preferences suite and releases the cache's grants at teardown.
+    ///
+    /// Relaunch scenarios pass the same `directory` to a second model so both share one cache.
+    func testCacheDirectory(for defaults: UserDefaults, at directory: URL? = nil) -> URL {
+        precondition(defaults !== UserDefaults.standard, "Cache fixtures require an isolated preferences suite.")
+        let markers = directory ?? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cache = UsageCache(defaults: defaults, failureDirectory: markers)
+        addTeardownBlock {
+            cache.discardAppWindowRecord()
+            cache.discard()
+            if directory == nil { try? FileManager.default.removeItem(at: markers) }
+        }
+        return markers
+    }
+
+    /// Creates an isolated preferences suite that is removed at teardown.
+    func isolatedDefaults() -> UserDefaults {
+        let suite = "RabbitBarTests." + UUID().uuidString
+        let store = UserDefaults(suiteName: suite)!
+        addTeardownBlock { store.removePersistentDomain(forName: suite) }
+        return store
+    }
+
+    /// Loads one synthetic response body from `Fixtures/`.
+    func fixtureData(_ name: String) throws -> Data {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: "json", subdirectory: "Fixtures"),
+                                "Missing fixture \(name).json")
+        return try Data(contentsOf: url)
+    }
+}
+
+/// A session whose reads the test completes by hand, so a test decides what each read returns and when.
+///
+/// `UsageModel` calls ``read(_:)``; the call waits until the test calls ``complete(_:status:)``.
+final class ControlledSession: UsageSession, @unchecked Sendable {
+    let launchStatus: SessionStatus
+    private let lock = NSLock()
+    private var waiting: [CheckedContinuation<SessionRead, Never>] = []
+    private var requested: [ReadTrigger] = []
+    private var lastStatus: SessionStatus
+
+    /// - Parameter launchStatus: What the session reports at launch. The default is an enrolled owner.
+    init(launchStatus: SessionStatus = SessionStatus(enrolled: true, owner: "github:1001", signedInUntil: nil)) {
+        self.launchStatus = launchStatus
+        lastStatus = launchStatus
+    }
+
+    /// Every trigger a read was requested with, oldest first.
+    var triggers: [ReadTrigger] { lock.withLock { requested } }
+
+    /// The number of reads that wait for ``complete(_:status:)``.
+    var pendingCount: Int { lock.withLock { waiting.count } }
+
+    func read(_ trigger: ReadTrigger) async -> SessionRead {
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                requested.append(trigger)
+                waiting.append(continuation)
+            }
+        }
+    }
+
+    /// Completes the oldest waiting read.
+    ///
+    /// - Parameters:
+    ///   - outcome: What the read returns.
+    ///   - status: The session status after the read. Without one, the status of the previous read is repeated.
+    func complete(_ outcome: UsageOutcome, status: SessionStatus? = nil) {
+        let continuation: CheckedContinuation<SessionRead, Never> = lock.withLock {
+            if let status { lastStatus = status }
+            return waiting.removeFirst()
+        }
+        continuation.resume(returning: SessionRead(outcome: outcome, status: lock.withLock { lastStatus }))
+    }
+}
