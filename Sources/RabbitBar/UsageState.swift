@@ -136,7 +136,7 @@ enum UsageState: Equatable {
         case .signInExpired:
             return "Your CodeRabbit sign-in has ended. Sign in again in Chrome."
         case .permissionNeeded:
-            return "RabbitBar needs permission to use “Chrome Safe Storage” to read your CodeRabbit sign-in. Press Use Chrome Sign-In and choose Always Allow."
+            return "RabbitBar needs your permission to read the CodeRabbit sign-in from Chrome."
         case .differentAccount:
             return "CodeRabbit is signed in to a different account or organization. Switch to laststance in CodeRabbit, then press Refresh."
         case .formatChanged:

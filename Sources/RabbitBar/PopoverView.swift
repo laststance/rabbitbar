@@ -82,6 +82,8 @@ struct PopoverView: View {
                 // First launch offers its one button and nothing to refresh.
                 EmptyView()
             } else {
+                // A sentence or button above the panels is set apart from them.
+                if hasStatePanel, model.showsReading || model.busy { Divider() }
                 if model.showsReading {
                     VStack(alignment: .leading, spacing: 0) {
                         ratePanel
@@ -114,6 +116,11 @@ struct PopoverView: View {
         .fixedSize(horizontal: false, vertical: true)
         .onChange(of: model.visitID) { detail = nil }
         .onChange(of: model.account) { detail = nil }
+    }
+
+    /// Whether anything is drawn above the panels: a sentence, a notice, a save warning or a button.
+    private var hasStatePanel: Bool {
+        !model.message.isEmpty || !model.notice.isEmpty || model.cacheWarning != nil || model.state.action != nil
     }
 
     /// The sentence of the current state, what the owner just tried, a save warning, and the state's one button.
@@ -180,6 +187,9 @@ struct PopoverView: View {
                 }
             }
             .padding(.horizontal, 17).padding(.vertical, 12)
+        } else if hasStatePanel {
+            // Without a button the text still needs room below it.
+            Color.clear.frame(height: 10)
         }
     }
 
@@ -269,10 +279,13 @@ struct PopoverView: View {
     private var footer: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Button {
-                    model.openDashboard()
-                } label: {
-                    HStack(spacing: 3) { Text("Open Personal Usage"); Image(systemName: "arrow.up.right") }
+                // The different-account state already offers the same page as its button.
+                if model.state.action != .openCodeRabbit {
+                    Button {
+                        model.openDashboard()
+                    } label: {
+                        HStack(spacing: 3) { Text("Open Personal Usage"); Image(systemName: "arrow.up.right") }
+                    }
                 }
                 Spacer()
                 if model.busy { ProgressView().controlSize(.mini) }
