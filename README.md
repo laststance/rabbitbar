@@ -54,7 +54,7 @@ Every read writes one line to the unified log. Read the last ten minutes with:
 log show --last 10m --info --predicate 'subsystem == "io.laststance.RabbitBar"'
 ```
 
-A line looks like `trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.2.0`. `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in` and `waiting`, and `outcome` is one of the log codes below.
+A line looks like `trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.2.1`. `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in` and `waiting`, and `outcome` is one of the log codes below.
 
 | Log code | What the popover shows | What it means | What to do |
 |---|---|---|---|
