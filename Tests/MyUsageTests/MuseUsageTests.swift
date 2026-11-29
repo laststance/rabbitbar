@@ -201,9 +201,10 @@ final class MuseUsageTests: XCTestCase {
         XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
     }
 
-    // Value: protects=401, 403 and a redirect to the sign-in host mean signed out, 400, 404 and 409 mean a
-    //   stale action, and a bot challenge means neither; fails_when=a deploy reads as signed out or a sign-out
-    //   starts a discovery; why_new=new provider; seam=none; no_claim=muse.ai's real status codes
+    // Value: protects=401 and a redirect to the sign-in host mean signed out, 400, 404 and 409 mean a stale
+    //   action, and a 403 means neither, with a bot challenge or without one; fails_when=a deploy reads as
+    //   signed out, a sign-out starts a discovery, or a request muse.ai refuses reads as an ended sign-in;
+    //   why_new=new provider; the plain 403 by the pre-landing review; seam=none; no_claim=muse.ai's real status codes
     func testSignedOutAStaleActionAndAChallengeAreToldApart() {
         // Arrange
         let replies = [HTTPReply(status: 401), HTTPReply(status: 403),
@@ -216,7 +217,7 @@ final class MuseUsageTests: XCTestCase {
         let stale = replies.map(MuseUsage.isStale)
 
         // Assert
-        XCTAssertEqual(signedOut, [true, true, true, false, false, false, false, false])
+        XCTAssertEqual(signedOut, [true, false, true, false, false, false, false, false])
         XCTAssertEqual(stale, [false, false, false, true, true, true, false, false])
     }
 }

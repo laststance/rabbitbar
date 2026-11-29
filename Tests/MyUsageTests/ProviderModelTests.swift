@@ -211,6 +211,105 @@ private final class DiagnosticSink {
         XCTAssertEqual(model.notice, "Added 1 account.")
     }
 
+    // Value: protects=a new visit takes the step a failed press offered away together with its sentence;
+    //   fails_when=Open System Settings or Sign In stays beside the invitation with nothing that explains it;
+    //   why_new=found by the outside design review: only the sentence was cleared; seam=none; no_claim=the drawn button
+    func testANewVisitTakesAwayTheStepAFailedPressOfferedWithItsSentence() async {
+        // Arrange
+        let model = await press(endingIn: .chromeDataBlocked)
+        let offeredAfterThePress = model.offer
+
+        // Act
+        model.willOpen()
+
+        // Assert
+        XCTAssertEqual(offeredAfterThePress, .openSystemSettings)
+        XCTAssertNil(model.offer)
+        XCTAssertEqual(model.notice, "")
+    }
+
+    // Value: protects=Remove or Disconnect chosen while a press runs is what stays: the account is gone once
+    //   the press has ended; fails_when=the press stores the account again after the owner removed it;
+    //   why_new=found by the pre-landing review: the removal ran at once and the press wrote the account
+    //   back; seam=none; no_claim=the real actors' interleaving (scripted source)
+    func testARemovalChosenDuringAPressIsAppliedAfterThePress() async {
+        // Arrange
+        let source = ControlledSource(connected())
+        let model = makeModel(source)
+        await model.restore().value
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+
+        // Act
+        let removal = model.remove("a")
+        // A removal that did not wait would reach the source on a later turn; give it every chance to.
+        for _ in 0..<2_000 { await Task.yield() }
+        let callsWhileThePressRuns = source.calls
+        source.finishConnect(ProviderOutcome(snapshot: connected(), result: .renewed(count: 1, unchecked: 0)))
+        await press.value
+        await removal.value
+
+        // Assert
+        XCTAssertEqual(callsWhileThePressRuns, ["snapshot", "connect"])
+        XCTAssertEqual(source.calls, ["snapshot", "connect", "remove:a"])
+        XCTAssertEqual(model.cards, [])
+        XCTAssertFalse(model.connected)
+    }
+
+    // Value: protects=a press shows in the section from the click on, also while it waits for a refresh that
+    //   is still running; fails_when=the click looks as if nothing happened and the macOS prompt appears much
+    //   later; why_new=found by the pre-landing review: the press showed only once the refresh had ended;
+    //   seam=none; no_claim=the drawn progress line
+    func testAPressShowsFromTheClickOnWhileItWaitsForARunningRefresh() async throws {
+        // Arrange
+        let source = ControlledSource(connected())
+        let model = makeModel(source)
+        await model.restore().value
+        let refresh = try XCTUnwrap(model.refresh())
+        await settle { source.pendingRefreshes == 1 }
+
+        // Act
+        let press = model.connect()
+        let pressingWhileTheRefreshRuns = model.pressing
+        let callsWhileTheRefreshRuns = source.calls
+        source.finishRefresh(ProviderOutcome(snapshot: connected()))
+        await refresh.value
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(), result: .renewed(count: 1, unchecked: 0)))
+        await press.value
+
+        // Assert
+        XCTAssertTrue(pressingWhileTheRefreshRuns)
+        XCTAssertEqual(callsWhileTheRefreshRuns, ["snapshot", "refresh:refresh"])
+        XCTAssertFalse(model.pressing)
+    }
+
+    // Value: protects=a grant's long name takes a second line and stays whole; fails_when=two grants that
+    //   differ at the end of a long name look the same, because both are cut after one line;
+    //   why_new=found by the outside design review; seam=none; no_claim=the drawn text itself (its height only)
+    func testALongGrantNameTakesASecondLineInsteadOfBeingCutShort() {
+        // Arrange
+        let clock = Date(timeIntervalSince1970: 1_796_000_000)
+        func height(ofACardWithTheGrant label: String) -> CGFloat {
+            let card = QuotaCard(id: "a", title: "fake-account@example.invalid", badge: "Fake",
+                                 lines: [.meter(label: label, usedPercent: 25, value: "$75.00 left",
+                                                ends: Date(timeIntervalSince1970: 1_796_600_000), kind: .credit)],
+                                 retrieved: clock)
+            let view = QuotaCardView(card: card, problem: nil, clock: clock, provider: "Fake Provider",
+                                     button: "Add Account", columns: QuotaColumns(cards: [card], clock: clock))
+                .frame(width: 316)
+            return NSHostingView(rootView: view).fittingSize.height
+        }
+
+        // Act
+        let short = height(ofACardWithTheGrant: "Fake credit")
+        let long = height(ofACardWithTheGrant: "Fake credit granted for a very long fake promotion (Fake 20x)")
+
+        // Assert: the card grows by one line of 12 pt text.
+        XCTAssertGreaterThanOrEqual(long - short, 12)
+        XCTAssertLessThanOrEqual(long - short, 20)
+    }
+
     // Value: protects=after a press of any provider the popover is asked back through the hub, once;
     //   fails_when=the hub stops handing its callback to its models, so the result of a press stays unseen
     //   behind the macOS prompt; why_new=only the model's own callback was tested; seam=none;
@@ -422,7 +521,8 @@ private final class DiagnosticSink {
     func testACardThatCouldNotBeRefreshedSaysWhatToDoNext() {
         // Arrange
         let problems: [QuotaProblem] = [.signInEnded, .accessDenied, .formatChanged(rule: "muse_action"),
-                                        .unavailable(status: "503"), .offline, .unexpected(code: "keychain:locked")]
+                                        .unavailable(status: "503"), .offline, .keychainLocked,
+                                        .unexpected(code: "keychain:read:-25291")]
 
         // Act
         let captions = problems.map { ProviderModel.caption(for: $0, provider: "Muse", button: "Connect Muse") }
@@ -434,6 +534,7 @@ private final class DiagnosticSink {
             "Muse changed its data. MyUsage needs an update. Rule: muse_action",
             "Muse couldn’t be read right now. Showing the last reading. Press Refresh to try again later.",
             "Couldn’t reach Muse. Showing the last reading. Check the connection, then press Refresh.",
+            "The Keychain didn’t release this sign-in. Showing the last reading. Press Refresh, or press Connect Muse to read it from Chrome again.",
             "Unexpected error. The log has the details. Press Refresh to try again."
         ])
     }
@@ -463,11 +564,12 @@ private final class DiagnosticSink {
         ])
     }
 
-    // Value: protects=a single-account provider shows its button again when its card says the sign-in ended,
-    //   and hides it while the card reads; a provider with several accounts always shows it;
-    //   fails_when=an ended Muse card names Connect Muse and the button is not there; why_new=named by the
-    //   outside review of the plan (O10); seam=none; no_claim=the drawn section
-    func testAnEndedSingleAccountCardBringsTheProvidersButtonBack() async {
+    // Value: protects=a single-account provider shows its button again when its card says the sign-in ended
+    //   or that the Keychain did not release it, and hides it while the card reads; a provider with several
+    //   accounts always shows it; fails_when=a Muse card names Connect Muse and the button is not there, as
+    //   after an install signed ad hoc, when no Refresh can read the stored sign-in; why_new=named by the
+    //   outside review of the plan (O10); the Keychain row by the pre-landing review; seam=none; no_claim=the drawn section
+    func testACardThatOnlyAPressCanRepairBringsTheProvidersButtonBack() async {
         // Arrange: Muse has one account and no hint for adding more; the fake provider has several.
         let single = ProviderText(
             name: "Fake Single", logName: "fake_single", subtitle: "Usage", button: "Connect Fake Single",
@@ -481,16 +583,18 @@ private final class DiagnosticSink {
         }
         let ended = ProviderSnapshot(cards: [card("a")], problems: ["a": .signInEnded], connected: true)
         let offline = ProviderSnapshot(cards: [card("a")], problems: ["a": .offline], connected: true)
+        let locked = ProviderSnapshot(cards: [card("a")], problems: ["a": .keychainLocked], connected: true)
 
         // Act
         let offers = [await model(single, ProviderSnapshot()).offersButton,
                       await model(single, connected()).offersButton,
                       await model(single, offline).offersButton,
                       await model(single, ended).offersButton,
+                      await model(single, locked).offersButton,
                       await model(text, connected()).offersButton]
 
         // Assert
-        XCTAssertEqual(offers, [true, false, false, true, true])
+        XCTAssertEqual(offers, [true, false, false, true, true, true])
     }
 
     // Value: protects=the section's "Retrieved" line speaks for the cards that were refreshed; a card that
@@ -521,19 +625,41 @@ private final class DiagnosticSink {
         // Arrange
         let model = makeModel(ControlledSource(connected()))
         let hub = ProviderHub(models: [model])
-        let before = hub.mayRefresh
+        func providers() -> [(connected: Bool, busy: Bool)] { hub.models.map { ($0.connected, $0.busy) } }
+        let before = providers()
 
         // Act
         await model.restore().value
         let enabled = [
-            PopoverView.refreshEnabled(codeRabbitEnrolled: false, providersConnected: before, busy: false),
-            PopoverView.refreshEnabled(codeRabbitEnrolled: false, providersConnected: hub.mayRefresh, busy: false),
-            PopoverView.refreshEnabled(codeRabbitEnrolled: true, providersConnected: false, busy: false),
-            PopoverView.refreshEnabled(codeRabbitEnrolled: true, providersConnected: true, busy: true)
+            PopoverView.refreshEnabled(codeRabbit: (enrolled: false, busy: false), providers: before),
+            PopoverView.refreshEnabled(codeRabbit: (enrolled: false, busy: false), providers: providers()),
+            PopoverView.refreshEnabled(codeRabbit: (enrolled: true, busy: false), providers: []),
+            PopoverView.refreshEnabled(codeRabbit: (enrolled: true, busy: true), providers: [(connected: true, busy: true)])
         ]
 
         // Assert
         XCTAssertEqual(enabled, [false, true, true, false])
+    }
+
+    // Value: protects=one service that is still reading does not switch Refresh off for the others;
+    //   fails_when=a slow Console read keeps the owner from refreshing CodeRabbit, as it did while any busy
+    //   provider disabled the button; why_new=found by the pre-landing review; seam=none; no_claim=the drawn button
+    func testRefreshStaysOnWhileOneProviderThatHoldsASignInIsIdle() {
+        // Arrange
+        let busyConsole: [(connected: Bool, busy: Bool)] = [(connected: true, busy: true)]
+        let idleConsole: [(connected: Bool, busy: Bool)] = [(connected: true, busy: false)]
+        let idleWithoutSignIn: [(connected: Bool, busy: Bool)] = [(connected: false, busy: false)]
+
+        // Act
+        let enabled = [
+            PopoverView.refreshEnabled(codeRabbit: (enrolled: true, busy: false), providers: busyConsole),
+            PopoverView.refreshEnabled(codeRabbit: (enrolled: true, busy: true), providers: idleConsole),
+            PopoverView.refreshEnabled(codeRabbit: (enrolled: true, busy: true), providers: idleWithoutSignIn),
+            PopoverView.refreshEnabled(codeRabbit: (enrolled: false, busy: false), providers: busyConsole)
+        ]
+
+        // Assert
+        XCTAssertEqual(enabled, [true, true, false, false])
     }
 
     // Value: protects=on a screen 700 pt high the sections get 480 pt, and never less than 240 pt;

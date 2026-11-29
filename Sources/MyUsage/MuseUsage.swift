@@ -8,7 +8,8 @@ import Foundation
 /// and the reading of the answer. It holds no state; ``MuseSession`` sends the requests.
 ///
 /// The patterns and the headers follow CodexBar's open-source provider (`museai.js`, MIT). They describe a
-/// site that changes without notice, so every failure to find the action ends as the rule `muse_action`.
+/// site that changes without notice, so a search that read its script files and found no action ends as the
+/// rule `muse_action`.
 enum MuseUsage {
     /// Host of the Muse web app.
     static let host = "muse.ai"
@@ -110,13 +111,14 @@ enum MuseUsage {
 
     // MARK: Replies
 
-    /// Whether muse.ai treats the request as signed out: 401, 403, or a redirect to its sign-in host.
+    /// Whether muse.ai treats the request as signed out: 401, or a redirect to its sign-in host.
     ///
-    /// A bot-challenge page is not a sign-out, although it is a 403 too.
+    /// A 403 is not a sign-out. muse.ai answers a visitor it does not know with 401, and refuses with 403 a
+    /// request whose shape it does not accept, which no sign-in in Chrome can repair; ``MuseSession`` reports
+    /// that as the status it is. A bot-challenge page is not a sign-out either.
     static func isSignedOut(_ reply: HTTPReply) -> Bool {
         guard !reply.isBotChallenge else { return false }
-        return reply.status == 401 || reply.status == 403
-            || (reply.header("Location") ?? "").hasPrefix(signInHostPrefix)
+        return reply.status == 401 || (reply.header("Location") ?? "").hasPrefix(signInHostPrefix)
     }
 
     /// Whether the answer means that the action id belongs to an earlier deploy: 400, 404 or 409.
@@ -331,6 +333,8 @@ actor MuseSession: QuotaSource {
         }
         let stored: Data?
         do { stored = try secrets.load(Self.secretName) }
+        // Only Connect Muse stores the sign-in anew; Refresh cannot get past a Keychain that would have to ask.
+        catch VaultError.locked { return finished(.keychainLocked) }
         catch { return finished(.unexpected(code: storeErrorCode(error))) }
         // An item that is gone, cannot be understood or holds only expired cookies is a sign-in that ended.
         guard let stored, let session = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
@@ -464,6 +468,10 @@ actor MuseSession: QuotaSource {
     ///        ──▶ the settings module's number ──▶ its entry in the loader table
     ///        ──▶ that entry's script files ──▶ the id beside "fetchSubscriptionAction"
     /// ```
+    ///
+    /// A search that read every file and found no action ends as `muse_action`. A search that the network kept
+    /// a file from ends as that network problem: it says nothing about muse.ai's build, and the next read
+    /// searches again.
     private func discover(cookie: String) async -> Discovery {
         let failed = Discovery.problem(.formatChanged(rule: ProviderRule.museAction.rawValue))
         let deadline = clock().addingTimeInterval(Self.discoveryLimit)
@@ -476,9 +484,13 @@ actor MuseSession: QuotaSource {
 
         let paths = Array(MuseUsage.chunkPaths(in: String(decoding: page.body, as: UTF8.self)).prefix(MuseUsage.pageChunkLimit))
         var text = ""
+        // The first script file the network kept back. With one, a search that finds nothing proves nothing.
+        var keptBack: QuotaProblem?
         for start in stride(from: 0, to: paths.count, by: MuseUsage.batchSize) {
             guard clock() < deadline else { return .problem(.offline) }
-            text += "\n" + (await chunks(Array(paths[start..<min(start + MuseUsage.batchSize, paths.count)]))).joined(separator: "\n")
+            let batch = await chunks(Array(paths[start..<min(start + MuseUsage.batchSize, paths.count)]))
+            keptBack = keptBack ?? batch.keptBack
+            text += "\n" + batch.bodies.joined(separator: "\n")
             // More text than any build's page scripts hold means the search has gone wrong.
             guard text.utf8.count <= MuseUsage.discoveryByteLimit else { return failed }
             // The loader entry may arrive in a later batch than the module's number.
@@ -487,29 +499,60 @@ actor MuseSession: QuotaSource {
             let settings = Array(loader.prefix(MuseUsage.settingsChunkLimit))
             for begin in stride(from: 0, to: settings.count, by: MuseUsage.batchSize) {
                 guard clock() < deadline else { return .problem(.offline) }
-                for body in await chunks(Array(settings[begin..<min(begin + MuseUsage.batchSize, settings.count)])) {
+                let found = await chunks(Array(settings[begin..<min(begin + MuseUsage.batchSize, settings.count)]))
+                keptBack = keptBack ?? found.keptBack
+                for body in found.bodies {
                     if let action = MuseUsage.actionID(in: body) { return .action(action) }
                 }
             }
             break
         }
-        return failed
+        // Nothing was found. With every file read, the site changed; with a file kept back, that is not known.
+        return keptBack.map { Discovery.problem($0) } ?? failed
     }
 
-    /// Fetches script files together, without the sign-in. A file that fails or is too long counts as empty.
-    private func chunks(_ paths: [String]) async -> [String] {
-        await withTaskGroup(of: (Int, String).self) { group in
+    /// A batch of script files: their texts in the order asked for, and why one is missing when the network
+    /// kept it back.
+    private struct Batch {
+        var bodies: [String]
+        var keptBack: QuotaProblem?
+    }
+
+    /// Fetches script files together, without the sign-in.
+    ///
+    /// A file that is too long, or that muse.ai does not have, counts as empty and the search goes on without
+    /// it. A file the network kept back (no reply, a robot check, 429 or a server error) is empty too and is
+    /// reported, because a search that missed a file for such a reason says nothing about muse.ai's build.
+    private func chunks(_ paths: [String]) async -> Batch {
+        await withTaskGroup(of: (Int, String, QuotaProblem?).self) { group in
             for (index, path) in paths.enumerated() {
                 group.addTask { [transport] in
-                    let reply = try? await transport.send(MuseUsage.chunkRequest(path: path), timeout: Self.requestLimit,
-                                                          maxBytes: MuseUsage.chunkByteLimit)
-                    guard let reply, reply.status == 200 else { return (index, "") }
-                    return (index, String(decoding: reply.body, as: UTF8.self))
+                    let reply: HTTPReply
+                    do {
+                        reply = try await transport.send(MuseUsage.chunkRequest(path: path), timeout: Self.requestLimit,
+                                                         maxBytes: MuseUsage.chunkByteLimit)
+                    } catch TransportError.tooLarge {
+                        return (index, "", nil)
+                    } catch {
+                        return (index, "", .offline)
+                    }
+                    if reply.isBotChallenge { return (index, "", .unavailable(status: "challenge")) }
+                    switch reply.status {
+                    case 200: return (index, String(decoding: reply.body, as: UTF8.self), nil)
+                    case 429, 500...599: return (index, "", .unavailable(status: "\(reply.status)"))
+                    default: return (index, "", nil)
+                    }
                 }
             }
-            var bodies = Array(repeating: "", count: paths.count)
-            for await (index, body) in group { bodies[index] = body }
-            return bodies
+            var batch = Batch(bodies: Array(repeating: "", count: paths.count), keptBack: nil)
+            var failures: [Int: QuotaProblem] = [:]
+            for await (index, body, failure) in group {
+                batch.bodies[index] = body
+                failures[index] = failure
+            }
+            // The first in the order of the paths, so that the same replies always name the same failure.
+            batch.keptBack = failures.keys.min().flatMap { failures[$0] }
+            return batch
         }
     }
 

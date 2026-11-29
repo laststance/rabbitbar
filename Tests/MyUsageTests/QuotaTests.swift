@@ -179,16 +179,18 @@ final class QuotaTests: XCTestCase {
     func testEachProblemWritesItsOwnLogCodeAndCause() {
         // Arrange
         let problems: [QuotaProblem] = [.signInEnded, .accessDenied, .formatChanged(rule: "console_amount"),
-                                        .unavailable(status: "503"), .offline, .unexpected(code: "keychain:locked")]
+                                        .unavailable(status: "503"), .offline, .keychainLocked,
+                                        .unexpected(code: "keychain:read:-25291")]
 
         // Act
         let codes = problems.map(\.logCode.rawValue)
         let details = problems.map(\.logDetail)
 
         // Assert
-        XCTAssertEqual(codes, ["sign_in_expired", "unavailable", "format_changed", "unavailable", "offline", "unexpected"])
+        XCTAssertEqual(codes, ["sign_in_expired", "unavailable", "format_changed", "unavailable", "offline", "unexpected",
+                               "unexpected"])
         XCTAssertEqual(details, [nil, "status=billing_denied", "rule=console_amount", "status=503", nil,
-                                 "error=keychain:locked"])
+                                 "error=keychain:locked", "error=keychain:read:-25291"])
     }
 
     // Value: protects=a card that could not be refreshed is drawn at 60 % and a card that reads at full

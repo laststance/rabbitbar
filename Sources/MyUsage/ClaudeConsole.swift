@@ -268,6 +268,15 @@ enum ClaudeConsole {
         }
         return string
     }
+
+    /// Whether the body of a 403 is the Console's own refusal: a JSON object, which it sends for a sign-in it
+    /// no longer accepts and for billing a sign-in may not read.
+    ///
+    /// A 403 with any other body, such as a block page of the network in front of the Console, says nothing
+    /// about the sign-in. ``ClaudeConsoleAccounts`` then reports the status and keeps the sign-in.
+    static func isRefusal(_ body: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: body)) is [String: Any]
+    }
 }
 
 // MARK: - Accounts
@@ -544,6 +553,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
     private func read(_ account: StoredAccount) async -> Reading {
         let stored: Data?
         do { stored = try secrets.load(Self.secretName(account.id)) }
+        // Only Add Account stores the sign-in anew; Refresh cannot get past a Keychain that would have to ask.
+        catch VaultError.locked { return .problem(.keychainLocked) }
         catch { return .problem(.unexpected(code: storeErrorCode(error))) }
         // An item that is gone, cannot be understood or holds only expired cookies is a sign-in that ended.
         guard let stored, let session = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
@@ -608,7 +619,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
         switch reply.status {
         case 200: return .body(reply.body)
         case 401: return .rejected
-        case 403: return .forbidden
+        case 403:
+            // The Console words its own refusal as JSON. Any other 403 comes from the network in front of it
+            // and says nothing about the sign-in.
+            return ClaudeConsole.isRefusal(reply.body) ? .forbidden : .problem(.unavailable(status: "403"))
         case 429:
             if let account {
                 retryAfter[account] = CodeRabbitSession.retryDate(reply.header("Retry-After"), now: clock())
@@ -637,13 +651,22 @@ actor ClaudeConsoleAccounts: QuotaSource {
         }
     }
 
-    /// The cards and problems as the section shows them. Two cards with one title both get a part of their id.
+    /// The cards and problems as the section shows them.
+    ///
+    /// Two cards with one title are told apart by the names of their organizations, and by a part of their ids
+    /// when the names do not tell them apart either.
     private func current() -> ProviderSnapshot {
         let accounts = list()
         var cards = accounts.compactMap(\.card)
-        let titles = Dictionary(grouping: cards, by: \.title)
-        for index in cards.indices where (titles[cards[index].title]?.count ?? 0) > 1 {
-            cards[index].title += " · \(cards[index].id.prefix(4))"
+        let names = Dictionary(accounts.map { ($0.id, $0.name ?? "") }, uniquingKeysWith: { first, _ in first })
+        for (title, group) in Dictionary(grouping: cards.indices, by: { cards[$0].title }) where group.count > 1 {
+            let groupNames = group.map { names[cards[$0].id] ?? "" }
+            // A name helps only when every card of the group has one, no two share it and none repeats the title.
+            let namesTellApart = Set(groupNames).count == group.count && !groupNames.contains("")
+                && !groupNames.contains(title)
+            for (position, index) in group.enumerated() {
+                cards[index].title += " · " + (namesTellApart ? groupNames[position] : String(cards[index].id.prefix(4)))
+            }
         }
         var problems: [String: QuotaProblem] = [:]
         for account in accounts { problems[account.id] = account.problem }

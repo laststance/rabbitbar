@@ -235,9 +235,15 @@ extension XCTestCase {
         return try String(contentsOf: url, encoding: .utf8)
     }
 
-    /// Waits until a condition holds, yielding the main actor so that started tasks get to run.
+    /// Waits until a condition holds, for three seconds at most, letting started tasks run in between.
+    ///
+    /// The limit is a time and not a number of turns: a press reaches its source on another thread, and a busy
+    /// machine needs more turns for that than any fixed count allows.
     @MainActor func settle(_ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
-        for _ in 0..<2_000 where !condition() { await Task.yield() }
-        XCTAssertTrue(condition(), "The condition did not hold in time.", file: file, line: line)
+        let limit = ContinuousClock.now + .seconds(3)
+        while !condition(), ContinuousClock.now < limit {
+            try? await Task.sleep(nanoseconds: 500_000)
+        }
+        XCTAssertTrue(condition(), "The condition did not hold within three seconds.", file: file, line: line)
     }
 }

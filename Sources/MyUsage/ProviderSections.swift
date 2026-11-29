@@ -192,8 +192,9 @@ struct QuotaCardView: View {
         case .meter(let label, let usedPercent, let value, let ends, let kind):
             let countdown = ends.map { Quota.countdown(to: $0, now: clock) }
             HStack(spacing: 8) {
-                // The label takes what the fixed columns leave, and is the one text that may be cut short.
-                Text(label).lineLimit(1).truncationMode(.tail)
+                // The label takes what the fixed columns leave. A long name gets a second line before it is cut short.
+                Text(label).lineLimit(2).truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 ProgressView(value: min(100, max(0, usedPercent)), total: 100)
                     .tint(color(Quota.barTint(usedPercent: usedPercent, kind: kind)))

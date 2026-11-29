@@ -46,8 +46,23 @@ enum QuotaProblem: Equatable, Codable, Sendable {
     case unavailable(status: String)
     /// No reply arrived in time.
     case offline
+    /// macOS would have had to ask before it released the stored sign-in: the login keychain is locked, or an
+    /// earlier build that was signed ad hoc wrote the item, which no later build may read.
+    case keychainLocked
     /// The Keychain or Chrome's store could not be read or written.
     case unexpected(code: String)
+
+    /// Whether the card asks for the provider's own button.
+    ///
+    /// That press reads the sign-in from Chrome again and stores it anew. Refresh cannot repair an ended
+    /// sign-in, and it repairs one the Keychain kept back only when the login keychain was merely locked, so
+    /// ``ProviderModel`` draws the button for a provider whose only card has such a problem.
+    var needsPress: Bool {
+        switch self {
+        case .signInEnded, .keychainLocked: return true
+        case .accessDenied, .formatChanged, .unavailable, .offline, .unexpected: return false
+        }
+    }
 
     /// The log code of a read that ended in this problem.
     var logCode: ReadLogCode {
@@ -56,7 +71,7 @@ enum QuotaProblem: Equatable, Codable, Sendable {
         case .accessDenied, .unavailable: return .unavailable
         case .formatChanged: return .formatChanged
         case .offline: return .offline
-        case .unexpected: return .unexpected
+        case .unexpected, .keychainLocked: return .unexpected
         }
     }
 
@@ -67,6 +82,8 @@ enum QuotaProblem: Equatable, Codable, Sendable {
         case .formatChanged(let rule): return "rule=\(rule)"
         case .unavailable(let status): return "status=\(status)"
         case .unexpected(let code): return "error=\(code)"
+        // The name the log already used for this cause, so that the README's explanation of it still holds.
+        case .keychainLocked: return "error=keychain:locked"
         case .signInEnded, .offline: return nil
         }
     }

@@ -393,6 +393,27 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(outcome.snapshot.cards.map(\.title), ["Fake Individual Org · aaaa", "Fake Individual Org · bbbb"])
     }
 
+    // Value: protects=two organizations that one sign-in reads are told apart by their names;
+    //   fails_when=both cards and both Remove items carry the same address with four characters of an id,
+    //   which say nothing to the owner; why_new=found by the outside design review; seam=none;
+    //   no_claim=the Console's real names
+    func testTwoOrganizationsUnderOneAddressAreToldApartByTheirNames() async {
+        // Arrange: one sign-in reads two organizations, and its address is the title of both.
+        let list = json(#"[{"uuid": "\#(orgA)", "name": "Fake Org One", "capabilities": ["api", "api_individual"]}, {"uuid": "\#(orgB)", "name": "Fake Org Two", "capabilities": ["api", "api_individual"]}]"#)
+        let fakes = make(sessions: [session("a")], transport: transport([
+            "\(cookieA) /api/organizations": list,
+            "\(cookieA) /api/organizations/\(orgA)/prepaid/credits": credits(),
+            "\(cookieA) /api/organizations/\(orgB)/prepaid/credits": credits(),
+            "\(cookieA) /api/bootstrap": bootstrap("fake-a@example.invalid")]))
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.cards.map(\.title),
+                       ["fake-a@example.invalid · Fake Org One", "fake-a@example.invalid · Fake Org Two"])
+    }
+
     // MARK: Refresh and Remove
 
     /// Adds account a and b through one press and returns the fakes with a transport that can be re-scripted.
@@ -487,10 +508,11 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual([afterSchedule - before, afterRefresh - afterSchedule], [0, 1])
     }
 
-    // Value: protects=a Keychain item that is gone shows as an ended sign-in, and a locked Keychain as an
-    //   unexpected error; fails_when=either hides the card or crashes the read; why_new=found by the outside
-    //   review; seam=none; no_claim=the real Keychain (scripted store)
-    func testAMissingKeychainItemIsAnEndedSignInAndALockedKeychainAnUnexpectedError() async {
+    // Value: protects=a Keychain item that is gone shows as an ended sign-in, and a Keychain that does not
+    //   release the item is named as the cause, so the card points at Add Account; fails_when=either hides the
+    //   card or crashes the read, or a locked item reads as an error that only Refresh is offered for;
+    //   why_new=found by the outside review; seam=none; no_claim=the real Keychain (scripted store)
+    func testAMissingKeychainItemIsAnEndedSignInAndALockedKeychainIsNamedAsTheCause() async {
         // Arrange
         let (missing, _) = await twoAccounts()
         missing.secrets.drop("claude-console:\(orgA)")
@@ -502,7 +524,27 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
                         await locked.accounts.refresh(.refresh, now: locked.clock.now).snapshot.problems[orgA]]
 
         // Assert
-        XCTAssertEqual(problems, [.signInEnded, .unexpected(code: "keychain:locked")])
+        XCTAssertEqual(problems, [.signInEnded, .keychainLocked])
+    }
+
+    // Value: protects=a 403 that is not the Console's own JSON refusal is reported as the status it is and
+    //   keeps the sign-in; fails_when=a block page of the network in front of the Console sends the owner to
+    //   sign in again, which cannot help; why_new=found by the pre-landing review: a 403 on both requests
+    //   read as an ended sign-in whatever its body; seam=none; no_claim=a real block page (synthetic body)
+    func testAForbiddenPageThatIsNotTheConsolesOwnRefusalIsNotAnEndedSignIn() async {
+        // Arrange
+        let page = json("<html>blocked</html>", status: 403)
+        let (stored, _) = await twoAccounts(["\(cookieA) /api/organizations/\(orgA)/prepaid/credits": page,
+                                             "\(cookieA) /api/organizations": page])
+        let pressing = make(sessions: [session("a")], transport: transport(["\(cookieA) /api/organizations": page]))
+
+        // Act
+        let refreshed = await stored.accounts.refresh(.refresh, now: stored.clock.now)
+        let pressed = await pressing.accounts.connect(now: pressing.clock.now)
+
+        // Assert
+        XCTAssertEqual(refreshed.snapshot.problems[orgA], .unavailable(status: "403"))
+        XCTAssertEqual(pressed.result, .problem(.unavailable(status: "403")))
     }
 
     // Value: protects=a changed response and a silent network keep the last reading and name the cause;

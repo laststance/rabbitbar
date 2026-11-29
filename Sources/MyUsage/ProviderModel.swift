@@ -157,6 +157,7 @@ enum ProviderOffer: Equatable {
     @Published private(set) var pressing = false
     /// What the last press came to, or what the owner just tried. It lasts until the next visit.
     @Published private(set) var notice = ""
+    /// The step the last press offered beside that sentence. It goes when the sentence goes.
     @Published private(set) var offer: ProviderOffer?
     /// The moment countdowns are computed against: set when the popover opens and after each read.
     @Published private(set) var clock: Date
@@ -210,10 +211,10 @@ enum ProviderOffer: Equatable {
     var retrieved: Date? { cards.filter { problems[$0.id] == nil }.map(\.retrieved).min() }
 
     /// Whether the section draws the provider's own button: always before a sign-in is stored, always for a
-    /// provider with several accounts, and for a single account whose sign-in ended, because its card then
-    /// tells the owner to press that button.
+    /// provider with several accounts, and for a single account whose card only that button can repair (its
+    /// sign-in ended, or the Keychain no longer releases it), because the card then tells the owner to press it.
     var offersButton: Bool {
-        !connected || text.addHint != nil || problems.values.contains(.signInEnded)
+        !connected || text.addHint != nil || problems.values.contains(where: \.needsPress)
     }
 
     // MARK: Reads
@@ -229,17 +230,19 @@ enum ProviderOffer: Equatable {
     /// The provider's button: reads the sign-in from Chrome, the only read that may show the Keychain prompt.
     ///
     /// A refresh that is still running cannot do what the press asks for, so the press waits for it to end and
-    /// then runs; it never joins it. When the press has finished, the popover is asked back on screen.
+    /// then runs; it never joins it. The section shows the press from the click on, also while it waits. When
+    /// the press has finished, the popover is asked back on screen.
     ///
     /// - Returns: The press. Await it to observe when its result was applied.
     @discardableResult func connect() -> Task<Void, Never> {
         if let press { return press }
         let running = task
+        // The click shows at once: a press that waits for a running read would otherwise look like no press.
+        pressing = true
+        busy = true
         let started = Task { [weak self, source] in
             await running?.value
             guard let self else { return }
-            self.pressing = true
-            self.busy = true
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.connect(now: self.now())
             self.show(outcome.snapshot)
@@ -264,12 +267,15 @@ enum ProviderOffer: Equatable {
     /// One read by the schedule, at launch or after the Mac woke.
     @discardableResult func scheduledRead() -> Task<Void, Never>? { read(.scheduled) }
 
-    /// Starts a visit: the notice of the last visit goes, and a reading older than a minute is read again.
+    /// Starts a visit: the notice of the last visit and the step it offered go, and a reading older than a
+    /// minute is read again.
     func willOpen() {
         clock = now()
         // The popover that comes back after a press shows what that press came to.
         guard !reopening else { return }
         notice = ""
+        // The offered step belongs to that sentence: alone it would be a button that nothing explains.
+        offer = nil
         if let lastReadEnded, now().timeIntervalSince(lastReadEnded) < Self.freshness { return }
         read(.popover)
     }
@@ -308,8 +314,13 @@ enum ProviderOffer: Equatable {
     // MARK: Accounts
 
     /// Forgets one card and its sign-in. Called by the menu's Remove and Disconnect items.
+    ///
+    /// A press that is still running would store the account again when it ends, so the removal waits for that
+    /// press: what the owner chose last is what stays.
     @discardableResult func remove(_ id: String) -> Task<Void, Never> {
-        Task { [weak self, source] in
+        let running = press
+        return Task { [weak self, source] in
+            await running?.value
             let snapshot = await source.remove(id)
             guard let self else { return }
             self.show(snapshot)
@@ -402,6 +413,8 @@ enum ProviderOffer: Equatable {
             return "\(provider) couldn’t be read right now. Showing the last reading. Press Refresh to try again later."
         case .offline:
             return "Couldn’t reach \(provider). Showing the last reading. Check the connection, then press Refresh."
+        case .keychainLocked:
+            return "The Keychain didn’t release this sign-in. Showing the last reading. Press Refresh, or press \(button) to read it from Chrome again."
         case .unexpected:
             return "Unexpected error. The log has the details. Press Refresh to try again."
         }
@@ -424,7 +437,7 @@ enum ProviderOffer: Equatable {
             return "\(provider) didn’t answer the request (\(status)). Press \(button) again later."
         case .unexpected:
             return "Unexpected error. The log has the details. Press \(button) to try again."
-        case .signInEnded, .accessDenied, .formatChanged:
+        case .signInEnded, .accessDenied, .formatChanged, .keychainLocked:
             return caption(for: problem, provider: provider, button: button)
         }
     }
@@ -482,9 +495,6 @@ enum ProviderOffer: Equatable {
 
     /// Whether any provider is reading.
     var busy: Bool { models.contains { $0.busy } }
-
-    /// Whether any provider holds a stored sign-in, so that Refresh has something to read.
-    var mayRefresh: Bool { models.contains { $0.connected } }
 
     /// The most the sections may take, so that the whole popover stays on screen; `nil` before the first open.
     var sectionsCap: CGFloat? {

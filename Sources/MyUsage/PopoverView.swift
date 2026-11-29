@@ -416,24 +416,25 @@ struct PopoverView: View {
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
-            .disabled(!Self.refreshEnabled(codeRabbitEnrolled: model.enrolled, providersConnected: hub.mayRefresh,
-                                           busy: model.busy || hub.busy))
+            .disabled(!Self.refreshEnabled(codeRabbit: (model.enrolled, model.busy),
+                                           providers: hub.models.map { ($0.connected, $0.busy) }))
         }
         .buttonStyle(.link).font(.system(size: 12))
         .padding(.horizontal, 17).padding(.vertical, 9)
     }
 
-    /// Whether Refresh may be pressed.
+    /// Whether Refresh may be pressed: a provider that holds a sign-in is not reading at the moment.
     ///
-    /// Before any provider holds a sign-in there is nothing a refresh may read, and a read that is running
-    /// is not started twice.
+    /// Before any provider holds a sign-in there is nothing a refresh may read. A provider that is reading is
+    /// not read twice, so Refresh is off while every provider it could read is busy and stays on while one of
+    /// them is idle: a slow service does not keep the owner from refreshing the others.
     ///
     /// - Parameters:
-    ///   - codeRabbitEnrolled: Whether the owner completed Use Chrome Sign-In for CodeRabbit.
-    ///   - providersConnected: Whether a further provider holds a stored sign-in.
-    ///   - busy: Whether any provider is reading.
-    static func refreshEnabled(codeRabbitEnrolled: Bool, providersConnected: Bool, busy: Bool) -> Bool {
-        !busy && (codeRabbitEnrolled || providersConnected)
+    ///   - codeRabbit: Whether the owner completed Use Chrome Sign-In for CodeRabbit, and whether it is reading.
+    ///   - providers: For each further provider, whether it holds a stored sign-in and whether it is reading.
+    static func refreshEnabled(codeRabbit: (enrolled: Bool, busy: Bool),
+                               providers: [(connected: Bool, busy: Bool)]) -> Bool {
+        (codeRabbit.enrolled && !codeRabbit.busy) || providers.contains { $0.connected && !$0.busy }
     }
 
     private func number(_ value: Double) -> String {

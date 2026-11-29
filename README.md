@@ -91,8 +91,8 @@ MyUsage reads all three services when you open the popover and a reading is olde
 
 ### The Claude Console section
 
-- There is one card per account. Its title is the e-mail address of the sign-in, or the organization's name while the address is not known. When a subscription granted the credit, the card carries the plan's name, for example "Ultra".
-- Each grant has one row: its name, a bar for the share that is used, what is left, and the time until it ends, for example "API credit (Ultra) · $200.00 left · 16d 8h". Credit that came with a subscription is listed first, the grant that ends soonest at the top, then credit you bought, then subscription grants that are used up. Grants that have ended are left out. A card shows at most six grants and counts the rest as "More grants".
+- There is one card per account. Its title is the e-mail address of the sign-in, or the organization's name while the address is not known. Two organizations under one address carry their names as well, and two cards that would still read alike carry a part of their ids. When a subscription granted the credit, the card carries the plan's name, for example "Ultra".
+- Each grant has one row: its name, a bar for the share that is used, what is left, and the time until it ends, for example "API credit (Ultra) · $200.00 left · 16d 8h". A long name takes a second line. Credit that came with a subscription is listed first, the grant that ends soonest at the top, then credit you bought, then subscription grants that are used up. Grants that have ended are left out. A card shows at most six grants and counts the rest as "More grants".
 - The countdown of a grant turns orange in its last 72 hours while it still has credit: unused credit goes when the grant ends.
 - The last row is **Balance**, the figure the Billing page calls your credit balance, which leaves credit from a subscription out. When you owe money it reads **Unpaid balance**.
 
@@ -166,10 +166,11 @@ With `unavailable` the log line adds `status=<HTTP status>`, or one of these nam
 | `billing_denied` | Claude Console | The sign-in can see the organization and may not read its billing. The card reads "This sign-in cannot read billing." | Ask the organization's owner for billing access, or remove the account in the **…** menu. |
 | `no_api_organization` | Claude Console | **Add Account** found a sign-in and no organization with API access whose billing it may read. | Create an organization at `platform.claude.com`, or sign in to the account that has one. |
 | `account_limit` | Claude Console | Eight accounts are stored, so **Add Account** added no more. | Remove an account in the **…** menu, then press **Add Account**. |
-| `challenge` | Claude Console, Muse | The service's network answered with a check for robots, not with data. It says nothing about your sign-in. | Open the site in Chrome once, then press **Refresh** later. |
+| `challenge` | Claude Console, Muse | The service's network answered with a check for robots, not with data. It says nothing about your sign-in. | Press **Refresh** later. Opening the site in Chrome changes nothing MyUsage sends, because a refresh uses the sign-in MyUsage stored. If Muse keeps answering this way, open muse.ai in Chrome, choose **Disconnect Muse** in the **…** menu and press **Connect Muse**, which takes the cookies Chrome holds then. |
 | `429` | Claude Console, Muse | The service asked MyUsage to slow down. The reads you did not ask for wait as long as the service says, at most 60 minutes. | Nothing, or press **Refresh** later. |
+| `403` | Claude Console, Muse | The service refused the request itself, and not in the way it refuses a sign-in that has ended. It says nothing about your sign-in. | Press **Refresh** later. If it stays, MyUsage needs an update: compare the popover with the service's own page. |
 
-With `unexpected` the line adds `error=<name>` as in the table above. `keychain:locked` means macOS would have had to ask before it released the item: unlock the login keychain, then press **Refresh**.
+With `unexpected` the line adds `error=<name>` as in the table above. `keychain:locked` means macOS would have had to ask before it released the stored sign-in: the login keychain is locked, or a build signed ad hoc wrote the item and a later build may not read it. The card reads "The Keychain didn't release this sign-in." Unlock the login keychain and press **Refresh**, or press **Add Account** or **Connect Muse**, which read the sign-in from Chrome again and store it anew.
 
 ## The installer
 
@@ -196,7 +197,7 @@ With `unexpected` the line adds `error=<name>` as in the table above. `keychain:
 
 The script signs with the first "Developer ID Application" identity in your Keychain and says which kind it used. A stable identity matters: macOS ties both Keychain permissions to the app's signature, so a reinstall with the same identity asks for nothing.
 
-Without such an identity the script signs ad hoc and warns with `ADHOC_SIGNING`. Every ad hoc build is a different app to macOS, so after each install MyUsage shows "permission needed" and you press **Use Chrome Sign-In** again. To choose an identity yourself:
+Without such an identity the script signs ad hoc and warns with `ADHOC_SIGNING`. Every ad hoc build is a different app to macOS, so after each install MyUsage shows "permission needed" and you press **Use Chrome Sign-In** again. The cards of the Claude Console and of Muse then read "The Keychain didn't release this sign-in.": press **Add Account** and **Connect Muse** again as well. To choose an identity yourself:
 
 ```sh
 security find-identity -v -p codesigning
