@@ -43,7 +43,7 @@ For each service MyUsage does the same three things: it takes a sign-in from Chr
 - It never writes a cookie, Chrome's key or a response body to a log, a file or an error message.
 - It sends no Apple event. macOS never asks for permission to control Chrome.
 
-### CodeRabbit
+### For CodeRabbit
 
 - It takes one cookie, `cr-session` for `app.coderabbit.ai`, and keeps it in the item with the account `cr-session`.
 - It sends three read-only `GET` requests to `https://app.coderabbit.ai/trpc/`: who the session belongs to, which organization is selected, and your own usage history. The `User-Agent` is `MyUsage/<version>`.
@@ -51,7 +51,7 @@ For each service MyUsage does the same three things: it takes a sign-in from Chr
 
 MyUsage shows CodeRabbit numbers only for the account it first saw, in the laststance organization. A sign-in for another account, or another organization selected in CodeRabbit, hides the reading.
 
-### Claude Console
+### For the Claude Console
 
 - When you press **Add Account** it takes one cookie, `sessionKey` for `platform.claude.com`, from every Chrome profile. This press is the only moment MyUsage looks in Chrome for the Console.
 - Every organization with API access whose billing one of those sign-ins may read becomes an account, up to eight. Each account keeps its sign-in in an item with the account `claude-console:<organization id>`, labelled "MyUsage Claude Console session".
@@ -60,7 +60,7 @@ MyUsage shows CodeRabbit numbers only for the account it first saw, in the lasts
 
 These are the requests the Console's own Billing page sends. Anthropic does not document them and can change them without notice. When that happens the card keeps its last reading and names the rule that broke: see [Rules and statuses of the Console and Muse](#rules-and-statuses-of-the-console-and-muse).
 
-### Muse
+### For Muse
 
 - When you press **Connect Muse** it takes the cookies Chrome holds for `muse.ai` from each Chrome profile in turn, and keeps the first sign-in that muse.ai accepts in an item with the account `muse`, labelled "MyUsage Muse session". This press is the only moment MyUsage looks in Chrome for Muse. If two profiles are signed in to different Muse accounts, the first one that answers is shown.
 - The sign-in of the Muse app for macOS is not used and not read. MyUsage reads the numbers of the account that is signed in at `muse.ai` in Chrome.
@@ -83,20 +83,20 @@ The Console and Muse work differently: when one of their sign-ins has ended, the
 
 MyUsage reads all three services when you open the popover and a reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake. When the sections are taller than the screen they scroll, and the title and **Refresh** stay in place.
 
-### CodeRabbit
+### The CodeRabbit section
 
 - **Refill rate** shows CodeRabbit's reported hourly rate. The bar shows progress through the current rate band, for example "45 out of 50 reviews used". In the highest band there is no threshold, so the card reads "84 reviews used in the past 7 days". After a week without reviews it reads "No review activity in the last 7 days".
 - **Daily activity** opens on the day with the most events across all three outcomes. The latest date wins a tie. Hover or click a bar, or focus the chart and use the arrow keys, to inspect another day. Open the date range to read its exact endpoints and time zone.
 - **Open Personal Usage ↗** opens the official page in Google Chrome.
 
-### Claude Console
+### The Claude Console section
 
 - There is one card per account. Its title is the e-mail address of the sign-in, or the organization's name while the address is not known. When a subscription granted the credit, the card carries the plan's name, for example "Ultra".
 - Each grant has one row: its name, a bar for the share that is used, what is left, and the time until it ends, for example "API credit (Ultra) · $200.00 left · 16d 8h". Credit that came with a subscription is listed first, the grant that ends soonest at the top, then credit you bought, then subscription grants that are used up. Grants that have ended are left out. A card shows at most six grants and counts the rest as "More grants".
 - The countdown of a grant turns orange in its last 72 hours while it still has credit: unused credit goes when the grant ends.
 - The last row is **Balance**, the figure the Billing page calls your credit balance, which leaves credit from a subscription out. When you owe money it reads **Unpaid balance**.
 
-### Muse
+### The Muse section
 
 - The card is titled with your plan, for example "Free plan".
 - **Weekly** shows the share of the weekly allowance that is used and the time until it resets, for example "9% used · 3d 2h". The bar turns orange from 70 % and red from 90 %.
@@ -113,8 +113,10 @@ MyUsage reads all three services when you open the popover and a reading is olde
 Every read writes one line per account to the unified log. Read the last ten minutes with:
 
 ```sh
-log show --last 10m --info --predicate 'subsystem == "io.laststance.RabbitBar"'
+/usr/bin/log show --last 10m --info --predicate 'subsystem == "io.laststance.RabbitBar"'
 ```
+
+The full path matters in zsh, where `log` alone is a command of the shell itself.
 
 A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.3.0`.
 
@@ -239,7 +241,7 @@ Run the install command. No manual step is needed.
 
 ## Use another account
 
-### CodeRabbit
+### Another CodeRabbit account
 
 MyUsage binds the first account it sees and never replaces it by itself. To bind another one, quit MyUsage from its **…** menu, then run:
 
@@ -281,3 +283,7 @@ To see the popover in every state without a sign-in, draw them to PNG files:
 ```sh
 MYUSAGE_SNAPSHOT_DIR=/tmp/myusage-shots swift test --filter PopoverSnapshotTests
 ```
+
+## Credits
+
+The readers of Muse and of the Claude Console follow two providers of [CodexBar](https://github.com/steipete/CodexBar), which is MIT-licensed: the request muse.ai's Settings dialog sends, the patterns that find its id, and the reading of the Console's credit response. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) has the notice.

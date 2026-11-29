@@ -168,7 +168,7 @@ private final class DiagnosticSink {
 
         // Assert
         XCTAssertEqual(notices, [
-            "Added 2 accounts. 1 more were not added: the limit is 8 accounts. 1 sign-in could not be checked.",
+            "Added 2 accounts. 1 more was not added: the limit is 8 accounts. 1 sign-in could not be checked.",
             "No new account was found. The sign-in of 1 account was renewed.",
             "No account was added: the limit is 8 accounts. Remove one, then press Add Account."
         ])
@@ -192,7 +192,7 @@ private final class DiagnosticSink {
         // Assert
         XCTAssertEqual(offers, [.signIn, .signIn, .openSystemSettings, nil])
         XCTAssertEqual(notices, [
-            "No Fake Provider sign-in was found in Chrome.",
+            "No Fake Provider sign-in was found in Chrome. Sign in there, then press Add Account.",
             "The Fake Provider sign-in in Chrome has ended. Sign in again in Chrome, then press Add Account.",
             "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage.",
             "MyUsage needs your permission to read the Fake Provider sign-in from Chrome. Press Add Account and choose Always Allow."
@@ -314,13 +314,36 @@ private final class DiagnosticSink {
             "Sign-in ended. Sign in in Chrome, then press Connect Muse.",
             "This sign-in cannot read billing. Ask the organization’s owner for billing access, or remove this account.",
             "Muse changed its data. MyUsage needs an update. Rule: muse_action",
-            "Couldn’t refresh. Showing the last reading.",
-            "Couldn’t refresh. Showing the last reading.",
+            "Muse couldn’t be read right now. Showing the last reading. Press Refresh to try again later.",
+            "Couldn’t reach Muse. Showing the last reading. Check the connection, then press Refresh.",
             "Unexpected error. The log has the details. Press Refresh to try again."
         ])
     }
 
     // MARK: All providers together
+
+    // Value: protects=a press that could not read says how to try again with the button, and never claims a
+    //   "last reading" that a first press does not have; fails_when=a first press while offline reads
+    //   "Showing the last reading", or points at Refresh, which is off before the first account;
+    //   why_new=found while reading the drawn notices; seam=none; no_claim=the drawn text
+    func testAPressThatCouldNotReadSaysHowToTryAgainWithTheButton() async {
+        // Arrange
+        let results: [ConnectResult] = [.problem(.offline), .problem(.unavailable(status: "503")),
+                                        .unexpected(code: "keychain:add:-25299"),
+                                        .problem(.formatChanged(rule: "console_amount"))]
+
+        // Act
+        var notices: [String] = []
+        for result in results { notices.append(await press(endingIn: result).notice) }
+
+        // Assert
+        XCTAssertEqual(notices, [
+            "Couldn’t reach Fake Provider. Check the connection, then press Add Account again.",
+            "Fake Provider didn’t answer the request (503). Press Add Account again later.",
+            "Unexpected error. The log has the details. Press Add Account to try again.",
+            "Fake Provider changed its data. MyUsage needs an update. Rule: console_amount"
+        ])
+    }
 
     // Value: protects=the section's "Retrieved" line speaks for the cards that were refreshed; a card that
     //   could not be refreshed shows its own date once; fails_when=a stale card's date is shown twice, or the

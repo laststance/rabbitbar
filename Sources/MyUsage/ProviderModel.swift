@@ -344,7 +344,7 @@ enum ProviderOffer: Equatable {
         switch result {
         case .added(let count, let overLimit, let unchecked):
             notice = (count == 1 ? "Added 1 account." : "Added \(count) accounts.")
-                + (overLimit > 0 ? " \(overLimit) more were not added: the limit is \(ProviderLimits.accounts) accounts." : "")
+                + (overLimit > 0 ? " \(overLimit) more \(overLimit == 1 ? "was" : "were") not added: the limit is \(ProviderLimits.accounts) accounts." : "")
                 + Self.uncheckedText(unchecked)
         case .overLimit:
             notice = "No account was added: the limit is \(ProviderLimits.accounts) accounts. Remove one, then press \(text.button)."
@@ -354,14 +354,14 @@ enum ProviderOffer: Equatable {
         case .connected:
             notice = ""
         case .problem(let problem):
-            notice = Self.caption(for: problem, provider: text.name, button: text.button)
+            notice = Self.pressCaption(for: problem, provider: text.name, button: text.button)
         case .signInEnded:
             notice = "The \(text.name) sign-in in Chrome has ended. Sign in again in Chrome, then press \(text.button)."
             offer = .signIn
         case .noReadableOrganization:
             notice = "This sign-in has no Claude Console organization whose billing it can read. Create one at platform.claude.com, or sign in to the account that has one."
         case .noSignIn:
-            notice = "No \(text.name) sign-in was found in Chrome."
+            notice = "No \(text.name) sign-in was found in Chrome. Sign in there, then press \(text.button)."
             offer = .signIn
         case .permissionNeeded:
             notice = "MyUsage needs your permission to read the \(text.name) sign-in from Chrome. Press \(text.button) and choose Always Allow."
@@ -369,7 +369,7 @@ enum ProviderOffer: Equatable {
             notice = "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage."
             offer = .openSystemSettings
         case .unexpected:
-            notice = Self.caption(for: .unexpected(code: ""), provider: text.name, button: text.button)
+            notice = Self.pressCaption(for: .unexpected(code: ""), provider: text.name, button: text.button)
         }
     }
 
@@ -391,10 +391,34 @@ enum ProviderOffer: Equatable {
             return "This sign-in cannot read billing. Ask the organization’s owner for billing access, or remove this account."
         case .formatChanged(let rule):
             return "\(provider) changed its data. MyUsage needs an update. Rule: \(rule)"
-        case .unavailable, .offline:
-            return "Couldn’t refresh. Showing the last reading."
+        case .unavailable:
+            return "\(provider) couldn’t be read right now. Showing the last reading. Press Refresh to try again later."
+        case .offline:
+            return "Couldn’t reach \(provider). Showing the last reading. Check the connection, then press Refresh."
         case .unexpected:
             return "Unexpected error. The log has the details. Press Refresh to try again."
+        }
+    }
+
+    /// The one sentence under the provider's button when a press could not read, saying what to do next.
+    ///
+    /// It differs from ``caption(for:provider:button:)`` where a card's sentence would be wrong after a press:
+    /// there may be no reading to show yet, and the way to try again is the button, not Refresh.
+    ///
+    /// - Parameters:
+    ///   - problem: Why the press could not read.
+    ///   - provider: The provider's name, such as `Muse`.
+    ///   - button: The title of the provider's button.
+    static func pressCaption(for problem: QuotaProblem, provider: String, button: String) -> String {
+        switch problem {
+        case .offline:
+            return "Couldn’t reach \(provider). Check the connection, then press \(button) again."
+        case .unavailable(let status):
+            return "\(provider) didn’t answer the request (\(status)). Press \(button) again later."
+        case .unexpected:
+            return "Unexpected error. The log has the details. Press \(button) to try again."
+        case .signInEnded, .accessDenied, .formatChanged:
+            return caption(for: problem, provider: provider, button: button)
         }
     }
 

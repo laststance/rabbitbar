@@ -72,6 +72,7 @@ run_install --bogus
 [[ "$status" -eq 2 ]] || fail "--bogus exited $status, expected 2"
 grep -q "usage:" "$work/err" || fail "--bogus printed no usage line on stderr"
 grep -q "(UNKNOWN_OPTION)" "$work/err" || fail "--bogus did not name the code UNKNOWN_OPTION"
+grep -q "fix: " "$work/err" || fail "--bogus did not say how to fix it"
 [[ ! -s "$work/out" ]] || fail "--bogus printed on stdout"
 
 echo "check: --help exits 0 and names the flags and the variables under both names" >&2

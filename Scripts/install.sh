@@ -56,7 +56,7 @@ for arg in "$@"; do
     case "$arg" in
         --open) open_after=1 ;;
         --help) print_help; exit 0 ;;
-        *) echo "install: unknown option '$arg' (UNKNOWN_OPTION). $usage_line" >&2; exit 2 ;;
+        *) echo "install: unknown option '$arg'; nothing was done (UNKNOWN_OPTION). fix: rerun with an option from this line. $usage_line" >&2; exit 2 ;;
     esac
 done
 
