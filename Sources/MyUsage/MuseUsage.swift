@@ -20,16 +20,22 @@ enum MuseUsage {
     /// The `User-Agent` of a current desktop Chrome. muse.ai answers 403 to a server action that does not look
     /// like a same-origin browser request, so these requests do not carry MyUsage's own name.
     static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+    /// An action id that no build of muse.ai has.
+    ///
+    /// muse.ai checks the sign-in before it looks an action up: a visitor it does not know gets 401 for any id.
+    /// A request with this id therefore shows whether a sign-in is accepted while the real id is not known yet.
+    static let unknownAction = String(repeating: "0", count: 40)
     /// How many of the page's script files a discovery reads at most.
     static let pageChunkLimit = 96
     /// How many script files of the settings module a discovery reads at most.
     static let settingsChunkLimit = 32
     /// How many script files are fetched at a time.
     static let batchSize = 8
-    /// The longest script file a discovery accepts; a longer one is skipped.
-    static let chunkByteLimit = 2 * 1024 * 1024
     /// The most script text one discovery collects before it gives up.
     static let discoveryByteLimit = 8 * 1024 * 1024
+    /// The longest script file a discovery accepts; a longer one is skipped. One file may be as long as the
+    /// whole search allows, so no file is refused that the search could still have used.
+    static let chunkByteLimit = discoveryByteLimit
 
     /// The words of the Muse section.
     static let text = ProviderText(
@@ -50,6 +56,18 @@ enum MuseUsage {
         let plan: String?
         /// The tokens left, as muse.ai words them for paid plans, such as `2.8B`.
         let tokensLeft: String?
+        /// Tokens bought or earned on top of the plan; `nil` when there are none.
+        var topUp: TopUp?
+    }
+
+    /// Tokens bought, or earned through referrals, on top of the plan. They do not reset with the week.
+    struct TopUp: Equatable, Sendable {
+        /// The row's name as muse.ai words it, such as `Additional tokens`.
+        let label: String
+        /// The used share of these tokens, from 0 to 100.
+        let usedPercent: Double
+        /// What is left of them, such as `600M left` or `$4.20 left`.
+        let value: String
     }
 
     /// The single failure the decoder throws when the answer is not what MyUsage expects. It carries the rule
@@ -195,19 +213,43 @@ enum MuseUsage {
         if plan == nil, let label = ClaudeConsole.text(found["usageRowLabel"]) {
             plan = label.hasSuffix(" plan") ? String(label.dropLast(5)) : label
         }
-        let tokensLeft = ClaudeConsole.text(found["usageRowValueLabel"]).flatMap {
-            matches(of: #"\(([^()]+) tokens left\)"#, in: $0, group: 1).first
+        let tokensLeft = ClaudeConsole.text(found["usageRowValueLabel"]).flatMap(Self.tokensLeft)
+        var topUp: TopUp?
+        if let balance = number(found["topupBalance"]), let total = number(found["topupTotal"]), total > 0 {
+            let words = ClaudeConsole.text(found["topupRowValueLabel"])
+            // Without muse.ai's own words the balance is an amount in millionths of a dollar.
+            let cents = Int(max(-9e15, min(9e15, (balance / 10_000).rounded())))
+            let value = words.flatMap(Self.tokensLeft).map { "\($0) left" } ?? words
+                ?? "\(Quota.money(minor: cents, exponent: 2, currency: "USD")) left"
+            topUp = TopUp(label: ClaudeConsole.text(found["topupRowLabel"]) ?? "Additional tokens",
+                          usedPercent: min(100, max(0, (total - balance) * 100 / total)), value: value)
         }
-        return Subscription(percentUsed: min(100, max(0, percent)), resetsAt: resetsAt, plan: plan, tokensLeft: tokensLeft)
+        return Subscription(percentUsed: min(100, max(0, percent)), resetsAt: resetsAt, plan: plan,
+                            tokensLeft: tokensLeft, topUp: topUp)
     }
 
-    /// Builds the Muse card: the weekly allowance, and the tokens left when muse.ai names them.
+    /// The amount in a label such as `3% used (2.8B tokens left)`: `2.8B`.
+    private static func tokensLeft(in label: String) -> String? {
+        matches(of: #"\(([^()]+) tokens left\)"#, in: label, group: 1).first
+    }
+
+    /// Builds the Muse card: the weekly allowance, the tokens left when muse.ai names them, and the tokens
+    /// bought on top of the plan when there are any.
+    ///
+    /// The section is already headed "Muse", so the card is titled with the plan, such as `Free plan`, and has
+    /// no title while the plan is not known.
     static func card(_ subscription: Subscription, now: Date) -> QuotaCard {
         var lines: [QuotaLine] = [.meter(label: "Weekly", usedPercent: subscription.percentUsed,
                                          value: "\(Quota.percent(subscription.percentUsed)) used",
                                          ends: subscription.resetsAt, kind: .allowance)]
         if let tokensLeft = subscription.tokensLeft { lines.append(.amount(label: "Tokens left", value: tokensLeft)) }
-        return QuotaCard(id: "muse", title: "Muse", badge: subscription.plan, lines: lines, retrieved: now)
+        if let topUp = subscription.topUp {
+            // These tokens are a credit, not an allowance: they have no reset and their bar does not warn.
+            lines.append(.meter(label: topUp.label, usedPercent: topUp.usedPercent, value: topUp.value, ends: nil,
+                                kind: .credit))
+        }
+        return QuotaCard(id: "muse", title: subscription.plan.map { "\($0) plan" } ?? "", badge: nil, lines: lines,
+                         retrieved: now)
     }
 
     /// A JSON number, as a `Double`. Booleans and text are not.
@@ -363,13 +405,30 @@ actor MuseSession: QuotaSource {
     ///   - cookie: The `Cookie` header of the sign-in.
     ///   - mayDiscover: Whether a search for the action may run when the stored id is refused or missing.
     private func read(cookie: String, mayDiscover: Bool) async -> Reading {
+        let cannotSearch = Reading.problem(.formatChanged(rule: ProviderRule.museAction.rawValue))
         if let action = defaults.string(forKey: Self.actionKey) {
             switch await ask(action: action, cookie: cookie) {
             case .stale: break
             case .settled(let reading): return reading
             }
+            guard mayDiscover else { return cannotSearch }
+        } else {
+            guard mayDiscover else { return cannotSearch }
+            // No id is known yet. A visitor muse.ai does not know gets its public page with status 200, in which
+            // a search finds nothing and would end as "changed its data". So the sign-in is checked first, with
+            // an id no build has: only a sign-in muse.ai accepts gets past the 401.
+            switch await ask(action: MuseUsage.unknownAction, cookie: cookie) {
+            case .settled(.signedOut):
+                return .signedOut
+            case .settled(.problem(.offline)):
+                return .problem(.offline)
+            case .settled(.problem(.unavailable(let status))) where status == "challenge" || status == "429":
+                return .problem(.unavailable(status: status))
+            default:
+                // Refused as unknown, as expected, or answered in any other way: the search decides.
+                break
+            }
         }
-        guard mayDiscover else { return .problem(.formatChanged(rule: ProviderRule.museAction.rawValue)) }
         defaults.removeObject(forKey: Self.actionKey)
         let action: String
         switch await discover(cookie: cookie) {
@@ -451,11 +510,13 @@ actor MuseSession: QuotaSource {
         for start in stride(from: 0, to: paths.count, by: MuseUsage.batchSize) {
             guard clock() < deadline else { return .problem(.offline) }
             text += "\n" + (await chunks(Array(paths[start..<min(start + MuseUsage.batchSize, paths.count)]))).joined(separator: "\n")
-            // More text than any build's page scripts hold means the search has gone wrong.
-            guard text.utf8.count <= MuseUsage.discoveryByteLimit else { return failed }
             // The loader entry may arrive in a later batch than the module's number.
             guard let module = MuseUsage.settingsModule(in: text),
-                  let loader = MuseUsage.loaderPaths(for: module, in: text) else { continue }
+                  let loader = MuseUsage.loaderPaths(for: module, in: text) else {
+                // More text than any build's page scripts hold means the search has gone wrong.
+                guard text.utf8.count <= MuseUsage.discoveryByteLimit else { return failed }
+                continue
+            }
             let settings = Array(loader.prefix(MuseUsage.settingsChunkLimit))
             for begin in stride(from: 0, to: settings.count, by: MuseUsage.batchSize) {
                 guard clock() < deadline else { return .problem(.offline) }

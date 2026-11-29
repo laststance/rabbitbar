@@ -348,22 +348,21 @@ actor ClaudeConsoleAccounts: QuotaSource {
 
         // The limit covers the requests only: the time the owner spent at the macOS prompt is over by now.
         let deadline = clock().addingTimeInterval(Self.pressLimit)
-        var added = 0, renewed = 0, overLimit = 0, unchecked = 0, rejected = 0, worked = 0
+        var added = 0, renewed = 0, overLimit = 0, unchecked = 0, worked = 0
         var firstProblem: QuotaProblem?
         var settled: Set<String> = []
         var events: [ProviderEvent] = []
 
         for session in sessions {
             guard clock() < deadline else { unchecked += 1; continue }
+            // A sign-in that has expired, or that the Console rejects, is passed over.
             guard let cookie = session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) else {
-                rejected += 1
                 continue
             }
             let organizations: [ClaudeConsole.Organization]
             switch await get(ClaudeConsole.organizationsRequest(cookie: cookie, userAgent: userAgent),
                              limit: Self.pressRequestLimit) {
             case .rejected, .forbidden:
-                rejected += 1
                 continue
             case .problem(let problem):
                 unchecked += 1
@@ -412,14 +411,16 @@ actor ClaudeConsoleAccounts: QuotaSource {
                     askedForEmail = true
                     email = await label(cookie: cookie, limit: Self.pressRequestLimit)
                 }
-                let existing = list().contains { $0.id == organization.id }
+                let known = list().first { $0.id == organization.id }
+                let existing = known != nil
                 if !existing, list().count >= ProviderLimits.accounts {
                     overLimit += 1
                     continue
                 }
                 // The record is written first and the sign-in second: a record without a sign-in can be seen and
-                // removed, a sign-in without a record could not.
-                let title = email ?? organization.name ?? ClaudeConsole.text.name
+                // removed, a sign-in without a record could not. An account keeps the address it is known by
+                // when the label could not be asked for this time.
+                let title = email ?? known?.email ?? organization.name ?? ClaudeConsole.text.name
                 let card = ClaudeConsole.card(id: organization.id, title: title, credits: reading, now: clock())
                 update { accounts in
                     if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
@@ -475,7 +476,12 @@ actor ClaudeConsoleAccounts: QuotaSource {
             // Chrome held sign-ins, and every one was rejected.
             result = .signInEnded
         }
-        if events.isEmpty { events = [result.event] }
+        if events.isEmpty {
+            events = [result.event]
+        } else if let firstProblem {
+            // A press that settled accounts still says why another sign-in could not be checked.
+            events.append(ProviderEvent(account: nil, code: firstProblem.logCode, detail: firstProblem.logDetail))
+        }
         return ProviderOutcome(snapshot: current(), events: events, result: result)
     }
 

@@ -31,6 +31,20 @@ final class QuotaTests: XCTestCase {
         XCTAssertEqual(text, "16d")
     }
 
+    // Value: protects=from 100 days on a countdown names the days alone, so it fits its column; fails_when=a
+    //   credit that ends in months is cut to "153d…"; why_new=seen in the drawn popover; seam=none; no_claim=the drawn width
+    func testACountdownOfAHundredDaysOrMoreLeavesTheHoursOut() {
+        // Arrange
+        let ends = [now.addingTimeInterval(99 * 86_400 + 23 * 3_600), now.addingTimeInterval(100 * 86_400 + 5 * 3_600),
+                    now.addingTimeInterval(153 * 86_400 + 14 * 3_600)]
+
+        // Act
+        let texts = ends.map { Quota.countdown(to: $0, now: now) }
+
+        // Assert
+        XCTAssertEqual(texts, ["99d 23h", "100d", "153d"])
+    }
+
     // Value: protects=under a day the countdown shows hours and minutes; fails_when=the hour branch is skipped;
     //   why_new=new formatter; seam=none; no_claim=none beyond protects
     func testACountdownUnderADayShowsHoursAndMinutes() {
@@ -142,6 +156,22 @@ final class QuotaTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(dates, [Date(timeIntervalSince1970: 1_797_379_200), Date(timeIntervalSince1970: 1_797_379_200), nil])
+    }
+
+    // Value: protects=an expiry with microseconds, with an offset, or without a zone still gives a countdown;
+    //   fails_when=a grant's end is dropped because the Console writes its timestamp another way;
+    //   why_new=the signed-in response was not seen, so each plausible form is accepted; seam=none;
+    //   no_claim=the form the Console really uses
+    func testAnExpiryParsesInEveryFormAServerIsLikelyToWrite() {
+        // Arrange
+        let forms = ["2026-12-16T00:00:00.000000Z", "2026-12-16T00:00:00+00:00", "2026-12-16T09:00:00+09:00",
+                     "2026-12-16T00:00:00", "2026-12-16T00:00:00.000", "2026-12-16"]
+
+        // Act
+        let dates = forms.map { Quota.timestamp($0)?.timeIntervalSince1970 }
+
+        // Assert
+        XCTAssertEqual(dates, [1_797_379_200, 1_797_379_200, 1_797_379_200, 1_797_379_200, 1_797_379_200, nil])
     }
 
     // Value: protects=each problem writes its own log code and names its cause; fails_when=a problem logs as

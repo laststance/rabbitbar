@@ -109,7 +109,8 @@ enum Quota {
     /// The time left until `end`, in at most two units: `16d 8h`, `4h 12m`, `38m`.
     ///
     /// Minutes are rounded up, so the text never promises less time than is left by more than a minute. A unit
-    /// that is zero is left out, and an end that is not in the future reads `now`.
+    /// that is zero is left out, from 100 days on the hours are left out too, and an end that is not in the
+    /// future reads `now`.
     ///
     /// - Parameters:
     ///   - end: When the allowance resets or the credit expires.
@@ -121,7 +122,8 @@ enum Quota {
         let days = minutes / 1440
         let hours = (minutes % 1440) / 60
         let rest = minutes % 60
-        // With a day or more left the minutes are noise; below a day the hours lead.
+        // With a day or more left the minutes are noise, and so are the hours of a span of months.
+        if days >= 100 { return "\(days)d" }
         if days > 0 { return hours > 0 ? "\(days)d \(hours)h" : "\(days)d" }
         if hours > 0 { return rest > 0 ? "\(hours)h \(rest)m" : "\(hours)h" }
         return "\(rest)m"
@@ -161,8 +163,15 @@ enum Quota {
 
     /// Parses an ISO 8601 timestamp with or without fractional seconds.
     ///
+    /// A timestamp that names no time zone is read as UTC: the Console's grants end at midnight UTC.
+    ///
     /// - Returns: The moment, or `nil` when the text is not such a timestamp.
     static func timestamp(_ text: String) -> Date? {
+        var text = text
+        // `2026-12-16T00:00:00` and `2026-12-16T00:00:00.000` carry no zone.
+        if text.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$"#, options: .regularExpression) != nil {
+            text += "Z"
+        }
         let plain = ISO8601DateFormatter()
         plain.formatOptions = [.withInternetDateTime]
         if let date = plain.date(from: text) { return date }

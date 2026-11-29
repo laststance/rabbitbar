@@ -111,6 +111,44 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(outcome.snapshot.cards.map(\.id), [orgA])
     }
 
+    // Value: protects=an account keeps its e-mail title when a later press renews its sign-in and the label
+    //   cannot be asked for; fails_when=the card's title falls back to the organization's name;
+    //   why_new=found while reading the press again; seam=none; no_claim=the Console's real label request
+    func testARenewedSignInKeepsTheAccountsEmailWhenTheLabelCannotBeAsked() async {
+        // Arrange: the first press learns the address; at the second press the label request answers 503.
+        let scripted = transport(routes(cookieA, orgA, email: "fake-a@example.invalid"))
+        let fakes = make(sessions: [session("a")], transport: scripted)
+        _ = await fakes.accounts.connect(now: fakes.clock.now)
+        var later = routes(cookieA, orgA)
+        later["\(cookieA) /api/bootstrap"] = json("{}", status: 503)
+        scripted.answer(routeHandler(later))
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .renewed(count: 1, unchecked: 0))
+        XCTAssertEqual(outcome.snapshot.cards.map(\.title), ["fake-a@example.invalid"])
+    }
+
+    // Value: protects=a press that added an account still writes to the log why another sign-in could not be
+    //   checked; fails_when=the notice says "1 sign-in could not be checked" and the log has no cause;
+    //   why_new=found while reading the press again; seam=none; no_claim=the unified log itself
+    func testAPressThatAddedAnAccountStillLogsWhyAnotherSignInCouldNotBeChecked() async {
+        // Arrange: profile a works; the Console is busy for profile b.
+        var all = routes(cookieA, orgA)
+        all["\(cookieB) /api/organizations"] = json("{}", status: 503)
+        let fakes = make(sessions: [session("a"), session("b")], transport: transport(all))
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .added(count: 1, overLimit: 0, unchecked: 1))
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .ready, detail: nil),
+                                        ProviderEvent(account: nil, code: .unavailable, detail: "status=503")])
+    }
+
     // Value: protects=a press with nothing to add tells why: no sign-in, an ended one, or one without an API
     //   organization; fails_when=the three read alike; why_new=new provider; seam=none; no_claim=the Console's real answers
     func testAPressThatAddsNothingSaysWhy() async {

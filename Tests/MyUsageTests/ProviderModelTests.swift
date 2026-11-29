@@ -322,6 +322,27 @@ private final class DiagnosticSink {
 
     // MARK: All providers together
 
+    // Value: protects=the section's "Retrieved" line speaks for the cards that were refreshed; a card that
+    //   could not be refreshed shows its own date once; fails_when=a stale card's date is shown twice, or the
+    //   section claims a retrieval no card had; why_new=seen in the drawn popover; seam=none; no_claim=the drawn text
+    func testTheRetrievedLineLeavesOutCardsThatCouldNotBeRefreshed() async {
+        // Arrange: card a was read an hour before card b; one section has both, in the other b is stale.
+        let early = Date(timeIntervalSince1970: 1_796_000_000)
+        let late = Date(timeIntervalSince1970: 1_796_003_600)
+        let cards = [QuotaCard(id: "a", title: "fake-a@example.invalid", badge: nil, lines: [], retrieved: early),
+                     QuotaCard(id: "b", title: "fake-b@example.invalid", badge: nil, lines: [], retrieved: late)]
+        let healthy = makeModel(ControlledSource(ProviderSnapshot(cards: cards, problems: [:], connected: true)))
+        let mixed = makeModel(ControlledSource(ProviderSnapshot(cards: cards, problems: ["a": .signInEnded], connected: true)))
+        let stale = makeModel(ControlledSource(ProviderSnapshot(cards: cards, problems: ["a": .offline, "b": .offline],
+                                                                connected: true)))
+
+        // Act
+        for model in [healthy, mixed, stale] { await model.restore().value }
+
+        // Assert
+        XCTAssertEqual([healthy.retrieved, mixed.retrieved, stale.retrieved], [early, late, nil])
+    }
+
     // Value: protects=Refresh is off while nothing holds a sign-in and on as soon as one provider does, also
     //   without CodeRabbit; fails_when=a Console-only owner cannot refresh, or Refresh reads at first launch;
     //   why_new=found by the outside review; seam=none; no_claim=the drawn button
@@ -372,19 +393,27 @@ private final class DiagnosticSink {
         await model.restore().value
         let hub = ProviderHub(models: [model])
         hub.visibleHeight = 700
-        let hosting = NSHostingView(rootView: PopoverView(model: codeRabbit, hub: hub))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 350, height: 400), styleMask: [.borderless],
-                              backing: .buffered, defer: false)
-        window.contentView = hosting
 
-        // Act: SwiftUI measures the sections over a few turns of the run loop.
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-        hosting.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-        let height = hosting.fittingSize.height
+        // Act
+        let height = laidOutHeight(of: PopoverView(model: codeRabbit, hub: hub))
 
         // Assert
         XCTAssertLessThanOrEqual(height, 580)
         XCTAssertGreaterThan(height, 480)
+    }
+
+    /// Lays the popover out off screen and returns the height it settles at.
+    ///
+    /// It is not `async`: SwiftUI measures the sections over a few turns of the run loop, and the run loop can
+    /// only be turned from synchronous code.
+    private func laidOutHeight(of view: PopoverView) -> CGFloat {
+        let hosting = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 350, height: 400), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.contentView = hosting
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        return hosting.fittingSize.height
     }
 }

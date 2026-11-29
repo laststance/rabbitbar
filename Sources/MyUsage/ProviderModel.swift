@@ -203,8 +203,11 @@ enum ProviderOffer: Equatable {
         clock = now()
     }
 
-    /// The cards' oldest retrieval time, shown at the end of the section.
-    var retrieved: Date? { cards.map(\.retrieved).min() }
+    /// When the cards that could be refreshed were retrieved, the oldest of them, shown at the end of the section.
+    ///
+    /// A card that could not be refreshed shows the date of its own last reading, so it is left out here, and a
+    /// section with no other card shows no such line.
+    var retrieved: Date? { cards.filter { problems[$0.id] == nil }.map(\.retrieved).min() }
 
     // MARK: Reads
 

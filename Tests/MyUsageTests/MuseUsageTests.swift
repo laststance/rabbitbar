@@ -66,7 +66,7 @@ final class MuseUsageTests: XCTestCase {
 
     // MARK: Reading the answer
 
-    // Value: protects=a free plan's card shows the badge Free and one Weekly row with the used share and the
+    // Value: protects=a free plan's card is titled Free plan and has one Weekly row with the used share and the
     //   time to the reset; fails_when=the percentage, the plan or the reset is read from the wrong field;
     //   why_new=new provider; seam=none; no_claim=muse.ai's real answer (synthetic flight rows)
     func testAFreePlanShowsItsBadgeTheUsedShareAndTheTimeToTheReset() throws {
@@ -78,8 +78,8 @@ final class MuseUsageTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(card.id, "muse")
-        XCTAssertEqual(card.title, "Muse")
-        XCTAssertEqual(card.badge, "Free")
+        XCTAssertEqual(card.title, "Free plan")
+        XCTAssertNil(card.badge)
         XCTAssertEqual(card.lines, [.meter(label: "Weekly", usedPercent: 9, value: "9% used",
                                            ends: Date(timeIntervalSince1970: 1_796_266_400), kind: .allowance)])
         XCTAssertEqual(Quota.countdown(to: Date(timeIntervalSince1970: 1_796_266_400), now: now), "3d 2h")
@@ -95,7 +95,7 @@ final class MuseUsageTests: XCTestCase {
         let card = MuseUsage.card(try MuseUsage.subscription(fromFlight: body, now: now), now: now)
 
         // Assert
-        XCTAssertEqual(card.badge, "Maximum")
+        XCTAssertEqual(card.title, "Maximum plan")
         XCTAssertEqual(card.lines, [
             .meter(label: "Weekly", usedPercent: 3.4, value: "3% used", ends: Date(timeIntervalSince1970: 1_796_266_400),
                    kind: .allowance),
@@ -103,17 +103,45 @@ final class MuseUsageTests: XCTestCase {
         ])
     }
 
-    // Value: protects=without a tier name the plan comes from the row label, and a share above 100 is drawn
-    //   as 100; fails_when=the badge is empty or the bar overflows; why_new=new provider; seam=none; no_claim=muse.ai's real answer
-    func testThePlanFallsBackToTheRowLabelAndTheShareStaysWithinTheBar() throws {
-        // Arrange
-        let body = flight(#"{"usage":{"percentUsed":140},"usageRowLabel":"Power plan"}"#)
+    // Value: protects=tokens bought on top of the plan get their own row with what is left of them, and no
+    //   reset; fails_when=the credit the owner paid for is not shown, or is drawn as part of the week;
+    //   why_new=the owner asked for the credit that is left; seam=none; no_claim=muse.ai's real answer (synthetic)
+    func testTokensBoughtOnTopOfThePlanShowWhatIsLeftInTheirOwnRow() throws {
+        // Arrange: one answer words the top-up itself, the other gives only the balance in millionths of a dollar.
+        let worded = flight(#"{"tier":{"name":"Muse Pro"},"usage":{"percentUsed":50,"resetsAt":1796266400},"usageRowValueLabel":"50% used (1.4B tokens left)","topupBalance":6000000,"topupTotal":10000000,"topupRowLabel":"Extra tokens","topupRowValueLabel":"40% used (600M tokens left)"}"#)
+        let bare = flight(#"{"usage":{"percentUsed":50},"topupBalance":4200000,"topupTotal":10000000}"#)
+        let none = flight(#"{"usage":{"percentUsed":50},"topupBalance":0,"topupTotal":0}"#)
 
         // Act
-        let subscription = try MuseUsage.subscription(fromFlight: body, now: now)
+        let wordedCard = MuseUsage.card(try MuseUsage.subscription(fromFlight: worded, now: now), now: now)
+        let topUps = try [bare, none].map { try MuseUsage.subscription(fromFlight: $0, now: now).topUp }
+
+        // Assert
+        XCTAssertEqual(wordedCard.lines, [
+            .meter(label: "Weekly", usedPercent: 50, value: "50% used", ends: Date(timeIntervalSince1970: 1_796_266_400),
+                   kind: .allowance),
+            .amount(label: "Tokens left", value: "1.4B"),
+            .meter(label: "Extra tokens", usedPercent: 40, value: "600M left", ends: nil, kind: .credit)
+        ])
+        XCTAssertEqual(topUps, [MuseUsage.TopUp(label: "Additional tokens", usedPercent: 58, value: "$4.20 left"), nil])
+    }
+
+    // Value: protects=without a tier name the plan comes from the row label, a share above 100 is drawn as
+    //   100, and an answer that names no plan gives a card without a title; fails_when=the title is wrong or
+    //   reads " plan", or the bar overflows; why_new=new provider; seam=none; no_claim=muse.ai's real answer
+    func testThePlanFallsBackToTheRowLabelAndTheShareStaysWithinTheBar() throws {
+        // Arrange
+        let labelled = flight(#"{"usage":{"percentUsed":140},"usageRowLabel":"Power plan"}"#)
+        let unnamed = flight(#"{"usage":{"percentUsed":9}}"#)
+
+        // Act
+        let subscription = try MuseUsage.subscription(fromFlight: labelled, now: now)
+        let titles = [MuseUsage.card(subscription, now: now).title,
+                      MuseUsage.card(try MuseUsage.subscription(fromFlight: unnamed, now: now), now: now).title]
 
         // Assert
         XCTAssertEqual(subscription, MuseUsage.Subscription(percentUsed: 100, resetsAt: nil, plan: "Power", tokensLeft: nil))
+        XCTAssertEqual(titles, ["Power plan", ""])
     }
 
     // Value: protects=a reset time that cannot be right draws no countdown; fails_when=milliseconds or a zero

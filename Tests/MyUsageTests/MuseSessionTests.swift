@@ -61,7 +61,10 @@ private final class FakeMuse: @unchecked Sendable {
                 return (signedIn.contains(cookie ?? ""), onPage)
             }
             work?()
-            guard known else { return HTTPReply(status: 307, headers: ["Location": "https://auth.muse.ai/login"]) }
+            // A visitor muse.ai does not know gets its public page, with status 200 and without the app's scripts.
+            guard known else {
+                return HTTPReply(status: 200, body: Data(#"<script src="/_next/static/chunks/public.js"></script>"#.utf8))
+            }
             return HTTPReply(status: 200, body: Data(#"<script src="/_next/static/chunks/app.js"></script><script src="/_next/static/chunks/loader.js"></script>"#.utf8))
         }
         let valid = lock.withLock { () -> String in
@@ -75,6 +78,8 @@ private final class FakeMuse: @unchecked Sendable {
             return HTTPReply(status: 200, body: Data(#"},56115,s=>{s.v(t=>Promise.all(["static/chunks/other.js"]))},434304,s=>{s.v(t=>Promise.all(["static/chunks/settings.js"].map(t=>s.l(t))))}"#.utf8))
         case "/_next/static/chunks/settings.js":
             return HTTPReply(status: 200, body: Data(#"(0,d.createServerReference)("\#(valid)",d.callServer,void 0,d.findSourceMapURL,"fetchSubscriptionAction")"#.utf8))
+        case "/_next/static/chunks/public.js":
+            return HTTPReply(status: 200, body: Data(#"console.log("signed out")"#.utf8))
         default:
             return HTTPReply(status: 404)
         }
@@ -132,7 +137,7 @@ final class MuseSessionTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(outcome.result, .connected)
-        XCTAssertEqual(outcome.snapshot.cards.map(\.badge), ["Free"])
+        XCTAssertEqual(outcome.snapshot.cards.map(\.title), ["Free plan"])
         XCTAssertEqual(outcome.snapshot.cards.first?.lines, [
             .meter(label: "Weekly", usedPercent: 9, value: "9% used", ends: Date(timeIntervalSince1970: 1_796_266_400),
                    kind: .allowance)])
@@ -140,6 +145,8 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(fakes.secrets.accounts, ["muse"])
         XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), firstAction)
         XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .ready, detail: nil)])
+        // Only the profile muse.ai accepted had the site's scripts searched.
+        XCTAssertEqual(fakes.site.pageRequests, 1)
     }
 
     // Value: protects=without a muse.ai sign-in in Chrome the press says so and stores nothing;
@@ -158,6 +165,24 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(results.map(\.snapshot), [ProviderSnapshot(), ProviderSnapshot()])
         XCTAssertEqual(empty.secrets.accounts + signedOut.secrets.accounts, [])
         XCTAssertEqual(results[0].events, [ProviderEvent(account: nil, code: .noSignIn, detail: nil)])
+    }
+
+    // Value: protects=a Chrome that is signed out of muse.ai is told "no sign-in", never "Muse changed its
+    //   data"; fails_when=the public page muse.ai serves to visitors is searched for the action and the press
+    //   ends as a format change; why_new=muse.ai answers a signed-out visit with status 200 (probed without a
+    //   sign-in on 2026-11-30); seam=none; no_claim=muse.ai's answer to a sign-in it accepts
+    func testASignedOutChromeIsToldNoSignInAndItsPublicPageIsNeverSearched() async {
+        // Arrange: Chrome holds cookies of a visit to muse.ai, and no sign-in.
+        let fakes = make(sessions: [session("fake-signed-out")])
+
+        // Act
+        let outcome = await fakes.muse.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .noSignIn)
+        XCTAssertEqual(fakes.site.pageRequests, 0)
+        XCTAssertEqual(fakes.site.postedActions, ["0000000000000000000000000000000000000000"])
+        XCTAssertNil(fakes.defaults.object(forKey: MuseSession.discoveryFailedKey))
     }
 
     // Value: protects=a sign-in that cannot be saved leaves Muse not connected; fails_when=a card stays that
