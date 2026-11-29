@@ -53,10 +53,12 @@ struct ProviderSection: View {
         !model.connected || model.text.addHint != nil || model.problems.values.contains(.signInEnded)
     }
 
-    /// The provider's button, the progress of its press, and the button a failed press offers.
+    /// The button a failed press offers, the provider's button and the progress of its press.
     @ViewBuilder private var buttons: some View {
         if offersButton || model.offer != nil {
             VStack(alignment: .leading, spacing: 6) {
+                // The step a press asked for comes first, as the notice above names it first.
+                offeredStep
                 if offersButton {
                     if model.connected {
                         // With a sign-in stored the button is the quieter of the section's controls.
@@ -74,27 +76,31 @@ struct ProviderSection: View {
                     }
                     .font(.callout)
                 }
-                switch model.offer {
-                case .signIn:
-                    Button {
-                        model.signIn()
-                    } label: {
-                        HStack(spacing: 3) { Text(model.text.signInTitle); Image(systemName: "arrow.up.right") }
-                    }
-                case .openSystemSettings:
-                    Button {
-                        model.openChromeDataSettings()
-                    } label: {
-                        HStack(spacing: 3) { Text("Open System Settings"); Image(systemName: "arrow.up.right") }
-                    }
-                case nil:
-                    EmptyView()
-                }
                 if model.connected, let hint = model.text.addHint {
                     Text(hint).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+    }
+
+    /// The button for the step a failed press asked for: the provider's sign-in page, or System Settings.
+    @ViewBuilder private var offeredStep: some View {
+        switch model.offer {
+        case .signIn:
+            Button {
+                model.signIn()
+            } label: {
+                HStack(spacing: 3) { Text(model.text.signInTitle); Image(systemName: "arrow.up.right") }
+            }
+        case .openSystemSettings:
+            Button {
+                model.openChromeDataSettings()
+            } label: {
+                HStack(spacing: 3) { Text("Open System Settings"); Image(systemName: "arrow.up.right") }
+            }
+        case nil:
+            EmptyView()
         }
     }
 }

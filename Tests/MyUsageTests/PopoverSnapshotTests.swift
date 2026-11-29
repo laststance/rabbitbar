@@ -247,8 +247,15 @@ import XCTest
         let (crowded, _, _) = await makeHub(console: many, muse: museCard, visibleHeight: 700)
         try snapshot(ready, hub: crowded, named: "23-providers-eight-accounts-scroll", in: folder)
 
+        // Act: a new installation, where each of the three sections waits for its first press.
+        let newSession = ControlledSession(launchStatus: notEnrolled)
+        let new = makeModel(newSession)
+        new.willOpen()
+        let (waiting, _, _) = await makeHub()
+        try snapshot(new, hub: waiting, named: "24-new-installation-all-sections", in: folder)
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 23)
+        XCTAssertEqual(written.count, 24)
     }
 }
