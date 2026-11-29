@@ -1,60 +1,128 @@
 # MyUsage
 
-MyUsage is a personal Apple Silicon menu bar app for the **laststance** organization. Click the gauge in the menu bar to see the refill rate and the Daily activity chart of your own CodeRabbit Personal Usage. It works with Google Chrome closed, and it follows macOS Appearance.
+MyUsage is a personal Apple Silicon menu bar app. Click the gauge in the menu bar to see, in one popover:
+
+- **CodeRabbit**: the refill rate and the Daily activity chart of your own Personal Usage in the **laststance** organization.
+- **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
+- **Muse**: how much of your weekly allowance is used, and the time until it resets.
+
+It works with Google Chrome closed, and it follows macOS Appearance. Up to version 1.2.1 the app was named RabbitBar: see [Upgrading from RabbitBar](#upgrading-from-rabbitbar).
 
 ## Install and open
 
-You need an Apple Silicon Mac on macOS 14 or later, the Xcode command-line tools with Swift 6.2 or later, and Google Chrome signed in to CodeRabbit. From this repository run:
+You need an Apple Silicon Mac on macOS 14 or later, the Xcode command-line tools with Swift 6.2 or later, and Google Chrome signed in to the services you want to see. From this repository run:
 
 ```sh
 ./Scripts/install.sh --open
 ```
 
-The script builds MyUsage, signs it, installs `~/Applications/MyUsage.app` and opens its popover. Then:
+The script builds MyUsage, signs it, installs `~/Applications/MyUsage.app` and opens its popover. Each section starts with one button, and nothing of a service is read before you press its button:
 
-1. Press **Use Chrome Sign-In**.
-2. macOS asks for your Mac login password to let MyUsage use "Chrome Safe Storage". Choose **Always Allow**.
-3. The popover comes back with your numbers.
+| Section | Its button | Sign in to this in Chrome first |
+|---|---|---|
+| CodeRabbit | **Use Chrome Sign-In** | `app.coderabbit.ai` |
+| Claude Console | **Add Account** | `platform.claude.com` |
+| Muse | **Connect Muse** | `muse.ai` |
 
-The prompt appears because Chrome encrypts its cookies with a key that it keeps in your Keychain, and MyUsage needs that key to read your CodeRabbit sign-in. With **Always Allow** it does not appear again. **Allow** lets MyUsage in for one moment only, which is not enough: the popover then says that permission is needed, and you press the button once more.
+At the first press of any of the three:
 
-On macOS 27 one step comes first. macOS keeps other apps away from Chrome's data and does not ask, so the first press ends with a "Data Access Blocked" notification, before any password prompt, and the popover says that macOS blocked MyUsage from Google Chrome's data. Press **Open System Settings** there. It opens **Privacy & Security → Files & Folders**. Turn on **Google Chrome** under MyUsage and let macOS reopen MyUsage. Then follow the three steps above. If you chose **Later** when macOS offered to reopen MyUsage, quit MyUsage and open it again, or press **Use Chrome Sign-In** under the first button to try again.
+1. macOS asks for your Mac login password to let MyUsage use "Chrome Safe Storage". Choose **Always Allow**.
+2. The popover comes back with your numbers.
+
+The prompt appears because Chrome encrypts its cookies with a key that it keeps in your Keychain, and MyUsage needs that key to read a sign-in. With **Always Allow** it does not appear again, for any of the three buttons. **Allow** lets MyUsage in for one moment only, which is not enough: the section then says that permission is needed, and you press the button once more.
+
+On macOS 27 one step comes first. macOS keeps other apps away from Chrome's data and does not ask, so the first press ends with a "Data Access Blocked" notification, before any password prompt, and the section says that macOS blocked MyUsage from Google Chrome's data. Press **Open System Settings** there. It opens **Privacy & Security → Files & Folders**. Turn on **Google Chrome** under MyUsage and let macOS reopen MyUsage. Then press the section's button again. If you chose **Later** when macOS offered to reopen MyUsage, quit MyUsage and open it again.
 
 ## What MyUsage reads and sends
 
-- It takes one cookie, `cr-session` for `app.coderabbit.ai`, from Chrome's cookie store. To do that it copies Chrome's cookie database to a folder named `sweet-cookie-kit-chrome-cookies-…` in your temporary directory, decrypts the cookies Chrome holds for `app.coderabbit.ai` in memory, keeps `cr-session`, drops the others at once and deletes the copy. The values in that copy stay encrypted. A folder with that name that an interrupted read left behind, MyUsage's or another app's, is removed at the next launch or read, once it is a minute old.
-- It keeps that session in its own Keychain item: a generic password in the login keychain, service `io.laststance.RabbitBar`, account `cr-session`. Refreshes use this copy, so Chrome can be closed.
-- It sends three read-only `GET` requests to `https://app.coderabbit.ai/trpc/`: who the session belongs to, which organization is selected, and your own usage history. The `User-Agent` is `MyUsage/<version>`. It follows no redirect and talks to no other host.
-- It never writes the cookie, Chrome's key or a response body to a log, a file or an error message.
+For each service MyUsage does the same three things: it takes a sign-in from Chrome's cookie store, keeps it in its own Keychain item, and sends read-only questions to that service alone.
+
+- To take a sign-in it copies Chrome's cookie database to a folder named `sweet-cookie-kit-chrome-cookies-…` in your temporary directory, decrypts in memory the cookies Chrome holds for that one service, keeps the ones named below, drops the others at once and deletes the copy. The values in that copy stay encrypted. A folder with that name that an interrupted read left behind, MyUsage's or another app's, is removed at the next launch or read, once it is a minute old.
+- Every Keychain item is a generic password in the login keychain with the service `io.laststance.RabbitBar`. Refreshes use these copies, so Chrome can be closed.
+- Each service has its own connection, which reaches that service's host and no other, follows no redirect and stores no cookie and no response.
+- It never writes a cookie, Chrome's key or a response body to a log, a file or an error message.
 - It sends no Apple event. macOS never asks for permission to control Chrome.
 
-MyUsage shows numbers only for the account it first saw, in the laststance organization. A sign-in for another account, or another organization selected in CodeRabbit, hides the reading.
+### CodeRabbit
 
-## The sign-in lasts 72 hours
+- It takes one cookie, `cr-session` for `app.coderabbit.ai`, and keeps it in the item with the account `cr-session`.
+- It sends three read-only `GET` requests to `https://app.coderabbit.ai/trpc/`: who the session belongs to, which organization is selected, and your own usage history. The `User-Agent` is `MyUsage/<version>`.
+- After your first press MyUsage looks in Chrome again by itself, without a prompt, when the session has ended and it waits for a newer one.
 
-CodeRabbit ends a web session 72 hours after you signed in, and MyUsage cannot stay signed in longer than the website does. The **…** menu shows when that is: "Signed in until Tue 2:16 AM".
+MyUsage shows CodeRabbit numbers only for the account it first saw, in the laststance organization. A sign-in for another account, or another organization selected in CodeRabbit, hides the reading.
 
-When the session has ended, the popover shows your last reading dimmed, with its date, and **Sign In to CodeRabbit ↗**. The button opens the sign-in page in Google Chrome. After you signed in, MyUsage finds the new session by itself: it looks every 3 seconds for two minutes, and after that whenever you open the popover and at each background refresh.
+### Claude Console
+
+- When you press **Add Account** it takes one cookie, `sessionKey` for `platform.claude.com`, from every Chrome profile. This press is the only moment MyUsage looks in Chrome for the Console.
+- Every organization with API access whose billing one of those sign-ins may read becomes an account, up to eight. Each account keeps its sign-in in an item with the account `claude-console:<organization id>`, labelled "MyUsage Claude Console session".
+- Preferences hold the list of accounts: the organization's id and name, the e-mail address of the sign-in, and the last numbers. They hold no cookie.
+- It sends read-only `GET` requests to `https://platform.claude.com/api/`: `organizations` (which organizations the sign-in can see), `organizations/<id>/prepaid/credits` (the balance and the grants), and `bootstrap` (the e-mail address for the card's title, asked until it is known). The `User-Agent` is `MyUsage/<version>`.
+
+These are the requests the Console's own Billing page sends. Anthropic does not document them and can change them without notice. When that happens the card keeps its last reading and names the rule that broke: see [Rules and statuses of the Console and Muse](#rules-and-statuses-of-the-console-and-muse).
+
+### Muse
+
+- When you press **Connect Muse** it takes the cookies Chrome holds for `muse.ai` from each Chrome profile in turn, and keeps the first sign-in that muse.ai accepts in an item with the account `muse`, labelled "MyUsage Muse session". This press is the only moment MyUsage looks in Chrome for Muse. If two profiles are signed in to different Muse accounts, the first one that answers is shown.
+- The sign-in of the Muse app for macOS is not used and not read. MyUsage reads the numbers of the account that is signed in at `muse.ai` in Chrome.
+- Preferences hold the last numbers and no cookie.
+- muse.ai has no usage API, so MyUsage sends the request that the site's own Settings dialog sends: one `POST https://muse.ai/` with the sign-in and the id of that request. muse.ai answers only requests that look like its own page's, so this request carries a desktop Chrome `User-Agent` and not MyUsage's name.
+- The id changes whenever muse.ai publishes a new build. When muse.ai refuses the stored id, MyUsage finds the new one: it loads `https://muse.ai/` with the sign-in, reads the script files that page names without the sign-in (at most 96 of them and at most 32 more of the Settings dialog, 8 MB of script text, one minute in all), and asks once more. If the id cannot be found, the card names the rule `muse_action`, and the reads you did not ask for leave the search alone for six hours. **Refresh** searches at once.
+- At your first press the id is not known yet. MyUsage then sends the same request once with an id that no build has: muse.ai answers a visitor it does not know with "Authentication required" whatever the id, so the answer shows whether your sign-in is accepted before any script file is read.
+
+## The CodeRabbit sign-in lasts 72 hours
+
+CodeRabbit ends a web session 72 hours after you signed in, and MyUsage cannot stay signed in longer than the website does. The **…** menu shows when that is: "CodeRabbit: signed in until Tue 2:16 AM".
+
+When the session has ended, the section shows your last reading dimmed, with its date, and **Sign In to CodeRabbit ↗**. The button opens the sign-in page in Google Chrome. After you signed in, MyUsage finds the new session by itself: it looks every 3 seconds for two minutes, and after that whenever you open the popover and at each background refresh.
 
 To restart the 72 hours at a moment that suits you, sign out of CodeRabbit in Chrome and sign in again. MyUsage picks up the new sign-in the same way. A **Renew Sign-In…** menu item that does this for you is planned ([issue #5](https://github.com/laststance/rabbitbar/issues/5)).
 
-## Read your usage
+The Console and Muse work differently: when one of their sign-ins has ended, the card says so, and MyUsage waits for you. Sign in in Chrome, then press **Add Account** or **Connect Muse**.
+
+## Read the popover
+
+MyUsage reads all three services when you open the popover and a reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake. When the sections are taller than the screen they scroll, and the title and **Refresh** stay in place.
+
+### CodeRabbit
 
 - **Refill rate** shows CodeRabbit's reported hourly rate. The bar shows progress through the current rate band, for example "45 out of 50 reviews used". In the highest band there is no threshold, so the card reads "84 reviews used in the past 7 days". After a week without reviews it reads "No review activity in the last 7 days".
 - **Daily activity** opens on the day with the most events across all three outcomes. The latest date wins a tie. Hover or click a bar, or focus the chart and use the arrow keys, to inspect another day. Open the date range to read its exact endpoints and time zone.
-- MyUsage reads when you open the popover and the reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake.
 - **Open Personal Usage ↗** opens the official page in Google Chrome.
-- The **…** menu has **Launch at Login** and **Quit MyUsage**. Launch at Login starts disabled on a new installation.
+
+### Claude Console
+
+- There is one card per account. Its title is the e-mail address of the sign-in, or the organization's name while the address is not known. When a subscription granted the credit, the card carries the plan's name, for example "Ultra".
+- Each grant has one row: its name, a bar for the share that is used, what is left, and the time until it ends, for example "API credit (Ultra) · $200.00 left · 16d 8h". Credit that came with a subscription is listed first, the grant that ends soonest at the top, then credit you bought, then subscription grants that are used up. Grants that have ended are left out. A card shows at most six grants and counts the rest as "More grants".
+- The countdown of a grant turns orange in its last 72 hours while it still has credit: unused credit goes when the grant ends.
+- The last row is **Balance**, the figure the Billing page calls your credit balance, which leaves credit from a subscription out. When you owe money it reads **Unpaid balance**.
+
+### Muse
+
+- The card is titled with your plan, for example "Free plan".
+- **Weekly** shows the share of the weekly allowance that is used and the time until it resets, for example "9% used · 3d 2h". The bar turns orange from 70 % and red from 90 %.
+- **Tokens left** appears for plans for which muse.ai names that number.
+- Tokens you bought, or got for a referral, have their own row with what is left of them, named as muse.ai names it, for example "Additional tokens". They do not reset with the week.
+
+### Cards that could not be refreshed, and the menu
+
+- A card that could not be refreshed stays, dimmed, with one sentence that says what to do and the date of its last reading. One account's failure does not change another account's card.
+- The **…** menu has **Launch at Login**, one **Remove …** item for each Console account, **Disconnect Muse**, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers.
 
 ## States and log codes
 
-Every read writes one line to the unified log. Read the last ten minutes with:
+Every read writes one line per account to the unified log. Read the last ten minutes with:
 
 ```sh
 log show --last 10m --info --predicate 'subsystem == "io.laststance.RabbitBar"'
 ```
 
-A line looks like `trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.2.1`. `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in` and `waiting`, and `outcome` is one of the log codes below.
+A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.3.0`.
+
+- `provider` is `coderabbit`, `claude_console` or `muse`. A Console line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
+- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in` and `waiting`. `sign_in` is a press of one of the three buttons.
+- `outcome` is one of the log codes below. The Console and Muse write `ready`, `no_sign_in`, `sign_in_expired`, `permission_needed`, `chrome_data_blocked`, `format_changed`, `unavailable`, `offline` and `unexpected`.
+
+The table describes CodeRabbit's section. For the Console and Muse the same code means the same thing, the card or its section says what to do, and their rule names and statuses have [their own tables](#rules-and-statuses-of-the-console-and-muse).
 
 | Log code | What the popover shows | What it means | What to do |
 |---|---|---|---|
@@ -73,6 +141,35 @@ A line looks like `trigger=refresh outcome=ready duration_ms=412 request_id=… 
 | `cache_write_failed` | Your numbers and a warning | The reading is on screen, but preferences could not be written. | Check free disk space, then press **Refresh**. |
 | `cache_marker_unavailable` | Your numbers and a warning | The reading is on screen, but MyUsage cannot write to its Application Support folder. | Make `~/Library/Application Support/io.laststance.RabbitBar` writable. |
 
+## Rules and statuses of the Console and Muse
+
+With `format_changed` the card reads "… changed its data. MyUsage needs an update. Rule: …", and the log line adds `rule=<name>`. Neither service documents the data MyUsage reads, so a rule can break on any day. The card keeps its last reading until MyUsage is updated.
+
+| Rule | Service | What MyUsage did not find |
+|---|---|---|
+| `console_organizations` | Claude Console | A list of organizations. |
+| `console_organization_id` | Claude Console | A usable id for an organization that has API access. |
+| `console_credits` | Claude Console | The balance and the grants as one record. |
+| `console_amount` | Claude Console | A balance that is a whole number. |
+| `console_currency` | Claude Console | A currency of three letters. |
+| `console_exponent` | Claude Console | A number of decimal places from 0 to 4. |
+| `console_tranches` | Claude Console | A list of grants. |
+| `console_grant_amount` | Claude Console | A grant's granted and remaining amounts as whole numbers. |
+| `muse_action` | Muse | The id of the Settings dialog's request in muse.ai's script files, or one that muse.ai accepts. |
+| `muse_response` | Muse | A subscription with a used share in the answer. |
+
+With `unavailable` the log line adds `status=<HTTP status>`, or one of these names:
+
+| Status | Service | What it means | What to do |
+|---|---|---|---|
+| `billing_denied` | Claude Console | The sign-in can see the organization and may not read its billing. The card reads "This sign-in cannot read billing." | Ask the organization's owner for billing access, or remove the account in the **…** menu. |
+| `no_api_organization` | Claude Console | **Add Account** found a sign-in and no organization with API access whose billing it may read. | Create an organization at `platform.claude.com`, or sign in to the account that has one. |
+| `account_limit` | Claude Console | Eight accounts are stored, so **Add Account** added no more. | Remove an account in the **…** menu, then press **Add Account**. |
+| `challenge` | Claude Console, Muse | The service's network answered with a check for robots, not with data. It says nothing about your sign-in. | Open the site in Chrome once, then press **Refresh** later. |
+| `429` | Claude Console, Muse | The service asked MyUsage to slow down. The reads you did not ask for wait as long as the service says, at most 60 minutes. | Nothing, or press **Refresh** later. |
+
+With `unexpected` the line adds `error=<name>` as in the table above. `keychain:locked` means macOS would have had to ask before it released the item: unlock the login keychain, then press **Refresh**.
+
 ## The installer
 
 ```sh
@@ -81,14 +178,15 @@ A line looks like `trigger=refresh outcome=ready duration_ms=412 request_id=… 
 
 - `--open` starts the new build and shows its popover. Without it the script stays quiet.
 - Standard output is one line, the installed path. Notes, warnings and errors go to standard error, and each error ends with `fix:` and what to do next.
-- If MyUsage is running from the install folder, the script quits it before the swap and starts the new build afterwards.
+- If MyUsage is running from the install folder, the script quits it before the swap and starts the new build afterwards. A `RabbitBar.app` in the install folder, the app's previous name, is replaced the same way and removed.
 - `MYUSAGE_INSTALL_DIR` changes the folder that receives `MyUsage.app`.
+- The earlier names `RABBITBAR_INSTALL_DIR` and `RABBITBAR_SIGN_IDENTITY` still work. Each is read when its `MYUSAGE_` name is unset, the script then says what the new name is, and when both are set the `MYUSAGE_` name wins.
 
 | Exit status | Code in the message | What happened |
 |---|---|---|
 | 0 | none, or the warning `ADHOC_SIGNING` | Installed. |
 | 1 | `DESTINATION_OCCUPIED` | Something that is not MyUsage is at the install path. Nothing was replaced. |
-| 1 | `STILL_RUNNING` | MyUsage did not quit within 5 seconds. Nothing was replaced. |
+| 1 | `STILL_RUNNING` | MyUsage, or the RabbitBar it replaces, did not quit within 5 seconds. Nothing was replaced. |
 | 1 | `RELAUNCH_FAILED` | The new build is installed but did not start. |
 | 1 | none | The build or the signing failed; the message is the tool's own. |
 | 2 | `UNKNOWN_OPTION` | An argument the script does not know. Nothing was done. |
@@ -106,15 +204,42 @@ MYUSAGE_SIGN_IDENTITY="<an identity from that list>" ./Scripts/install.sh --open
 
 `MYUSAGE_SIGN_IDENTITY=-` signs ad hoc on purpose, as CI does.
 
-## Upgrading from 1.1.1
+## Upgrading from RabbitBar
+
+Run the install command. It quits RabbitBar, installs `MyUsage.app`, removes `RabbitBar.app` from the install folder and says so: "replaced RabbitBar.app, the app's previous name, with MyUsage.app". A `RabbitBar.app` that is not the previous RabbitBar is left alone, and the script says that too. If the install fails, RabbitBar is put back.
+
+Your CodeRabbit sign-in, your account and your saved reading are kept, because MyUsage is the same app to macOS: it kept its identifier. For the same reason macOS should ask for nothing again: not for "Chrome Safe Storage" and, on macOS 27, not for Chrome's data. This was not watched on a real upgrade. If the CodeRabbit section shows "permission needed" or the block of Chrome's data, do what [Install and open](#install-and-open) describes once.
+
+After the upgrade open the **…** menu and look at **Launch at Login**. If it was on and MyUsage did not start at your next login, turn it off and on once.
+
+### Names that did not change
+
+- The identifier is still `io.laststance.RabbitBar`. So are the things macOS names after it: the Keychain service, the `defaults` domain, the log's subsystem, the folder in `~/Library/Application Support`, and the entry under **Privacy & Security**. A new identifier would make MyUsage a new app to macOS, which would ask for both permissions again and would not find the stored sign-in.
+- The repository is still `laststance/rabbitbar`.
+- The installer still reads `RABBITBAR_INSTALL_DIR` and `RABBITBAR_SIGN_IDENTITY`, and the snapshot test still reads `RABBITBAR_SNAPSHOT_DIR`.
+
+### Going back to RabbitBar 1.2.1
+
+Remove your Console accounts and disconnect Muse in the **…** menu first, so that their Keychain items go. Quit MyUsage, move `~/Applications/MyUsage.app` to the Trash, then install the last RabbitBar:
+
+```sh
+git switch --detach 6cb9409
+./Scripts/install.sh --open
+```
+
+RabbitBar finds the CodeRabbit sign-in and the saved reading that MyUsage used.
+
+### Upgrading from 1.1.1
 
 Run the install command. No manual step is needed.
 
 - If 1.1.1 read from Chrome, your account and the previous-rate comparison are kept. If it only used the App Window, both go with the App Window reading, and MyUsage binds the account it sees at the first **Use Chrome Sign-In**. Either way the first popover after the upgrade shows **Use Chrome Sign-In** and no numbers.
-- On its first launch 1.2 removes what the old readers left behind: the browser choice, the chosen Chrome tab, the App Window reading, and the WebKit data and cookies of the App Window in `~/Library/WebKit`, `~/Library/HTTPStorages` and `~/Library/Caches`. If a file cannot be removed, MyUsage tries again at each launch until all of them are gone.
-- macOS still lists MyUsage under **System Settings → Privacy & Security → Automation** for Google Chrome. MyUsage no longer uses that permission; you can switch it off there.
+- On its first launch MyUsage removes what the old readers left behind: the browser choice, the chosen Chrome tab, the App Window reading, and the WebKit data and cookies of the App Window in `~/Library/WebKit`, `~/Library/HTTPStorages` and `~/Library/Caches`. If a file cannot be removed, MyUsage tries again at each launch until all of them are gone.
+- macOS still lists the app under **System Settings → Privacy & Security → Automation** for Google Chrome. MyUsage no longer uses that permission; you can switch it off there.
 
 ## Use another account
+
+### CodeRabbit
 
 MyUsage binds the first account it sees and never replaces it by itself. To bind another one, quit MyUsage from its **…** menu, then run:
 
@@ -124,6 +249,18 @@ defaults delete io.laststance.RabbitBar confirmed-chrome-personal-owner
 
 At its next start MyUsage deletes its stored sign-in and its saved reading and begins again with **Use Chrome Sign-In**.
 
+### Two Anthropic accounts
+
+The dependable way is one Chrome profile for each account. Sign in to `platform.claude.com` in each profile, then press **Add Account** once: it reads every profile and adds both.
+
+With one Chrome profile you can add the accounts one after the other: sign in to the first and press **Add Account**, then switch to the second in Chrome and press **Add Account** again. Whether the first account's card keeps working after that depends on the Console: if signing out in Chrome ends that session on Anthropic's side, the first card says "Sign-in ended" at its next refresh. That was not tested. Separate profiles do not have the question.
+
+A press never removes an account. To drop one, choose **Remove …** in the **…** menu. When a sign-in has ended, sign in to that account in Chrome and press **Add Account**: the press says that the sign-in was renewed.
+
+### Another Muse account
+
+Choose **Disconnect Muse** in the **…** menu, sign in to the other account at `muse.ai` in Chrome, then press **Connect Muse**.
+
 ## Develop and verify
 
 ```sh
@@ -131,9 +268,13 @@ swift test
 swift run MyUsage
 ```
 
-`swift run MyUsage` is not the installed app, so it never reads Chrome's cookie store or the Keychain. It prints `DEV_STORES` on standard error, keeps its sign-in in memory and uses separate preferences. Only the installed `MyUsage.app` reads your real sign-in.
+`swift run MyUsage` is not the installed app, so it never reads Chrome's cookie store or the Keychain. It prints `DEV_STORES` on standard error, keeps its sign-ins in memory and uses separate preferences. Its three buttons therefore find no sign-in. Only the installed `MyUsage.app` reads your real sign-ins.
 
-The tests use synthetic responses and fakes for Chrome, the Keychain and the network. For a live check, open **Personal Usage** on the official site and compare the rate, band count, date interval and each selected day's three outcomes with the popover.
+The tests use synthetic responses and fakes for Chrome, the Keychain and the network, so green tests do not show that a service still answers in the shape MyUsage expects. For a live check compare the popover with each service's own page:
+
+- CodeRabbit: open **Personal Usage** on the official site and compare the rate, band count, date interval and each selected day's three outcomes.
+- Claude Console: open **Settings → Billing** at `platform.claude.com` and compare the balance, and each grant's name, remaining amount and end date.
+- Muse: open **Settings → General → Usage** in Muse and compare the plan, the used share and the reset date.
 
 To see the popover in every state without a sign-in, draw them to PNG files:
 

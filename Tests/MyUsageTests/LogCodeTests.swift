@@ -1,11 +1,26 @@
 import XCTest
 @testable import MyUsage
 
-/// Pins the codes a read can write to the log and keeps the README's table in step with them.
+/// Pins the codes a read can write to the log and keeps the README's tables in step with them.
 ///
 /// The codes exist in four places: the outcome cases, this list, the popover's states and the README. The enum is
-/// the source; these tests fail when the list changes without the README following.
+/// the source; these tests fail when the list changes without the README following. The same holds for the rule
+/// names and statuses of the Claude Console and Muse, which have their own section in the README.
 final class LogCodeTests: XCTestCase {
+    /// The table rows of one `## ` section of the README whose first cell is a code.
+    ///
+    /// - Parameter heading: The section's heading line, such as `## States and log codes`.
+    private func readmeRows(inSection heading: String) throws -> [Substring] {
+        let readme = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("README.md")
+        let lines = try String(contentsOf: readme, encoding: .utf8).split(separator: "\n")
+        let start = try XCTUnwrap(lines.firstIndex { $0 == heading }, "README.md has no section \(heading)")
+        // The section ends at the next heading of the same level.
+        let end = lines[(start + 1)...].firstIndex { $0.hasPrefix("## ") } ?? lines.endIndex
+        return lines[(start + 1)..<end].filter { $0.hasPrefix("| `") }
+    }
+
     func testTheLogCodesAreExactlyTheFourteenTheReadmeDocuments() {
         // Arrange
         let documented = ["ready", "no_sign_in", "sign_in_expired", "permission_needed", "chrome_data_blocked",
@@ -20,12 +35,8 @@ final class LogCodeTests: XCTestCase {
     }
 
     func testEveryLogCodeHasARowInTheReadmeTable() throws {
-        // Arrange
-        let readme = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("README.md")
-        let rows = try String(contentsOf: readme, encoding: .utf8)
-            .split(separator: "\n").filter { $0.hasPrefix("| `") }
+        // Arrange: the README has further tables of codes, so only this section's rows are counted.
+        let rows = try readmeRows(inSection: "## States and log codes")
 
         // Act
         let missing = ReadLogCode.allCases.map(\.rawValue).filter { code in
@@ -35,6 +46,49 @@ final class LogCodeTests: XCTestCase {
         // Assert
         XCTAssertEqual(missing, [], "README.md has no table row for these log codes")
         XCTAssertEqual(rows.count, 14, "README.md documents a code the app never writes")
+    }
+
+    // Value: protects=every rule a Console or Muse card can name is explained in the README, and the README
+    //   explains no rule that no longer exists; fails_when=a rule is added, renamed or removed without its row;
+    //   why_new=new rule names; seam=none; no_claim=that the explanations are right (presence only)
+    func testEveryRuleOfTheConsoleAndMuseHasARowInTheReadme() throws {
+        // Arrange
+        let rows = try readmeRows(inSection: "## Rules and statuses of the Console and Muse")
+        let documented = ["console_organizations", "console_organization_id", "console_credits", "console_amount",
+                          "console_currency", "console_exponent", "console_tranches", "console_grant_amount",
+                          "muse_action", "muse_response"]
+
+        // Act
+        let rules = ProviderRule.allCases.map(\.rawValue)
+        let missing = rules.filter { rule in !rows.contains { $0.hasPrefix("| `\(rule)` |") } }
+        let ruleRows = rows.filter { $0.hasPrefix("| `console_") || $0.hasPrefix("| `muse_") }
+
+        // Assert
+        XCTAssertEqual(rules, documented)
+        XCTAssertEqual(missing, [], "README.md has no table row for these rules")
+        XCTAssertEqual(ruleRows.count, 10, "README.md documents a rule the app never names")
+    }
+
+    // Value: protects=every status name the Console and Muse write in place of an HTTP status is explained in
+    //   the README; fails_when=the log names a status the owner cannot look up; why_new=new status names;
+    //   seam=none; no_claim=that the explanations are right (presence only)
+    func testEveryStatusNameOfTheConsoleAndMuseHasARowInTheReadme() throws {
+        // Arrange
+        let rows = try readmeRows(inSection: "## Rules and statuses of the Console and Muse")
+        let written = [QuotaProblem.accessDenied.logDetail, ConnectResult.noReadableOrganization.event.detail,
+                       ConnectResult.overLimit(count: 1).event.detail,
+                       QuotaProblem.unavailable(status: "challenge").logDetail,
+                       QuotaProblem.unavailable(status: "429").logDetail]
+
+        // Act
+        let missing = written.compactMap { $0 }.filter { detail in
+            !rows.contains { $0.hasPrefix("| `\(detail.dropFirst("status=".count))` |") }
+        }
+
+        // Assert
+        XCTAssertEqual(written, ["status=billing_denied", "status=no_api_organization", "status=account_limit",
+                                 "status=challenge", "status=429"])
+        XCTAssertEqual(missing, [], "README.md has no table row for these statuses")
     }
 
     func testEachStateWritesItsOwnCodeAndFirstLaunchWritesNone() {
