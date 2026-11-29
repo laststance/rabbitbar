@@ -78,7 +78,17 @@ import SwiftUI
     /// The same rule as for CodeRabbit decides: only the installed bundle gets Chrome's cookie store and the
     /// login keychain. Any other run gets a store that holds no sign-in and keeps secrets in memory.
     private static func makeHub() -> ProviderHub {
-        ProviderHub(models: [])
+        let identifier = CodeRabbitSession.installedBundleIdentifier
+        let installed = CodeRabbitSession.stores(forBundleIdentifier: Bundle.main.bundleIdentifier) == .installed
+        // A separate preferences suite keeps a development run's accounts apart from the installed app's.
+        let defaults = installed ? UserDefaults.standard : (UserDefaults(suiteName: "\(identifier).dev") ?? UserDefaults())
+        let secrets: SecretStore = installed ? KeychainSecretStore() : MemorySecretStore()
+        let cookies: SiteCookieStore = installed ? ChromeSiteCookieStore() : EmptySiteCookieStore()
+        let console = ProviderModel(
+            source: ClaudeConsoleAccounts(defaults: defaults, secrets: secrets, cookies: cookies,
+                                          transport: URLSessionTransport(allowing: ClaudeConsole.rules)),
+            text: ClaudeConsole.text)
+        return ProviderHub(models: [console])
     }
 
     /// Quits the normal way on SIGTERM, which the installer sends before it replaces the app.

@@ -1,0 +1,244 @@
+import XCTest
+@testable import MyUsage
+
+/// What MyUsage reads from the Claude Console's responses and how a card is built from them.
+///
+/// Every body here is synthetic. Green tests show that the parser follows the documented shape; they do not show
+/// that the Console still answers in that shape.
+final class ClaudeConsoleTests: XCTestCase {
+    /// 2026-10-12T00:00:00Z, sixteen days before the fixture's promotional grant ends.
+    private let now = Date(timeIntervalSince1970: 1_791_763_200)
+
+    private func credits(_ json: String) throws -> ClaudeConsole.Credits {
+        try ClaudeConsole.credits(from: Data(json.utf8), now: now)
+    }
+
+    /// The rule a body breaks, or `nil` when it parses.
+    private func brokenRule(_ json: String) -> String? {
+        do {
+            _ = try ClaudeConsole.credits(from: Data(json.utf8), now: now)
+            return nil
+        } catch let error as ClaudeConsole.FormatError {
+            return error.rule.rawValue
+        } catch {
+            return "other"
+        }
+    }
+
+    // MARK: Organizations
+
+    // Value: protects=only organizations with the api capability are asked for credits; fails_when=a chat
+    //   organization is read as an API organization; why_new=new provider; seam=none; no_claim=the Console's real list (synthetic)
+    func testOnlyOrganizationsWithTheApiCapabilityAreCandidates() throws {
+        // Arrange
+        let body = try fixtureData("console_organizations")
+
+        // Act
+        let organizations = try ClaudeConsole.organizations(from: body)
+
+        // Assert
+        XCTAssertEqual(organizations, [ClaudeConsole.Organization(id: "22222222-2222-4222-8222-222222222222",
+                                                                  name: "Fake API Organization")])
+    }
+
+    // Value: protects=a list that is not an array, or an API organization with an odd uuid, names its rule;
+    //   fails_when=a changed list is taken for "no organization"; why_new=new provider; seam=none; no_claim=none beyond protects
+    func testAChangedOrganizationListNamesTheRuleItBroke() {
+        // Arrange
+        let bodies = [#"{"organizations": []}"#, #"[{"uuid": "not a uuid!", "capabilities": ["api"]}]"#, #"[17]"#]
+
+        // Act
+        let rules = bodies.map { body -> String? in
+            do {
+                _ = try ClaudeConsole.organizations(from: Data(body.utf8))
+                return nil
+            } catch let error as ClaudeConsole.FormatError {
+                return error.rule.rawValue
+            } catch {
+                return "other"
+            }
+        }
+
+        // Assert
+        XCTAssertEqual(rules, ["console_organizations", "console_organization_id", "console_organizations"])
+    }
+
+    // MARK: Credits
+
+    // Value: protects=the card lists the promotional grant, then the purchased one, then the balance, with
+    //   what is left and the countdown; fails_when=an amount, an order or a countdown is wrong; why_new=new
+    //   provider; seam=none; no_claim=the Console's real numbers (synthetic fixture)
+    func testACardShowsTheGrantsWithWhatIsLeftTheirCountdownsAndTheBalance() throws {
+        // Arrange
+        let body = try fixtureData("console_credits")
+
+        // Act
+        let card = ClaudeConsole.card(id: "22222222-2222-4222-8222-222222222222", title: "fake-owner@example.invalid",
+                                      credits: try ClaudeConsole.credits(from: body, now: now), now: now)
+
+        // Assert
+        XCTAssertEqual(card.lines, [
+            .meter(label: "API credit (Max 20x)", usedPercent: 37.625, value: "$124.75 left",
+                   ends: Date(timeIntervalSince1970: 1_793_145_600), kind: .credit),
+            .meter(label: "Purchased credit", usedPercent: 37.5, value: "$62.50 left",
+                   ends: Date(timeIntervalSince1970: 1_809_129_600), kind: .credit),
+            .amount(label: "Balance", value: "$62.50")
+        ])
+        XCTAssertEqual(card.badge, "Max 20x")
+        XCTAssertEqual(Quota.countdown(to: Date(timeIntervalSince1970: 1_793_145_600), now: now), "16d")
+        XCTAssertEqual(Quota.countdown(to: Date(timeIntervalSince1970: 1_809_129_600), now: now), "201d")
+    }
+
+    // Value: protects=a negative balance reads "Unpaid balance" with the amount owed, beside an untouched
+    //   grant; fails_when=the sign is lost or the grant is netted against the debt; why_new=new provider;
+    //   seam=none; no_claim=the Console's real numbers (synthetic fixture)
+    func testANegativeBalanceReadsUnpaidBalanceBesideAnUntouchedGrant() throws {
+        // Arrange
+        let body = try fixtureData("console_credits_unpaid")
+
+        // Act
+        let card = ClaudeConsole.card(id: "fake", title: "Fake", credits: try ClaudeConsole.credits(from: body, now: now),
+                                      now: now)
+
+        // Assert
+        XCTAssertEqual(card.lines, [
+            .meter(label: "API credit (Ultra)", usedPercent: 0, value: "$200.00 left",
+                   ends: Date(timeIntervalSince1970: 1_797_379_200), kind: .credit),
+            .amount(label: "Unpaid balance", value: "$0.44")
+        ])
+        XCTAssertEqual(card.badge, "Ultra")
+    }
+
+    // Value: protects=the balance is computed the way the Console's page computes it; fails_when=promotional
+    //   credit is counted into the balance or subtracted twice; why_new=new provider; seam=none; no_claim=the page's future arithmetic
+    func testTheBalanceFollowsTheConsolePagesArithmetic() throws {
+        // Arrange: the amount includes both kinds; it includes only part of the promotion; there is no promotion.
+        let includesBoth = #"{"amount": 18725, "tranches": [{"granted_amount_minor_units": 10000, "remaining_amount_minor_units": 6250}], "promo_tranches": [{"granted_amount_minor_units": 20000, "remaining_amount_minor_units": 12475}]}"#
+        let largerThanBoth = #"{"amount": 30000, "tranches": [{"granted_amount_minor_units": 10000, "remaining_amount_minor_units": 6250}], "promo_tranches": [{"granted_amount_minor_units": 20000, "remaining_amount_minor_units": 12475}]}"#
+        let noPromotion = #"{"amount": 4200, "tranches": [{"granted_amount_minor_units": 5000, "remaining_amount_minor_units": 4200}]}"#
+
+        // Act
+        let figures = try [includesBoth, largerThanBoth, noPromotion].map { ClaudeConsole.balanceFigure(try credits($0)) }
+
+        // Assert
+        XCTAssertEqual(figures, [6_250, 17_525, 4_200])
+    }
+
+    // Value: protects=a grant that has ended is not shown, one in another currency is skipped, and one without
+    //   an end shows no countdown; fails_when=dead or foreign credit is counted as spendable; why_new=new
+    //   provider; seam=none; no_claim=none beyond protects
+    func testAnEndedGrantIsDroppedAForeignOneSkippedAndAnOpenEndedOneKept() throws {
+        // Arrange
+        let body = #"""
+        {"amount": 0, "currency": "usd", "promo_tranches": [
+          {"name": "Ended", "granted_amount_minor_units": 500, "remaining_amount_minor_units": 500, "expires_at": "2026-10-11T00:00:00Z"},
+          {"name": "Euros", "granted_amount_minor_units": 500, "remaining_amount_minor_units": 500, "currency": "EUR"},
+          {"name": "Open", "granted_amount_minor_units": 500, "remaining_amount_minor_units": 125, "expires_at": "soon"}
+        ]}
+        """#
+
+        // Act
+        let parsed = try credits(body)
+
+        // Assert
+        XCTAssertEqual(parsed.currency, "USD")
+        XCTAssertEqual(parsed.grants, [ClaudeConsole.Grant(name: "Open", granted: 500, remaining: 125, ends: nil,
+                                                          promotional: true)])
+    }
+
+    // Value: protects=grants with credit left come before used-up ones, and at most six rows are shown;
+    //   fails_when=six empty grants hide the one that can be spent; why_new=found by the outside review;
+    //   seam=none; no_claim=none beyond protects
+    func testGrantsWithCreditLeftComeFirstAndAtMostSixRowsAreShown() throws {
+        // Arrange: six used-up promotional grants ending soon, one with credit ending later.
+        let empties = (1...6).map { #"{"name": "Empty \#($0)", "granted_amount_minor_units": 100, "remaining_amount_minor_units": 0, "expires_at": "2026-10-2\#($0)T00:00:00Z"}"# }
+        let body = #"{"amount": 0, "promo_tranches": [\#(empties.joined(separator: ",")), {"name": "Spendable", "granted_amount_minor_units": 100, "remaining_amount_minor_units": 40, "expires_at": "2026-11-30T00:00:00Z"}]}"#
+
+        // Act
+        let card = ClaudeConsole.card(id: "fake", title: "Fake", credits: try credits(body), now: now)
+        let labels = card.lines.map { line -> String in
+            switch line {
+            case .meter(let label, _, _, _, _): return label
+            case .amount(let label, let value): return "\(label) \(value)"
+            }
+        }
+
+        // Assert
+        XCTAssertEqual(labels, ["Spendable", "Empty 1", "Empty 2", "Empty 3", "Empty 4", "Empty 5", "More grants +1",
+                                "Balance $0.00"])
+    }
+
+    // Value: protects=an exponent of 3 divides by a thousand; fails_when=amounts are always read as cents;
+    //   why_new=new provider; seam=none; no_claim=none beyond protects
+    func testTheReportedExponentSetsTheScaleOfEveryAmount() throws {
+        // Arrange
+        let body = #"{"amount": 12500, "balance": {"credits": {"exponent": 3}}}"#
+
+        // Act
+        let card = ClaudeConsole.card(id: "fake", title: "Fake", credits: try credits(body), now: now)
+
+        // Assert
+        XCTAssertEqual(card.lines, [.amount(label: "Balance", value: "$12.50")])
+    }
+
+    // Value: protects=each changed field of the credits response names its own rule; fails_when=a changed
+    //   response shows wrong money instead of "changed its data"; why_new=new provider; seam=none; no_claim=none beyond protects
+    func testEachChangedFieldOfTheCreditsResponseNamesItsRule() {
+        // Arrange
+        let bodies = [
+            #"[1, 2]"#,
+            #"{"currency": "USD"}"#,
+            #"{"amount": "18725"}"#,
+            #"{"amount": 187.25}"#,
+            #"{"amount": 1, "currency": "DOLLARS"}"#,
+            #"{"amount": 1, "balance": {"credits": {"exponent": 9}}}"#,
+            #"{"amount": 1, "tranches": {}}"#,
+            #"{"amount": 1, "promo_tranches": [{"granted_amount_minor_units": "100", "remaining_amount_minor_units": 1}]}"#,
+            #"{"amount": 1, "promo_tranches": null, "tranches": null}"#
+        ]
+
+        // Act
+        let rules = bodies.map(brokenRule)
+
+        // Assert
+        XCTAssertEqual(rules, ["console_credits", "console_amount", "console_amount", "console_amount",
+                               "console_currency", "console_exponent", "console_tranches", "console_grant_amount", nil])
+    }
+
+    // MARK: Label and requests
+
+    // Value: protects=the account label is the e-mail of the signed-in account, and a signed-out answer gives
+    //   none; fails_when=two same-named organizations cannot be told apart; why_new=new provider; seam=none;
+    //   no_claim=the Console's real bootstrap response (synthetic)
+    func testTheAccountLabelComesFromTheSignedInAccountsEmail() throws {
+        // Arrange
+        let signedIn = try fixtureData("console_bootstrap")
+        let signedOut = Data(#"{"account": null, "statsig": {}}"#.utf8)
+
+        // Act
+        let labels = [ClaudeConsole.email(fromBootstrap: signedIn), ClaudeConsole.email(fromBootstrap: signedOut),
+                      ClaudeConsole.email(fromBootstrap: Data("not json".utf8))]
+
+        // Assert
+        XCTAssertEqual(labels, ["fake-owner@example.invalid", nil, nil])
+    }
+
+    // Value: protects=a Console request is a GET to its host that carries the sign-in and MyUsage's own name;
+    //   fails_when=the request goes elsewhere or loses its header; why_new=new provider; seam=none; no_claim=what the server accepts
+    func testAConsoleRequestIsAGetToItsHostWithTheSignInAndMyUsagesName() {
+        // Arrange
+        let cookie = "sessionKey=fake-session"
+
+        // Act
+        let request = ClaudeConsole.creditsRequest(organization: "22222222-2222-4222-8222-222222222222", cookie: cookie,
+                                                   userAgent: "MyUsage/9.9.9")
+
+        // Assert
+        XCTAssertEqual(request.url?.absoluteString,
+                       "https://platform.claude.com/api/organizations/22222222-2222-4222-8222-222222222222/prepaid/credits")
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "sessionKey=fake-session")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "MyUsage/9.9.9")
+    }
+}
