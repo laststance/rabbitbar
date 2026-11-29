@@ -733,6 +733,11 @@ private struct EmptyChromeStore: ChromeSessionStore {
 /// MyUsage's own Keychain item: a generic password in the login keychain, service `io.laststance.RabbitBar`,
 /// account `cr-session`, holding the session id and its expiry.
 ///
+/// Only CodeRabbit uses it. The Claude Console and Muse keep their sign-ins through ``KeychainSecretStore``,
+/// which holds named items of opaque data. Two stores exist because this one is CodeRabbit's working path,
+/// checked against the live service, and the change that added the other providers had no live check for it,
+/// so it was left as it is. Moving CodeRabbit onto the shared store is a follow-up.
+///
 /// Items in the login keychain are never synchronized, and `kSecAttrAccessible` has no effect there. What protects
 /// the item is its access control list, which names the app that created it by code signature. A build with
 /// another signature is a different app to macOS, so reading the item would raise a prompt; every read here
@@ -815,6 +820,9 @@ enum ChromeDataAccess: Equatable, Sendable {
 ///
 /// ``ChromeSiteCookieStore`` reads the other providers' cookies and reuses this type's profile discovery, its
 /// blocked-folder check and its key request. The two readers are the only code that imports the library.
+/// Two readers exist because this one is CodeRabbit's working path, checked against the live service: it was
+/// left as it is when the other providers were added, which had no live check for it. Folding the two into
+/// one is a follow-up.
 ///
 /// The library's error text and its optional logger carry profile paths with the user name, so neither is used:
 /// failures are reduced to ``ChromeStoreError`` (session rule 8).

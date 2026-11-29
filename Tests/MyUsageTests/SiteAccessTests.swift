@@ -289,6 +289,24 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertEqual(sessions.map { $0.header(now: now) }, ["hatch_sess=fake-muse"])
     }
 
+    // Value: protects=a Chrome whose every profile fails to load reports that the store could not be read;
+    //   fails_when=an empty list comes back and the press says "no sign-in was found"; why_new=the test above
+    //   has one broken profile beside a working one; seam=none; no_claim=real cookie databases (fake stores)
+    func testAChromeWhoseEveryProfileFailsToLoadIsUnreadableAndNotSignedOut() {
+        // Arrange
+        let store = reader(profiles: [profile("Default"), profile("Profile 1")], keyRequests: Counter()) { _ in
+            throw BrowserCookieError.loadFailed(browser: .chrome, details: "fake")
+        }
+
+        // Act
+        var thrown: Error?
+        do { _ = try store.sessions(host: "muse.ai", required: nil, only: nil, interactive: false, now: now) }
+        catch { thrown = error }
+
+        // Assert
+        XCTAssertEqual(thrown as? ChromeStoreError, .unreadable(code: "chrome:load_failed"))
+    }
+
     // MARK: Which requests may leave the app
 
     // Value: protects=the Console's transport sends only GET to platform.claude.com over HTTPS; fails_when=a

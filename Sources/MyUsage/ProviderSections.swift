@@ -164,14 +164,16 @@ struct QuotaCardView: View {
                             .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
                     }
                 }
+                .opacity(Self.opacity(of: problem))
             }
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(card.lines.enumerated()), id: \.offset) { _, line in
                     row(line)
                 }
             }
-            // A card that could not be refreshed is drawn dimmed, and stays legible.
-            .opacity(problem == nil ? 1 : 0.6)
+            // A card that could not be refreshed is drawn dimmed, title and rows alike, and stays legible. The
+            // sentence under it, which says what to do, keeps its full strength.
+            .opacity(Self.opacity(of: problem))
             if let problem {
                 Text(ProviderModel.caption(for: problem, provider: provider, button: button))
                     .font(.caption).foregroundStyle(.secondary)
@@ -220,6 +222,12 @@ struct QuotaCardView: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(label), \(value)")
         }
+    }
+
+    /// How strongly a card's title and rows are drawn: fully while the card reads, at 60 % once it could not be
+    /// refreshed, as the CodeRabbit section draws a reading it can no longer refresh.
+    static func opacity(of problem: QuotaProblem?) -> Double {
+        problem == nil ? 1 : 0.6
     }
 
     /// What VoiceOver says for one meter row, which it reads as a single element.

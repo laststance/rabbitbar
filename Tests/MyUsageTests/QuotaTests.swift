@@ -191,6 +191,21 @@ final class QuotaTests: XCTestCase {
                                  "error=keychain:locked"])
     }
 
+    // Value: protects=a card that could not be refreshed is drawn at 60 % and a card that reads at full
+    //   strength, the plan's number for a stale card; fails_when=a stale card looks like a fresh one, or is
+    //   dimmed until it cannot be read; why_new=the title row is dimmed with the rows now; seam=none;
+    //   no_claim=the drawn card (the number only)
+    func testACardThatCouldNotBeRefreshedIsDrawnAtSixtyPercent() {
+        // Arrange
+        let problems: [QuotaProblem?] = [nil, .signInEnded, .offline, .formatChanged(rule: "muse_action")]
+
+        // Act
+        let strengths = problems.map { QuotaCardView.opacity(of: $0) }
+
+        // Assert
+        XCTAssertEqual(strengths, [1, 0.6, 0.6, 0.6])
+    }
+
     // Value: protects=VoiceOver reads a credit row with what is left, the used share and when it ends, and an
     //   allowance row with the used share once and when it resets; fails_when=the share is read twice or a
     //   reset is called an end; why_new=the Muse row's value is the share itself; seam=none; no_claim=VoiceOver itself (text only)

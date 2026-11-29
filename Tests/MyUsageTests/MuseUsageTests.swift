@@ -69,7 +69,7 @@ final class MuseUsageTests: XCTestCase {
     // Value: protects=a free plan's card is titled Free plan and has one Weekly row with the used share and the
     //   time to the reset; fails_when=the percentage, the plan or the reset is read from the wrong field;
     //   why_new=new provider; seam=none; no_claim=muse.ai's real answer (synthetic flight rows)
-    func testAFreePlanShowsItsBadgeTheUsedShareAndTheTimeToTheReset() throws {
+    func testAFreePlanShowsItsPlanTheUsedShareAndTheTimeToTheReset() throws {
         // Arrange: the reset is three days and two hours after now.
         let body = flight(#"{"tier":{"tierId":"hatch_free","name":"Muse Free","isPaid":false},"usage":{"state":"METERED","percentUsed":9,"resetsAt":1796266400,"quotaStatus":"SUFFICIENT"},"usageRowLabel":"Free plan","usageRowValueLabel":"9% used","topupBalance":0,"agreement":null}"#)
 

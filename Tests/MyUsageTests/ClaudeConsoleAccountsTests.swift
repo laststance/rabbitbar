@@ -149,8 +149,10 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
                                         ProviderEvent(account: nil, code: .unavailable, detail: "status=503")])
     }
 
-    // Value: protects=a press with nothing to add tells why: no sign-in, an ended one, or one without an API
-    //   organization; fails_when=the three read alike; why_new=new provider; seam=none; no_claim=the Console's real answers
+    // Value: protects=a press with nothing to add tells why: no sign-in, an ended one, one without an API
+    //   organization, or a list that changed shape; fails_when=they read alike, or a changed list reads as an
+    //   ended sign-in or as offline; why_new=new provider; the changed-list row: no press ended in a problem
+    //   result before it; seam=none; no_claim=the Console's real answers (synthetic bodies)
     func testAPressThatAddsNothingSaysWhy() async {
         // Arrange
         let none = make(sessions: [], transport: transport([:]))
@@ -158,14 +160,19 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
                          transport: transport(["\(cookieA) /api/organizations": json("{}", status: 403)]))
         let chatOnly = make(sessions: [session("a")], transport: transport([
             "\(cookieA) /api/organizations": json(#"[{"uuid": "\#(orgA)", "capabilities": ["chat"]}]"#)]))
+        // The list arrives as an object instead of an array: the Console changed its answer.
+        let changed = make(sessions: [session("a")], transport: transport([
+            "\(cookieA) /api/organizations": json(#"{"organizations": []}"#)]))
 
         // Act
         let results = [await none.accounts.connect(now: none.clock.now).result,
                        await ended.accounts.connect(now: ended.clock.now).result,
-                       await chatOnly.accounts.connect(now: chatOnly.clock.now).result]
+                       await chatOnly.accounts.connect(now: chatOnly.clock.now).result,
+                       await changed.accounts.connect(now: changed.clock.now).result]
 
         // Assert
-        XCTAssertEqual(results, [.noSignIn, .signInEnded, .noReadableOrganization])
+        XCTAssertEqual(results, [.noSignIn, .signInEnded, .noReadableOrganization,
+                                 .problem(.formatChanged(rule: "console_organizations"))])
     }
 
     // Value: protects=a blocked data folder and a refused key end the press as such, with nothing stored;
@@ -184,6 +191,44 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         // Assert
         XCTAssertEqual(results, [.chromeDataBlocked, .permissionNeeded])
         XCTAssertEqual(blocked.secrets.callCount + refused.secrets.callCount, 0)
+    }
+
+    // Value: protects=Add Account with a Chrome cookie store that cannot be loaded ends as an unexpected error
+    //   naming the store's code, with nothing stored; fails_when=it reads as "No Claude Console sign-in was found";
+    //   why_new=the press test above covers a blocked folder and a refused key only; seam=none;
+    //   no_claim=Chrome's real store (scripted error)
+    func testAPressWithAnUnreadableChromeStoreIsAnUnexpectedErrorAndNotAMissingSignIn() async {
+        // Arrange
+        let fakes = make(transport: transport([:]))
+        fakes.cookies.fail(.unreadable(code: "chrome:load_failed"))
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .unexpected(code: "chrome:load_failed"))
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .unexpected, detail: "error=chrome:load_failed")])
+        XCTAssertEqual(fakes.secrets.callCount, 0)
+    }
+
+    // Value: protects=a sign-in the Console rejects when its credits are asked for, after it listed the
+    //   organizations, reads as an ended sign-in with the way to sign in again; fails_when=the press says
+    //   "Couldn't reach Claude Console. Check the connection"; why_new=found by the coverage audit of this
+    //   change; seam=none; no_claim=which status the Console really sends for such a sign-in
+    func testASignInRejectedAfterItsOrganizationsWereListedReadsAsEnded() async {
+        // Arrange: the list answers, and the credits of its one organization answer 401.
+        let fakes = make(sessions: [session("a")], transport: transport([
+            "\(cookieA) /api/organizations": organizations(orgA),
+            "\(cookieA) /api/organizations/\(orgA)/prepaid/credits": json("{}", status: 401)]))
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .signInEnded)
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .signInExpired, detail: nil)])
+        XCTAssertEqual(outcome.snapshot, ProviderSnapshot())
+        XCTAssertEqual(fakes.secrets.accounts, [])
     }
 
     // Value: protects=an organization one profile can read stays readable when a later profile is refused;
@@ -292,6 +337,27 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(outcome.result, .unexpected(code: "keychain:add:-25299"))
         XCTAssertEqual(outcome.snapshot, ProviderSnapshot())
         XCTAssertNil(fakes.defaults.data(forKey: ClaudeConsoleAccounts.listKey))
+    }
+
+    // Value: protects=a renewal whose Keychain save fails keeps the account and its card, marked as a sign-in
+    //   that ended; fails_when=the account is deleted with its card, or the card claims a sign-in that works;
+    //   why_new=testAnAccountWhoseSignInCannotBeSavedIsNotListed covers a new account only; seam=none;
+    //   no_claim=the real Keychain's delete-then-add (the counting store keeps the old item on a failed save)
+    func testARenewalWhoseSignInCannotBeSavedKeepsTheCardAndMarksTheSignInEnded() async {
+        // Arrange: the first press adds the account; the Keychain refuses the save of the second press.
+        let fakes = make(sessions: [session("a")],
+                         transport: transport(routes(cookieA, orgA, email: "fake-a@example.invalid")))
+        _ = await fakes.accounts.connect(now: fakes.clock.now)
+        fakes.secrets.failSaves(with: .failed(code: "keychain:add:-25299"))
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .unexpected(code: "keychain:add:-25299"))
+        XCTAssertEqual(outcome.snapshot.cards.map(\.title), ["fake-a@example.invalid"])
+        XCTAssertEqual(outcome.snapshot.problems, [orgA: .signInEnded])
+        XCTAssertTrue(outcome.snapshot.connected)
     }
 
     // Value: protects=the sign-in is kept in the Keychain only: preferences hold the card and no cookie value;

@@ -349,6 +349,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
         // The limit covers the requests only: the time the owner spent at the macOS prompt is over by now.
         let deadline = clock().addingTimeInterval(Self.pressLimit)
         var added = 0, renewed = 0, overLimit = 0, unchecked = 0, worked = 0
+        // Whether the Console rejected a sign-in only when its credits were asked for.
+        var rejectedLate = false
         var firstProblem: QuotaProblem?
         var settled: Set<String> = []
         var events: [ProviderEvent] = []
@@ -391,7 +393,9 @@ actor ClaudeConsoleAccounts: QuotaSource {
                     // whose own stored sign-in still works stays as it is.
                     continue
                 case .rejected:
-                    sessionUnchecked = true
+                    // The Console listed the organizations and then rejected the same sign-in: it has ended.
+                    // That is not a sign-in that could not be checked, and not a network problem.
+                    rejectedLate = true
                     continue
                 case .problem(let problem):
                     sessionUnchecked = true
@@ -470,6 +474,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
             result = .problem(firstProblem)
         } else if unchecked > 0 {
             result = .problem(.offline)
+        } else if rejectedLate {
+            result = .signInEnded
         } else if worked > 0 {
             result = .noReadableOrganization
         } else {

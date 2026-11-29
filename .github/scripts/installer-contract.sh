@@ -96,6 +96,9 @@ codesign --verify --strict "$dir/MyUsage.app" || fail "the installed bundle does
 [[ ! -e "$FAKE_OPEN_LOG" ]] || fail "a plain install with nothing running called open"
 grep -q "RABBITBAR_" "$work/err" && fail "an install with the new variable names mentioned the earlier ones"
 
+# Value: protects=an install command written for RabbitBar still installs into the folder it names, and says
+#   the variable's new name; fails_when=the earlier variable is ignored and the app lands in ~/Applications;
+#   why_new=the variables were renamed; seam=none; no_claim=a real install (temporary folder, stand-in build)
 echo "check: RABBITBAR_INSTALL_DIR alone still decides the folder and says its new name" >&2
 dir="$(mktemp -d "$work/legacyvar.XXXXXX")"
 export FAKE_OPEN_LOG="$work/open-legacyvar.log"
@@ -106,6 +109,8 @@ RABBITBAR_INSTALL_DIR="$dir" run_install
 grep -q "RABBITBAR_INSTALL_DIR still works; its new name is MYUSAGE_INSTALL_DIR" "$work/err" \
     || fail "stderr does not name the new variable"
 
+# Value: protects=with both variables set the new name decides the folder; fails_when=the earlier name wins,
+#   or both folders receive an app; why_new=two names for one setting; seam=none; no_claim=a real install
 echo "check: MYUSAGE_INSTALL_DIR wins when both variables are set" >&2
 dir="$(mktemp -d "$work/both-new.XXXXXX")"
 other="$(mktemp -d "$work/both-old.XXXXXX")"
@@ -127,6 +132,9 @@ grep -q "(DESTINATION_OCCUPIED)" "$work/err" || fail "stderr does not report DES
 [[ ! -s "$work/out" ]] || fail "DESTINATION_OCCUPIED case printed on stdout"
 [[ ! -e "$dir/MyUsage.app/Contents/MacOS" ]] || fail "the other bundle was replaced"
 
+# Value: protects=an upgrade leaves one app, MyUsage.app, and says that RabbitBar.app was replaced;
+#   fails_when=two apps with one identifier stay side by side; why_new=the app's name changed; seam=none;
+#   no_claim=the owner's real RabbitBar.app (a stand-in bundle with the same identifier)
 echo "check: a previous RabbitBar.app is replaced by MyUsage.app and removed" >&2
 dir="$(mktemp -d "$work/legacyapp.XXXXXX")"
 make_standin_bundle "$dir" RabbitBar
@@ -142,6 +150,9 @@ grep -q "install: replaced RabbitBar.app, the app's previous name, with MyUsage.
 codesign --verify --strict "$dir/MyUsage.app" || fail "the new build is not in place"
 [[ ! -e "$FAKE_OPEN_LOG" ]] || fail "replacing a RabbitBar.app that was not running called open"
 
+# Value: protects=another app that happens to be named RabbitBar.app is never removed; fails_when=the
+#   installer deletes a bundle by its name alone; why_new=the installer now removes a bundle it did not build;
+#   seam=none; no_claim=bundles without an Info.plist
 echo "check: a RabbitBar.app with another identifier is left alone" >&2
 dir="$(mktemp -d "$work/foreign.XXXXXX")"
 make_standin_bundle "$dir" RabbitBar com.example.other
@@ -186,6 +197,10 @@ kill -KILL "$standin_pid"
 wait "$standin_pid" 2>/dev/null || true
 standin_pid=""
 
+# Value: protects=a RabbitBar that will not quit stops the install before anything is replaced, and the
+#   error names RabbitBar; fails_when=the bundle of a running app is swapped, or the error names MyUsage;
+#   why_new=the installer now quits an app under its earlier name; seam=none; no_claim=a real RabbitBar
+#   process (a stand-in that ignores SIGTERM)
 echo "check: a previous RabbitBar that ignores SIGTERM stops the install and is named in the error" >&2
 dir="$(mktemp -d "$work/legacystill.XXXXXX")"
 make_standin_bundle "$dir" RabbitBar
@@ -205,6 +220,9 @@ kill -KILL "$standin_pid"
 wait "$standin_pid" 2>/dev/null || true
 standin_pid=""
 
+# Value: protects=the owner who upgrades while RabbitBar runs ends with MyUsage running; fails_when=the menu
+#   bar is empty after the upgrade; why_new=the running app has another name than the installed one;
+#   seam=none; no_claim=a real launch (a fake open records the call)
 echo "check: a running previous RabbitBar is quit, replaced, and the new build is started" >&2
 dir="$(mktemp -d "$work/legacyrun.XXXXXX")"
 make_standin_bundle "$dir" RabbitBar

@@ -144,6 +144,11 @@ import XCTest
         try png.write(to: folder.appendingPathComponent(name + ".png"))
     }
 
+    // Value: protects=every state of the popover, the Claude Console and Muse sections included, can be
+    //   reached through the models and drawn to an image for review; fails_when=a state can no longer be
+    //   reached, or drawing it traps; why_new=seven images for the new sections; seam=none;
+    //   no_claim=what the images show (the test counts them and a person reads them), and nothing at all when
+    //   MYUSAGE_SNAPSHOT_DIR is unset, where the test is skipped
     func testDrawsThePopoverInEveryStateForPullRequestScreenshots() async throws {
         // Arrange
         let environment = ProcessInfo.processInfo.environment

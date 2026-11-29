@@ -115,6 +115,124 @@ private final class DiagnosticSink {
         XCTAssertEqual(model.notice, "Added 1 account.")
     }
 
+    // Value: protects=a read the schedule or the popover starts while a press runs joins the press and sends no
+    //   read of its own; fails_when=read() loses its press guard, so a refresh with the old sign-in runs beside
+    //   the press that renews it; why_new=only a press that starts during a refresh is tested, not a read that
+    //   starts during a press; seam=none; no_claim=the real actors' interleaving (scripted source)
+    func testAReadThatStartsDuringAPressJoinsThePressAndSendsNothingOfItsOwn() async {
+        // Arrange
+        let source = ControlledSource(connected())
+        let model = makeModel(source)
+        await model.restore().value
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+
+        // Act
+        let scheduled = model.scheduledRead()
+        model.willOpen()
+        source.finishConnect(ProviderOutcome(snapshot: connected(["a", "b"]),
+                                             result: .added(count: 1, overLimit: 0, unchecked: 0)))
+        await press.value
+        // A read of its own would reach the source on a later turn, off the main actor; give it every chance to.
+        for _ in 0..<2_000 where source.pendingRefreshes == 0 { await Task.yield() }
+
+        // Assert
+        XCTAssertNotNil(scheduled)
+        XCTAssertEqual(source.calls, ["snapshot", "connect"])
+        XCTAssertEqual(model.cards.map(\.id), ["a", "b"])
+        XCTAssertFalse(model.busy)
+    }
+
+    // Value: protects=a section's Sign In opens the provider's own page and Open System Settings the Files &
+    //   Folders pane, and each says so when Chrome or System Settings could not be opened; fails_when=another
+    //   address opens, or a failure is silent; why_new=every other test stubs both to succeed; seam=none;
+    //   no_claim=Launch Services and System Settings (stub closures)
+    func testASectionsButtonsOpenTheirOwnAddressesAndSayWhenTheyCouldNot() async {
+        // Arrange
+        final class Opened { var addresses: [String] = [] }
+        let opened = Opened()
+        func model(chrome: ChromeOpening, settings: Bool) -> ProviderModel {
+            ProviderModel(source: ControlledSource(), text: text,
+                          openInChrome: { address in
+                              opened.addresses.append(address.absoluteString)
+                              return chrome
+                          },
+                          openSettings: { address in
+                              opened.addresses.append(address.absoluteString)
+                              return settings
+                          },
+                          version: "9.9.9", recordDiagnostic: { _ in })
+        }
+        let working = model(chrome: .opened, settings: true)
+        let missing = model(chrome: .notInstalled, settings: false)
+        let failing = model(chrome: .failed, settings: true)
+
+        // Act
+        await working.signIn().value
+        working.openChromeDataSettings()
+        let afterWorking = working.notice
+        await missing.signIn().value
+        let afterMissingChrome = missing.notice
+        missing.openChromeDataSettings()
+        let afterRefusedSettings = missing.notice
+        await failing.signIn().value
+
+        // Assert
+        XCTAssertEqual(Array(opened.addresses.prefix(2)), [
+            "https://example.invalid/sign-in",
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders"])
+        XCTAssertEqual([afterWorking, afterMissingChrome, afterRefusedSettings, failing.notice],
+                       ["", "Google Chrome isn’t installed.", "Couldn’t open System Settings.", "Couldn’t open Google Chrome."])
+    }
+
+    // Value: protects=a press that adds an account takes away the sign-in step an earlier press offered;
+    //   fails_when=the stale "Sign In to …" button stays beside the new card; why_new=offers were checked
+    //   after single presses only; seam=none; no_claim=the drawn button
+    func testAPressThatSucceedsTakesAwayTheStepAnEarlierPressOffered() async {
+        // Arrange
+        let source = ControlledSource()
+        let model = makeModel(source)
+        await model.restore().value
+        let first = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+        await first.value
+        let offeredAfterTheFirstPress = model.offer
+
+        // Act
+        let second = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(), result: .added(count: 1, overLimit: 0, unchecked: 0)))
+        await second.value
+
+        // Assert
+        XCTAssertEqual(offeredAfterTheFirstPress, .signIn)
+        XCTAssertNil(model.offer)
+        XCTAssertEqual(model.notice, "Added 1 account.")
+    }
+
+    // Value: protects=after a press of any provider the popover is asked back through the hub, once;
+    //   fails_when=the hub stops handing its callback to its models, so the result of a press stays unseen
+    //   behind the macOS prompt; why_new=only the model's own callback was tested; seam=none;
+    //   no_claim=AppDelegate.showPopover and the real NSPopover
+    func testAfterAPressThePopoverIsAskedBackThroughTheHub() async {
+        // Arrange
+        let source = ControlledSource()
+        let model = makeModel(source)
+        let hub = ProviderHub(models: [model])
+        var asked = 0
+        hub.onShowRequested = { asked += 1 }
+
+        // Act
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+        await press.value
+
+        // Assert
+        XCTAssertEqual(asked, 1)
+    }
+
     // Value: protects=after a press the popover comes back and still says what the press did;
     //   fails_when=the reopened popover clears the notice or reads again; why_new=found by the outside review;
     //   seam=none; no_claim=the real NSPopover
@@ -431,26 +549,47 @@ private final class DiagnosticSink {
         XCTAssertEqual(caps, [480, 896, 240])
     }
 
-    // Value: protects=with many cards on a screen 700 pt high the popover stays within 580 pt and scrolls;
-    //   fails_when=the popover is taller than the screen allows; why_new=new sections; seam=none;
+    // Value: protects=with all three providers showing data on a screen 700 pt high the popover stays within
+    //   580 pt and its sections scroll; fails_when=the popover is taller than the screen allows, or the cap
+    //   holds only while CodeRabbit shows nothing; why_new=new sections; seam=none;
     //   no_claim=a real NSPopover on a real screen (off-screen hosting view)
-    func testWithManyCardsThePopoverStaysWithinTheScreen() async {
-        // Arrange
+    func testWithThreeProvidersShowingDataThePopoverStaysWithinTheScreen() async {
+        // Arrange: CodeRabbit shows a reading with its chart, the first provider eight accounts, the second one card.
         _ = NSApplication.shared
+        let moment = Date(timeIntervalSince1970: 1_795_859_520)
+        let enrolled = SessionStatus(enrolled: true, owner: "github:1001",
+                                     signedInUntil: Date(timeIntervalSince1970: 1_796_058_960))
+        let session = ControlledSession(launchStatus: enrolled)
         let defaults = isolatedDefaults()
-        let codeRabbit = UsageModel(session: ControlledSession(launchStatus: SessionStatus(enrolled: false, owner: nil,
-                                                                                           signedInUntil: nil)),
-                                    defaults: defaults, cacheFailureDirectory: testCacheDirectory(for: defaults),
-                                    recordDiagnostic: { _ in })
-        let model = makeModel(ControlledSource(connected((1...8).map { "account-\($0)" })))
-        await model.restore().value
-        let hub = ProviderHub(models: [model])
+        let codeRabbit = UsageModel(session: session, defaults: defaults, now: { moment },
+                                    cacheFailureDirectory: testCacheDirectory(for: defaults),
+                                    openInChrome: { _ in .opened }, version: "9.9.9", recordDiagnostic: { _ in })
+        let week = [("2026-11-26", 6), ("2026-11-27", 2), ("2026-11-28", 22)]
+        let reading = CodeRabbitUsage.UsageReading(
+            refill: .bounded(hourly: 10, used: 45, threshold: 50, percent: 90, observed: moment,
+                             observedText: "Nov 28, 2026 at 18:51"),
+            activity: ActivityReading(period: "Nov 21, 2026 at 18:51 – Nov 28, 2026 at 18:51 (Asia/Tokyo)",
+                                      timezone: "Asia/Tokyo",
+                                      days: week.map { UsageDay(date: $0.0, within: $0.1, limited: 0, credits: 0) }))
+        codeRabbit.willOpen()
+        codeRabbit.didShow()
+        let read = codeRabbit.refresh()
+        await settle { session.pendingCount == 1 }
+        session.complete(.ready(reading: reading, account: "github:1001", organization: "laststance"), status: enrolled)
+        await read.value
+        let accounts = makeModel(ControlledSource(connected((1...8).map { "account-\($0)" })))
+        await accounts.restore().value
+        let single = makeModel(ControlledSource(connected(["single"])))
+        await single.restore().value
+        let hub = ProviderHub(models: [accounts, single])
         hub.visibleHeight = 700
 
         // Act
         let height = laidOutHeight(of: PopoverView(model: codeRabbit, hub: hub))
 
         // Assert
+        XCTAssertEqual(codeRabbit.state, .ready)
+        XCTAssertEqual([accounts.cards.count, single.cards.count], [8, 1])
         XCTAssertLessThanOrEqual(height, 580)
         XCTAssertGreaterThan(height, 480)
     }

@@ -16,6 +16,7 @@ private final class FakeMuse: @unchecked Sendable {
     private var chunkCookies: [String?] = []
     private var onPage: (@Sendable () -> Void)?
     private var namesOversizedChunk = false
+    private var namesNoSubscriptionAction = false
 
     /// The used share and the reset time the subscription answers with.
     var percentUsed = 9
@@ -37,6 +38,9 @@ private final class FakeMuse: @unchecked Sendable {
     /// The page names one more script file first. It is longer than the search accepts, and it begins with a
     /// settings import for a module that the loader does not know, which misleads a search that reads it.
     func nameAnOversizedChunkFirst() { lock.withLock { namesOversizedChunk = true } }
+    /// The site renamed its subscription action: the settings script file names another server action, and
+    /// no file names `fetchSubscriptionAction` any more.
+    func renameTheSubscriptionAction() { lock.withLock { namesNoSubscriptionAction = true } }
     /// Runs when the page is fetched, for a test that lets time pass during a search.
     func whenThePageIsFetched(_ work: @escaping @Sendable () -> Void) { lock.withLock { onPage = work } }
 
@@ -82,7 +86,9 @@ private final class FakeMuse: @unchecked Sendable {
         case "/_next/static/chunks/loader.js":
             return HTTPReply(status: 200, body: Data(#"},56115,s=>{s.v(t=>Promise.all(["static/chunks/other.js"]))},434304,s=>{s.v(t=>Promise.all(["static/chunks/settings.js"].map(t=>s.l(t))))}"#.utf8))
         case "/_next/static/chunks/settings.js":
-            return HTTPReply(status: 200, body: Data(#"(0,d.createServerReference)("\#(valid)",d.callServer,void 0,d.findSourceMapURL,"fetchSubscriptionAction")"#.utf8))
+            // After a rename the file still creates a server reference, under a name the search does not look for.
+            let name = lock.withLock { namesNoSubscriptionAction } ? "fetchPlanAction" : "fetchSubscriptionAction"
+            return HTTPReply(status: 200, body: Data(#"(0,d.createServerReference)("\#(valid)",d.callServer,void 0,d.findSourceMapURL,"\#(name)")"#.utf8))
         case "/_next/static/chunks/public.js":
             return HTTPReply(status: 200, body: Data(#"console.log("signed out")"#.utf8))
         case "/_next/static/chunks/oversized.js":
@@ -209,6 +215,33 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(outcome.snapshot, ProviderSnapshot())
     }
 
+    // Value: protects=Connect Muse with a blocked data folder, a refused key or an unreadable store says which,
+    //   and stores and sends nothing; fails_when=any of the three reads as "No Muse sign-in was found in Chrome";
+    //   why_new=only the Console's press is tested against these errors, and Muse catches them in its own code;
+    //   seam=none; no_claim=macOS and Chrome themselves (scripted store errors)
+    func testAPressThatCannotReadChromeSaysWhatMacOSRefusedAndStoresNothing() async {
+        // Arrange
+        let blocked = make()
+        blocked.cookies.fail(.dataBlocked)
+        let refused = make()
+        refused.cookies.fail(.permissionNeeded)
+        let unreadable = make()
+        unreadable.cookies.fail(.unreadable(code: "chrome:folder_unreadable"))
+
+        // Act
+        let outcomes = [await blocked.muse.connect(now: blocked.clock.now),
+                        await refused.muse.connect(now: refused.clock.now),
+                        await unreadable.muse.connect(now: unreadable.clock.now)]
+
+        // Assert
+        XCTAssertEqual(outcomes.map(\.result), [.chromeDataBlocked, .permissionNeeded,
+                                                .unexpected(code: "chrome:folder_unreadable")])
+        XCTAssertEqual(outcomes.map(\.snapshot), [ProviderSnapshot(), ProviderSnapshot(), ProviderSnapshot()])
+        XCTAssertEqual([blocked, refused, unreadable].map(\.secrets.callCount), [0, 0, 0])
+        XCTAssertEqual([blocked, refused, unreadable].map { $0.site.postedActions.count + $0.site.pageRequests },
+                       [0, 0, 0])
+    }
+
     // Value: protects=the sign-in is kept in the Keychain only; fails_when=a cookie value is written to
     //   preferences; why_new=new stored records; seam=none; no_claim=the real Keychain (memory store)
     func testPreferencesHoldTheReadingAndNoCookieValue() async throws {
@@ -310,6 +343,29 @@ final class MuseSessionTests: XCTestCase {
 
         // Assert
         XCTAssertEqual([duringTheWait, afterTheWait, afterRefresh], [0, 1, 2])
+    }
+
+    // Value: protects=a search whose script files name no subscription action ends as muse_action and stops the
+    //   schedule from searching again; fails_when=only a found id that is refused sets the mark, so the schedule
+    //   downloads the scripts every 30 minutes; why_new=the six-hour test reaches the mark through a found id that
+    //   is refused, never through a search that finds none; seam=none; no_claim=today's muse.ai scripts (scripted site)
+    func testASearchThatFindsNoActionSaysMuseChangedAndTheScheduleDoesNotSearchAgain() async {
+        // Arrange: muse.ai deploys and renames its action, so the stored id is refused and no script names one.
+        let fakes = await connected()
+        fakes.site.deploy(secondAction)
+        fakes.site.renameTheSubscriptionAction()
+
+        // Act
+        let afterTheSearch = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+        let pagesAfterTheSearch = fakes.site.pageRequests
+        fakes.clock.advance(3_600)
+        let scheduled = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(afterTheSearch.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+        XCTAssertEqual(afterTheSearch.snapshot.cards.count, 1)
+        XCTAssertEqual(scheduled.events, [ProviderEvent(account: nil, code: .formatChanged, detail: "rule=muse_action")])
+        XCTAssertEqual(fakes.site.pageRequests - pagesAfterTheSearch, 0)
     }
 
     // Value: protects=a script file is never fetched with the sign-in; fails_when=the cookies travel to
@@ -450,6 +506,26 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(afterLoss.snapshot.problems, ["muse": .signInEnded])
         XCTAssertEqual(afterSilence.snapshot.problems, ["muse": .offline])
         XCTAssertEqual(afterLoss.snapshot.cards.count + afterSilence.snapshot.cards.count, 2)
+    }
+
+    // Value: protects=a Muse refresh while the Keychain is locked keeps the last reading and reports an
+    //   unexpected error naming the lock; fails_when=it reads as an ended sign-in and sends the owner back to
+    //   Chrome; why_new=only the Console is tested with a locked Keychain; seam=none;
+    //   no_claim=the real Keychain (scripted failure)
+    func testALockedKeychainKeepsTheMuseReadingAndIsNotAnEndedSignIn() async {
+        // Arrange
+        let fakes = await connected()
+        let postsBefore = fakes.site.postedActions.count
+        fakes.secrets.failLoads(with: .locked)
+
+        // Act
+        let outcome = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.problems, ["muse": .unexpected(code: "keychain:locked")])
+        XCTAssertEqual(outcome.snapshot.cards.count, 1)
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .unexpected, detail: "error=keychain:locked")])
+        XCTAssertEqual(fakes.site.postedActions.count - postsBefore, 0)
     }
 
     // Value: protects=Disconnect deletes the sign-in and the reading; fails_when=the Keychain item or the
