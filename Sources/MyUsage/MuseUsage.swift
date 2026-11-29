@@ -31,11 +31,11 @@ enum MuseUsage {
     static let settingsChunkLimit = 32
     /// How many script files are fetched at a time.
     static let batchSize = 8
-    /// The most script text one discovery collects before it gives up.
+    /// The longest script file a discovery accepts. A longer one is cut off while it arrives and skipped, so
+    /// eight files fetched together hold 16 MB at most.
+    static let chunkByteLimit = 2 * 1024 * 1024
+    /// The most script text one discovery collects before it gives up, checked after every batch.
     static let discoveryByteLimit = 8 * 1024 * 1024
-    /// The longest script file a discovery accepts; a longer one is skipped. One file may be as long as the
-    /// whole search allows, so no file is refused that the search could still have used.
-    static let chunkByteLimit = discoveryByteLimit
 
     /// The words of the Muse section.
     static let text = ProviderText(
@@ -56,18 +56,6 @@ enum MuseUsage {
         let plan: String?
         /// The tokens left, as muse.ai words them for paid plans, such as `2.8B`.
         let tokensLeft: String?
-        /// Tokens bought or earned on top of the plan; `nil` when there are none.
-        var topUp: TopUp?
-    }
-
-    /// Tokens bought, or earned through referrals, on top of the plan. They do not reset with the week.
-    struct TopUp: Equatable, Sendable {
-        /// The row's name as muse.ai words it, such as `Additional tokens`.
-        let label: String
-        /// The used share of these tokens, from 0 to 100.
-        let usedPercent: Double
-        /// What is left of them, such as `600M left` or `$4.20 left`.
-        let value: String
     }
 
     /// The single failure the decoder throws when the answer is not what MyUsage expects. It carries the rule
@@ -213,28 +201,14 @@ enum MuseUsage {
         if plan == nil, let label = ClaudeConsole.text(found["usageRowLabel"]) {
             plan = label.hasSuffix(" plan") ? String(label.dropLast(5)) : label
         }
-        let tokensLeft = ClaudeConsole.text(found["usageRowValueLabel"]).flatMap(Self.tokensLeft)
-        var topUp: TopUp?
-        if let balance = number(found["topupBalance"]), let total = number(found["topupTotal"]), total > 0 {
-            let words = ClaudeConsole.text(found["topupRowValueLabel"])
-            // Without muse.ai's own words the balance is an amount in millionths of a dollar.
-            let cents = Int(max(-9e15, min(9e15, (balance / 10_000).rounded())))
-            let value = words.flatMap(Self.tokensLeft).map { "\($0) left" } ?? words
-                ?? "\(Quota.money(minor: cents, exponent: 2, currency: "USD")) left"
-            topUp = TopUp(label: ClaudeConsole.text(found["topupRowLabel"]) ?? "Additional tokens",
-                          usedPercent: min(100, max(0, (total - balance) * 100 / total)), value: value)
+        // `3% used (2.8B tokens left)` names the only absolute amount muse.ai reports: `2.8B`.
+        let tokensLeft = ClaudeConsole.text(found["usageRowValueLabel"]).flatMap {
+            matches(of: #"\(([^()]+) tokens left\)"#, in: $0, group: 1).first
         }
-        return Subscription(percentUsed: min(100, max(0, percent)), resetsAt: resetsAt, plan: plan,
-                            tokensLeft: tokensLeft, topUp: topUp)
+        return Subscription(percentUsed: min(100, max(0, percent)), resetsAt: resetsAt, plan: plan, tokensLeft: tokensLeft)
     }
 
-    /// The amount in a label such as `3% used (2.8B tokens left)`: `2.8B`.
-    private static func tokensLeft(in label: String) -> String? {
-        matches(of: #"\(([^()]+) tokens left\)"#, in: label, group: 1).first
-    }
-
-    /// Builds the Muse card: the weekly allowance, the tokens left when muse.ai names them, and the tokens
-    /// bought on top of the plan when there are any.
+    /// Builds the Muse card: the weekly allowance, and the tokens left when muse.ai names them.
     ///
     /// The section is already headed "Muse", so the card is titled with the plan, such as `Free plan`, and has
     /// no title while the plan is not known.
@@ -243,11 +217,6 @@ enum MuseUsage {
                                          value: "\(Quota.percent(subscription.percentUsed)) used",
                                          ends: subscription.resetsAt, kind: .allowance)]
         if let tokensLeft = subscription.tokensLeft { lines.append(.amount(label: "Tokens left", value: tokensLeft)) }
-        if let topUp = subscription.topUp {
-            // These tokens are a credit, not an allowance: they have no reset and their bar does not warn.
-            lines.append(.meter(label: topUp.label, usedPercent: topUp.usedPercent, value: topUp.value, ends: nil,
-                                kind: .credit))
-        }
         return QuotaCard(id: "muse", title: subscription.plan.map { "\($0) plan" } ?? "", badge: nil, lines: lines,
                          retrieved: now)
     }
@@ -510,13 +479,11 @@ actor MuseSession: QuotaSource {
         for start in stride(from: 0, to: paths.count, by: MuseUsage.batchSize) {
             guard clock() < deadline else { return .problem(.offline) }
             text += "\n" + (await chunks(Array(paths[start..<min(start + MuseUsage.batchSize, paths.count)]))).joined(separator: "\n")
+            // More text than any build's page scripts hold means the search has gone wrong.
+            guard text.utf8.count <= MuseUsage.discoveryByteLimit else { return failed }
             // The loader entry may arrive in a later batch than the module's number.
             guard let module = MuseUsage.settingsModule(in: text),
-                  let loader = MuseUsage.loaderPaths(for: module, in: text) else {
-                // More text than any build's page scripts hold means the search has gone wrong.
-                guard text.utf8.count <= MuseUsage.discoveryByteLimit else { return failed }
-                continue
-            }
+                  let loader = MuseUsage.loaderPaths(for: module, in: text) else { continue }
             let settings = Array(loader.prefix(MuseUsage.settingsChunkLimit))
             for begin in stride(from: 0, to: settings.count, by: MuseUsage.batchSize) {
                 guard clock() < deadline else { return .problem(.offline) }

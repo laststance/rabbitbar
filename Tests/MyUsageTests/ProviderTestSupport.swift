@@ -32,6 +32,40 @@ final class ScriptedSiteTransport: HTTPTransport, @unchecked Sendable {
         }
         return try handler(request)
     }
+
+    func send(_ request: URLRequest, timeout: TimeInterval, maxBytes: Int?) async throws -> HTTPReply {
+        let reply = try await send(request, timeout: timeout)
+        // As the real transport does: a body past the limit is refused and never handed over.
+        if let maxBytes, reply.body.count > maxBytes { throw TransportError.tooLarge }
+        return reply
+    }
+}
+
+/// A transport that runs a hook before it answers, so a test can let something happen while a request is on
+/// its way: the owner removing an account, or disconnecting Muse.
+///
+/// The hook may call the provider's actor. The actor is suspended at the request by then, so the call runs.
+final class HookedSiteTransport: HTTPTransport, @unchecked Sendable {
+    private let base: HTTPTransport
+    private let lock = NSLock()
+    private var hook: (@Sendable (URLRequest) async -> Void)?
+
+    init(_ base: HTTPTransport) { self.base = base }
+
+    /// Sets what runs before each of the requests that follow is answered.
+    func beforeAnswering(_ hook: (@Sendable (URLRequest) async -> Void)?) {
+        lock.withLock { self.hook = hook }
+    }
+
+    func send(_ request: URLRequest, timeout: TimeInterval) async throws -> HTTPReply {
+        try await send(request, timeout: timeout, maxBytes: nil)
+    }
+
+    func send(_ request: URLRequest, timeout: TimeInterval, maxBytes: Int?) async throws -> HTTPReply {
+        let hook = lock.withLock { self.hook }
+        await hook?(request)
+        return try await base.send(request, timeout: timeout, maxBytes: maxBytes)
+    }
 }
 
 /// Stands in for Chrome's cookie store for a new provider: scripted sessions, or a scripted error.

@@ -103,29 +103,6 @@ final class MuseUsageTests: XCTestCase {
         ])
     }
 
-    // Value: protects=tokens bought on top of the plan get their own row with what is left of them, and no
-    //   reset; fails_when=the credit the owner paid for is not shown, or is drawn as part of the week;
-    //   why_new=the owner asked for the credit that is left; seam=none; no_claim=muse.ai's real answer (synthetic)
-    func testTokensBoughtOnTopOfThePlanShowWhatIsLeftInTheirOwnRow() throws {
-        // Arrange: one answer words the top-up itself, the other gives only the balance in millionths of a dollar.
-        let worded = flight(#"{"tier":{"name":"Muse Pro"},"usage":{"percentUsed":50,"resetsAt":1796266400},"usageRowValueLabel":"50% used (1.4B tokens left)","topupBalance":6000000,"topupTotal":10000000,"topupRowLabel":"Extra tokens","topupRowValueLabel":"40% used (600M tokens left)"}"#)
-        let bare = flight(#"{"usage":{"percentUsed":50},"topupBalance":4200000,"topupTotal":10000000}"#)
-        let none = flight(#"{"usage":{"percentUsed":50},"topupBalance":0,"topupTotal":0}"#)
-
-        // Act
-        let wordedCard = MuseUsage.card(try MuseUsage.subscription(fromFlight: worded, now: now), now: now)
-        let topUps = try [bare, none].map { try MuseUsage.subscription(fromFlight: $0, now: now).topUp }
-
-        // Assert
-        XCTAssertEqual(wordedCard.lines, [
-            .meter(label: "Weekly", usedPercent: 50, value: "50% used", ends: Date(timeIntervalSince1970: 1_796_266_400),
-                   kind: .allowance),
-            .amount(label: "Tokens left", value: "1.4B"),
-            .meter(label: "Extra tokens", usedPercent: 40, value: "600M left", ends: nil, kind: .credit)
-        ])
-        XCTAssertEqual(topUps, [MuseUsage.TopUp(label: "Additional tokens", usedPercent: 58, value: "$4.20 left"), nil])
-    }
-
     // Value: protects=without a tier name the plan comes from the row label, a share above 100 is drawn as
     //   100, and an answer that names no plan gives a card without a title; fails_when=the title is wrong or
     //   reads " plan", or the bar overflows; why_new=new provider; seam=none; no_claim=muse.ai's real answer

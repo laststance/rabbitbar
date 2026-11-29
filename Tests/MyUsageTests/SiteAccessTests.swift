@@ -363,6 +363,23 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertEqual(refusal as? TransportError, .tooLarge)
     }
 
+    // Value: protects=the allow-lists the app ships with: the Console and CodeRabbit may only read, Muse may
+    //   also post, each at its own host; fails_when=a provider's list gains a host or a method;
+    //   why_new=the transport tests above build their lists themselves; seam=none; no_claim=that the
+    //   transport enforces a list (the tests above)
+    func testEachProviderShipsWithAnAllowListForItsOwnHostOnly() {
+        // Arrange
+        typealias Rule = URLSessionTransport.Rule
+
+        // Act
+        let lists = [ClaudeConsole.rules, MuseUsage.rules, URLSessionTransport.codeRabbitRules]
+
+        // Assert
+        XCTAssertEqual(lists, [[Rule(host: "platform.claude.com", methods: ["GET"])],
+                               [Rule(host: "muse.ai", methods: ["GET", "POST"])],
+                               [Rule(host: "app.coderabbit.ai", methods: ["GET"])]])
+    }
+
     // MARK: Where sign-ins are kept
 
     // Value: protects=a stored sign-in comes back under its own name and is gone after a delete;

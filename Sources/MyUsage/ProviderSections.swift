@@ -47,19 +47,13 @@ struct ProviderSection: View {
         .accessibilityIdentifier("MyUsage.\(model.id)")
     }
 
-    /// Whether the provider's own button is drawn: always before a sign-in is stored, always for a provider
-    /// with several accounts, and for a single account whose sign-in ended.
-    private var offersButton: Bool {
-        !model.connected || model.text.addHint != nil || model.problems.values.contains(.signInEnded)
-    }
-
     /// The button a failed press offers, the provider's button and the progress of its press.
     @ViewBuilder private var buttons: some View {
-        if offersButton || model.offer != nil {
+        if model.offersButton || model.offer != nil {
             VStack(alignment: .leading, spacing: 6) {
                 // The step a press asked for comes first, as the notice above names it first.
                 offeredStep
-                if offersButton {
+                if model.offersButton {
                     if model.connected {
                         // With a sign-in stored the button is the quieter of the section's controls.
                         Button(model.text.button) { model.connect() }

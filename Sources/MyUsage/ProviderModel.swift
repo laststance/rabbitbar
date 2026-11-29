@@ -209,6 +209,13 @@ enum ProviderOffer: Equatable {
     /// section with no other card shows no such line.
     var retrieved: Date? { cards.filter { problems[$0.id] == nil }.map(\.retrieved).min() }
 
+    /// Whether the section draws the provider's own button: always before a sign-in is stored, always for a
+    /// provider with several accounts, and for a single account whose sign-in ended, because its card then
+    /// tells the owner to press that button.
+    var offersButton: Bool {
+        !connected || text.addHint != nil || problems.values.contains(.signInEnded)
+    }
+
     // MARK: Reads
 
     /// Shows what the provider has on record, without a request. Called once at launch by ``ProviderHub``.

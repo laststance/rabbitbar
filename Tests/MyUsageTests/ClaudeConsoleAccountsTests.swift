@@ -475,6 +475,35 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(afterRefresh.snapshot.cards.map(\.id), [orgB])
     }
 
+    // Value: protects=an account removed while its refresh is on its way stays removed, with its Keychain
+    //   item gone; fails_when=the late answer writes the card back or leaves a sign-in nothing shows;
+    //   why_new=named by the outside review of the plan (O4); seam=none; no_claim=real timing (the removal
+    //   runs inside the scripted request)
+    func testAnAccountRemovedWhileItsRefreshIsOnItsWayStaysRemoved() async {
+        // Arrange: two accounts; account a is removed while its credits request is on its way.
+        let all = routes(cookieA, orgA).merging(routes(cookieB, orgB)) { $1 }
+        let hooked = HookedSiteTransport(transport(all))
+        let secrets = CountingSecretStore()
+        let clock = ManualClock()
+        let accounts = ClaudeConsoleAccounts(defaults: isolatedDefaults(), secrets: secrets,
+                                             cookies: ScriptedSiteCookieStore([session("a"), session("b")]),
+                                             transport: hooked, userAgent: "MyUsage/9.9.9", clock: { clock.now })
+        _ = await accounts.connect(now: clock.now)
+        let removed = orgA
+        hooked.beforeAnswering { [accounts] request in
+            if request.url?.path.contains(removed) == true { _ = await accounts.remove(removed) }
+        }
+
+        // Act
+        let outcome = await accounts.refresh(.refresh, now: clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.cards.map(\.id), [orgB])
+        XCTAssertEqual(outcome.snapshot.problems, [:])
+        XCTAssertEqual(secrets.accounts, ["claude-console:\(orgB)"])
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .ready, detail: nil)])
+    }
+
     // MARK: The press rule
 
     // Value: protects=with no account, launching, opening, Refresh and the schedule touch neither Chrome nor

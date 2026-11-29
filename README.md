@@ -66,7 +66,7 @@ These are the requests the Console's own Billing page sends. Anthropic does not 
 - The sign-in of the Muse app for macOS is not used and not read. MyUsage reads the numbers of the account that is signed in at `muse.ai` in Chrome.
 - Preferences hold the last numbers and no cookie.
 - muse.ai has no usage API, so MyUsage sends the request that the site's own Settings dialog sends: one `POST https://muse.ai/` with the sign-in and the id of that request. muse.ai answers only requests that look like its own page's, so this request carries a desktop Chrome `User-Agent` and not MyUsage's name.
-- The id changes whenever muse.ai publishes a new build. When muse.ai refuses the stored id, MyUsage finds the new one: it loads `https://muse.ai/` with the sign-in, reads the script files that page names without the sign-in (at most 96 of them and at most 32 more of the Settings dialog, 8 MB of script text, one minute in all), and asks once more. If the id cannot be found, the card names the rule `muse_action`, and the reads you did not ask for leave the search alone for six hours. **Refresh** searches at once.
+- The id changes whenever muse.ai publishes a new build. When muse.ai refuses the stored id, MyUsage finds the new one: it loads `https://muse.ai/` with the sign-in, reads the script files that page names without the sign-in (at most 96 of them and at most 32 more of the Settings dialog, none longer than 2 MB, one minute in all), and asks once more. If the id cannot be found, the card names the rule `muse_action`, and the reads you did not ask for leave the search alone for six hours. **Refresh** searches at once.
 - At your first press the id is not known yet. MyUsage then sends the same request once with an id that no build has: muse.ai answers a visitor it does not know with "Authentication required" whatever the id, so the answer shows whether your sign-in is accepted before any script file is read.
 
 ## The CodeRabbit sign-in lasts 72 hours
@@ -101,7 +101,6 @@ MyUsage reads all three services when you open the popover and a reading is olde
 - The card is titled with your plan, for example "Free plan".
 - **Weekly** shows the share of the weekly allowance that is used and the time until it resets, for example "9% used · 3d 2h". The bar turns orange from 70 % and red from 90 %.
 - **Tokens left** appears for plans for which muse.ai names that number.
-- Tokens you bought, or got for a referral, have their own row with what is left of them, named as muse.ai names it, for example "Additional tokens". They do not reset with the week.
 
 ### Cards that could not be refreshed, and the menu
 

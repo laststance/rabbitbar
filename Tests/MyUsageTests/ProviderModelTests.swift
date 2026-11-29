@@ -345,6 +345,36 @@ private final class DiagnosticSink {
         ])
     }
 
+    // Value: protects=a single-account provider shows its button again when its card says the sign-in ended,
+    //   and hides it while the card reads; a provider with several accounts always shows it;
+    //   fails_when=an ended Muse card names Connect Muse and the button is not there; why_new=named by the
+    //   outside review of the plan (O10); seam=none; no_claim=the drawn section
+    func testAnEndedSingleAccountCardBringsTheProvidersButtonBack() async {
+        // Arrange: Muse has one account and no hint for adding more; the fake provider has several.
+        let single = ProviderText(
+            name: "Fake Single", logName: "fake_single", subtitle: "Usage", button: "Connect Fake Single",
+            invitation: "Fake Single can be shown here.", addHint: nil, signInTitle: "Sign In to Fake Single",
+            signInURL: URL(string: "https://example.invalid/sign-in")!, removeTitle: { _ in "Disconnect Fake Single" })
+        func model(_ text: ProviderText, _ snapshot: ProviderSnapshot) async -> ProviderModel {
+            let model = ProviderModel(source: ControlledSource(snapshot), text: text, openInChrome: { _ in .opened },
+                                      openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in })
+            await model.restore().value
+            return model
+        }
+        let ended = ProviderSnapshot(cards: [card("a")], problems: ["a": .signInEnded], connected: true)
+        let offline = ProviderSnapshot(cards: [card("a")], problems: ["a": .offline], connected: true)
+
+        // Act
+        let offers = [await model(single, ProviderSnapshot()).offersButton,
+                      await model(single, connected()).offersButton,
+                      await model(single, offline).offersButton,
+                      await model(single, ended).offersButton,
+                      await model(text, connected()).offersButton]
+
+        // Assert
+        XCTAssertEqual(offers, [true, false, false, true, true])
+    }
+
     // Value: protects=the section's "Retrieved" line speaks for the cards that were refreshed; a card that
     //   could not be refreshed shows its own date once; fails_when=a stale card's date is shown twice, or the
     //   section claims a retrieval no card had; why_new=seen in the drawn popover; seam=none; no_claim=the drawn text

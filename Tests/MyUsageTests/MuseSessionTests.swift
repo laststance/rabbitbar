@@ -15,6 +15,7 @@ private final class FakeMuse: @unchecked Sendable {
     private var posted: [String] = []
     private var chunkCookies: [String?] = []
     private var onPage: (@Sendable () -> Void)?
+    private var namesOversizedChunk = false
 
     /// The used share and the reset time the subscription answers with.
     var percentUsed = 9
@@ -33,6 +34,9 @@ private final class FakeMuse: @unchecked Sendable {
     func answerPosts(with reply: HTTPReply?) { lock.withLock { postReply = reply } }
     /// The site changed so that no action id is accepted, not even the one its scripts name.
     func refuseEveryAction() { lock.withLock { everyActionIsStale = true } }
+    /// The page names one more script file first. It is longer than the search accepts, and it begins with a
+    /// settings import for a module that the loader does not know, which misleads a search that reads it.
+    func nameAnOversizedChunkFirst() { lock.withLock { namesOversizedChunk = true } }
     /// Runs when the page is fetched, for a test that lets time pass during a search.
     func whenThePageIsFetched(_ work: @escaping @Sendable () -> Void) { lock.withLock { onPage = work } }
 
@@ -56,16 +60,17 @@ private final class FakeMuse: @unchecked Sendable {
             return HTTPReply(status: 200, body: Data(body.utf8))
         }
         if path == "/" {
-            let (known, work) = lock.withLock { () -> (Bool, (@Sendable () -> Void)?) in
+            let (known, work, oversized) = lock.withLock { () -> (Bool, (@Sendable () -> Void)?, Bool) in
                 pages += 1
-                return (signedIn.contains(cookie ?? ""), onPage)
+                return (signedIn.contains(cookie ?? ""), onPage, namesOversizedChunk)
             }
             work?()
             // A visitor muse.ai does not know gets its public page, with status 200 and without the app's scripts.
             guard known else {
                 return HTTPReply(status: 200, body: Data(#"<script src="/_next/static/chunks/public.js"></script>"#.utf8))
             }
-            return HTTPReply(status: 200, body: Data(#"<script src="/_next/static/chunks/app.js"></script><script src="/_next/static/chunks/loader.js"></script>"#.utf8))
+            let first = oversized ? #"<script src="/_next/static/chunks/oversized.js"></script>"# : ""
+            return HTTPReply(status: 200, body: Data((first + #"<script src="/_next/static/chunks/app.js"></script><script src="/_next/static/chunks/loader.js"></script>"#).utf8))
         }
         let valid = lock.withLock { () -> String in
             chunkCookies.append(cookie)
@@ -80,6 +85,10 @@ private final class FakeMuse: @unchecked Sendable {
             return HTTPReply(status: 200, body: Data(#"(0,d.createServerReference)("\#(valid)",d.callServer,void 0,d.findSourceMapURL,"fetchSubscriptionAction")"#.utf8))
         case "/_next/static/chunks/public.js":
             return HTTPReply(status: 200, body: Data(#"console.log("signed out")"#.utf8))
+        case "/_next/static/chunks/oversized.js":
+            // One byte more than 2 MB.
+            let decoy = #"e.A(999999).then(({preloadHatchSettingsData:e})=>e({}))"#
+            return HTTPReply(status: 200, body: Data((decoy + String(repeating: " ", count: 2 * 1024 * 1024 + 1 - decoy.utf8.count)).utf8))
         default:
             return HTTPReply(status: 404)
         }
@@ -316,6 +325,24 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(fakes.site.cookiesSentWithChunks, [nil, nil, nil])
     }
 
+    // Value: protects=a script file longer than 2 MB is left out and the search goes on with the others;
+    //   fails_when=an oversized file is read into the search, or ends it; why_new=named by the outside review
+    //   of the plan (X4); seam=none; no_claim=real downloads (the scripted transport refuses the body as the
+    //   real one does)
+    func testAScriptFileLongerThanTwoMegabytesIsLeftOutOfTheSearch() async {
+        // Arrange: the oversized file would mislead a search that read it.
+        let fakes = make()
+        fakes.site.nameAnOversizedChunkFirst()
+
+        // Act
+        let outcome = await fakes.muse.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .connected)
+        XCTAssertEqual(fakes.site.cookiesSentWithChunks.count, 4)
+        XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), firstAction)
+    }
+
     // Value: protects=a search that takes longer than a minute ends as offline; fails_when=a slow site holds
     //   a read open; why_new=new provider; seam=none; no_claim=real waiting (clock moved by the scripted site)
     func testASearchThatTakesLongerThanAMinuteEndsAsOffline() async {
@@ -440,6 +467,30 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(fakes.secrets.accounts, [])
         XCTAssertNil(fakes.defaults.data(forKey: MuseSession.readingKey))
         XCTAssertEqual(afterRefresh.events, [])
+    }
+
+    // Value: protects=Muse disconnected while a read is on its way stays disconnected, with no card and no
+    //   Keychain item; fails_when=the late answer writes the reading back; why_new=named by the outside review
+    //   of the plan (O4); seam=none; no_claim=real timing (the disconnect runs inside the scripted request)
+    func testMuseDisconnectedWhileAReadIsOnItsWayStaysDisconnected() async {
+        // Arrange
+        let hooked = HookedSiteTransport(FakeMuse().transport)
+        let secrets = CountingSecretStore()
+        let defaults = isolatedDefaults()
+        let clock = ManualClock()
+        let muse = MuseSession(defaults: defaults, secrets: secrets, cookies: ScriptedSiteCookieStore([session()]),
+                               transport: hooked, clock: { clock.now })
+        _ = await muse.connect(now: clock.now)
+        hooked.beforeAnswering { [muse] _ in _ = await muse.remove("muse") }
+
+        // Act
+        let outcome = await muse.refresh(.refresh, now: clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot, ProviderSnapshot())
+        XCTAssertEqual(outcome.events, [])
+        XCTAssertEqual(secrets.accounts, [])
+        XCTAssertNil(defaults.data(forKey: MuseSession.readingKey))
     }
 
     // MARK: The press rule
