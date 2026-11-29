@@ -1,0 +1,209 @@
+import XCTest
+@testable import MyUsage
+
+/// A transport whose replies a test scripts per request, so no test of a new provider reaches the network.
+///
+/// The handler sees every request and returns its reply or throws, which the providers report as offline.
+/// Every request is recorded, so a test can check hosts, paths, methods and headers.
+final class ScriptedSiteTransport: HTTPTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var seen: [URLRequest] = []
+    private var handler: @Sendable (URLRequest) throws -> HTTPReply
+
+    init(_ handler: @escaping @Sendable (URLRequest) throws -> HTTPReply = { _ in HTTPReply(status: 404) }) {
+        self.handler = handler
+    }
+
+    /// Every request sent so far, oldest first.
+    var requests: [URLRequest] { lock.withLock { seen } }
+
+    /// The paths of every request sent so far, such as `/api/organizations`.
+    var paths: [String] { requests.map { $0.url?.path ?? "" } }
+
+    /// Replaces the handler for the requests that follow.
+    func answer(_ handler: @escaping @Sendable (URLRequest) throws -> HTTPReply) {
+        lock.withLock { self.handler = handler }
+    }
+
+    func send(_ request: URLRequest, timeout: TimeInterval) async throws -> HTTPReply {
+        let handler = lock.withLock { () -> @Sendable (URLRequest) throws -> HTTPReply in
+            seen.append(request)
+            return self.handler
+        }
+        return try handler(request)
+    }
+}
+
+/// Stands in for Chrome's cookie store for a new provider: scripted sessions, or a scripted error.
+///
+/// It counts every call and records whether macOS could have shown its prompt, because the new providers may
+/// look in Chrome only inside a press.
+final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var answer: Result<[SiteCookieSession], ChromeStoreError>
+    private var calls: [Bool] = []
+
+    init(_ sessions: [SiteCookieSession] = []) { answer = .success(sessions) }
+
+    /// The `interactive` flag of every read so far.
+    var interactiveFlags: [Bool] { lock.withLock { calls } }
+
+    /// The number of reads of the store so far.
+    var readCount: Int { lock.withLock { calls.count } }
+
+    func hold(_ sessions: [SiteCookieSession]) { lock.withLock { answer = .success(sessions) } }
+    func fail(_ error: ChromeStoreError) { lock.withLock { answer = .failure(error) } }
+
+    func sessions(host: String, required: String?, only: Set<String>?,
+                  interactive: Bool, now: Date) throws -> [SiteCookieSession] {
+        let answer = lock.withLock { () -> Result<[SiteCookieSession], ChromeStoreError> in
+            calls.append(interactive)
+            return self.answer
+        }
+        return try answer.get()
+    }
+}
+
+/// A secret store in memory that counts its calls and can be made to fail, in place of the Keychain.
+final class CountingSecretStore: SecretStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String: Data] = [:]
+    private var counted = 0
+    private var saveError: VaultError?
+    private var loadError: VaultError?
+
+    /// The number of loads, saves and deletes so far.
+    var callCount: Int { lock.withLock { counted } }
+
+    /// The names of the items stored now.
+    var accounts: [String] { lock.withLock { items.keys.sorted() } }
+
+    /// Every stored item's bytes joined, for checks that nothing else holds a cookie value.
+    var allBytes: Data { lock.withLock { items.values.reduce(Data(), +) } }
+
+    func failSaves(with error: VaultError?) { lock.withLock { saveError = error } }
+    func failLoads(with error: VaultError?) { lock.withLock { loadError = error } }
+    func drop(_ account: String) { lock.withLock { items[account] = nil } }
+
+    func load(_ account: String) throws -> Data? {
+        try lock.withLock {
+            counted += 1
+            if let loadError { throw loadError }
+            return items[account]
+        }
+    }
+
+    func save(_ data: Data, account: String, label: String) throws {
+        try lock.withLock {
+            counted += 1
+            if let saveError { throw saveError }
+            items[account] = data
+        }
+    }
+
+    func delete(_ account: String) throws {
+        lock.withLock {
+            counted += 1
+            items[account] = nil
+        }
+    }
+}
+
+/// A clock a test moves by hand.
+final class ManualClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ start: Date = Date(timeIntervalSince1970: 1_796_000_000)) { current = start }
+
+    var now: Date { lock.withLock { current } }
+    func advance(_ seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+}
+
+/// A provider source whose press and refresh a test completes by hand.
+///
+/// ``ProviderModel`` calls ``connect(now:)`` and ``refresh(_:now:)``; each call waits until the test calls
+/// ``finishRefresh(_:)`` or ``finishConnect(_:)``. It records the order of the calls, so a test can check that a
+/// press is never joined to a running refresh.
+final class ControlledSource: QuotaSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: ProviderSnapshot
+    private var refreshWaiters: [CheckedContinuation<ProviderOutcome, Never>] = []
+    private var connectWaiters: [CheckedContinuation<ProviderOutcome, Never>] = []
+    private var log: [String] = []
+
+    init(_ stored: ProviderSnapshot = ProviderSnapshot()) { self.stored = stored }
+
+    /// Every call so far, in order: `refresh:<trigger>`, `connect`, `remove:<id>`, `snapshot`.
+    var calls: [String] { lock.withLock { log } }
+    var pendingRefreshes: Int { lock.withLock { refreshWaiters.count } }
+    var pendingConnects: Int { lock.withLock { connectWaiters.count } }
+
+    func snapshot() async -> ProviderSnapshot {
+        lock.withLock {
+            log.append("snapshot")
+            return stored
+        }
+    }
+
+    func connect(now: Date) async -> ProviderOutcome {
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                log.append("connect")
+                connectWaiters.append(continuation)
+            }
+        }
+    }
+
+    func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome {
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                log.append("refresh:\(trigger.rawValue)")
+                refreshWaiters.append(continuation)
+            }
+        }
+    }
+
+    func remove(_ id: String) async -> ProviderSnapshot {
+        lock.withLock {
+            log.append("remove:\(id)")
+            stored.cards.removeAll { $0.id == id }
+            stored.problems[id] = nil
+            stored.connected = !stored.cards.isEmpty
+            return stored
+        }
+    }
+
+    /// Completes the oldest waiting refresh with this outcome.
+    func finishRefresh(_ outcome: ProviderOutcome) {
+        let waiter = lock.withLock { () -> CheckedContinuation<ProviderOutcome, Never> in
+            stored = outcome.snapshot
+            return refreshWaiters.removeFirst()
+        }
+        waiter.resume(returning: outcome)
+    }
+
+    /// Completes the oldest waiting press with this outcome.
+    func finishConnect(_ outcome: ProviderOutcome) {
+        let waiter = lock.withLock { () -> CheckedContinuation<ProviderOutcome, Never> in
+            stored = outcome.snapshot
+            return connectWaiters.removeFirst()
+        }
+        waiter.resume(returning: outcome)
+    }
+}
+
+extension XCTestCase {
+    /// Loads one synthetic text fixture, such as a script chunk or a flight response, from `Fixtures/`.
+    func fixtureText(_ name: String, extension fileExtension: String = "txt") throws -> String {
+        let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: fileExtension, subdirectory: "Fixtures"),
+                                "Missing fixture \(name).\(fileExtension)")
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
+    /// Waits until a condition holds, yielding the main actor so that started tasks get to run.
+    @MainActor func settle(_ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        for _ in 0..<2_000 where !condition() { await Task.yield() }
+        XCTAssertTrue(condition(), "The condition did not hold in time.", file: file, line: line)
+    }
+}

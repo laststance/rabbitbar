@@ -1,0 +1,488 @@
+import AppKit
+import Combine
+
+// MARK: - What a provider reports
+
+/// What one provider has on record: its cards in the order shown, and the problem of each card that has one.
+struct ProviderSnapshot: Equatable, Sendable {
+    var cards: [QuotaCard] = []
+    /// By card id. A card without an entry was read without trouble.
+    var problems: [String: QuotaProblem] = [:]
+    /// Whether the provider holds a stored sign-in, so that reads without a press may run.
+    var connected = false
+}
+
+/// How a press of a provider's button ended. ``ProviderModel`` turns it into the section's notice.
+enum ConnectResult: Equatable, Sendable {
+    /// Claude Console: accounts were added. `overLimit` were left out by the account limit, `unchecked` sign-ins
+    /// could not be asked.
+    case added(count: Int, overLimit: Int, unchecked: Int)
+    /// Claude Console: nothing was added because the account limit is reached.
+    case overLimit(count: Int)
+    /// Claude Console: no new account, and existing accounts got a fresh sign-in.
+    case renewed(count: Int, unchecked: Int)
+    /// Muse: a sign-in was stored and read.
+    case connected
+    /// Nothing was stored, and a request ended in this problem.
+    case problem(QuotaProblem)
+    /// Chrome holds a sign-in, and the service rejected every one.
+    case signInEnded
+    /// Claude Console: the sign-in works and can read no organization's billing.
+    case noReadableOrganization
+    /// Chrome holds no sign-in for the provider.
+    case noSignIn
+    /// macOS did not release the Chrome Safe Storage key.
+    case permissionNeeded
+    /// macOS refused the read of Chrome's data folder.
+    case chromeDataBlocked
+    /// Chrome's store or the Keychain failed in another way.
+    case unexpected(code: String)
+}
+
+/// One finished read of one account, reduced to what the log line says about it.
+struct ProviderEvent: Equatable, Sendable {
+    /// The account's position in the section, counted from 1; `nil` for a provider with one account and for a
+    /// press that settled no account.
+    var account: Int?
+    var code: ReadLogCode
+    /// `rule=…`, `status=…` or `error=…`.
+    var detail: String?
+}
+
+/// What a press or a refresh returns: the state to show and the events to log.
+struct ProviderOutcome: Sendable {
+    var snapshot: ProviderSnapshot
+    var events: [ProviderEvent] = []
+    /// Set by a press only.
+    var result: ConnectResult?
+}
+
+/// What ``ProviderModel`` needs from the owner of a provider's sign-ins.
+///
+/// ``ClaudeConsoleAccounts`` and ``MuseSession`` implement it. The four calls hide where a sign-in comes from,
+/// where it is kept, which requests are sent and how their answers are judged; the model sees cards and
+/// problems only, never a cookie.
+protocol QuotaSource: Sendable {
+    /// The stored cards and problems, without a request and without looking in Chrome.
+    func snapshot() async -> ProviderSnapshot
+    /// The press of the provider's button: the only call that reads Chrome's cookie store.
+    func connect(now: Date) async -> ProviderOutcome
+    /// Reads every stored account again with its stored sign-in.
+    func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome
+    /// Forgets one account: its sign-in and its card.
+    func remove(_ id: String) async -> ProviderSnapshot
+}
+
+/// The words and the address of one provider's section.
+struct ProviderText: Sendable {
+    /// The section's title, such as `Claude Console`.
+    let name: String
+    /// The provider's value in the log line's `provider=` field.
+    let logName: String
+    /// What the rows are about, shown beside the title.
+    let subtitle: String
+    /// The title of the button that reads the sign-in from Chrome.
+    let button: String
+    /// The sentence shown while the provider is not connected.
+    let invitation: String
+    /// The line under the button while more than one account is possible; `nil` for a single account.
+    let addHint: String?
+    /// The title of the button that opens the provider's sign-in page in Chrome.
+    let signInTitle: String
+    let signInURL: URL
+    /// The menu item that forgets a card, such as `Remove <title>`.
+    let removeTitle: @Sendable (QuotaCard) -> String
+}
+
+/// Limits every provider with several accounts keeps.
+enum ProviderLimits {
+    /// The most accounts one provider stores. A press that finds more leaves the rest out and says so.
+    static let accounts = 8
+}
+
+/// The button a section offers besides the provider's own, after a press that could not read a sign-in.
+enum ProviderOffer: Equatable {
+    /// Open the provider's sign-in page in Google Chrome.
+    case signIn
+    /// Open the Files & Folders pane of System Settings.
+    case openSystemSettings
+}
+
+// MARK: - One provider's model
+
+/// Publishes one provider's cards and decides when it reads. Used for Claude Console and for Muse.
+///
+/// It exists so that the rules both providers share sit in one place: a read without a press runs only while the
+/// provider is connected, one read runs at a time, a press is never swallowed by a running refresh, and every
+/// read writes its log lines. `AppDelegate` creates one per provider and hands them to ``ProviderHub``;
+/// ``ProviderSection`` draws it.
+@MainActor final class ProviderModel: ObservableObject, Identifiable {
+    /// How old the last read may be before opening the popover starts a new one.
+    static let freshness: TimeInterval = 60
+
+    nonisolated let id: String
+    let text: ProviderText
+
+    @Published private(set) var cards: [QuotaCard] = []
+    @Published private(set) var problems: [String: QuotaProblem] = [:]
+    @Published private(set) var connected = false
+    @Published private(set) var busy = false
+    /// True while the read that the provider's button started is running.
+    @Published private(set) var pressing = false
+    /// What the last press came to, or what the owner just tried. It lasts until the next visit.
+    @Published private(set) var notice = ""
+    @Published private(set) var offer: ProviderOffer?
+    /// The moment countdowns are computed against: set when the popover opens and after each read.
+    @Published private(set) var clock: Date
+
+    /// Set by ``ProviderHub``. Called when a press has finished, because the macOS prompt takes focus and
+    /// closes the transient popover.
+    var onShowRequested: (() -> Void)?
+
+    private let source: QuotaSource
+    private let now: () -> Date
+    private let openInChrome: (URL) async -> ChromeOpening
+    private let openSettings: (URL) -> Bool
+    private let version: String
+    private let recordDiagnostic: (UsageReadDiagnostic) -> Void
+
+    private var task: Task<Void, Never>?
+    private var press: Task<Void, Never>?
+    private var lastReadEnded: Date?
+    /// True only while `onShowRequested` runs: the popover it reopens keeps the notice of the press.
+    private var reopening = false
+
+    /// - Parameters:
+    ///   - source: The owner of the provider's sign-ins.
+    ///   - text: The section's words.
+    ///   - now: The clock; tests pin it.
+    ///   - openInChrome: Opens a URL in Google Chrome and reports how that went.
+    ///   - openSettings: Opens a pane of System Settings and says whether macOS took the request.
+    ///   - version: The app version for the log line.
+    ///   - recordDiagnostic: Receives one diagnostic per logged event.
+    init(source: QuotaSource, text: ProviderText,
+         now: @escaping () -> Date = Date.init,
+         openInChrome: @escaping (URL) async -> ChromeOpening = UsageModel.openInChrome,
+         openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+         version: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
+         recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { $0.log() }) {
+        self.id = text.logName
+        self.source = source
+        self.text = text
+        self.now = now
+        self.openInChrome = openInChrome
+        self.openSettings = openSettings
+        self.version = version
+        self.recordDiagnostic = recordDiagnostic
+        clock = now()
+    }
+
+    /// The cards' oldest retrieval time, shown at the end of the section.
+    var retrieved: Date? { cards.map(\.retrieved).min() }
+
+    // MARK: Reads
+
+    /// Shows what the provider has on record, without a request. Called once at launch by ``ProviderHub``.
+    @discardableResult func restore() -> Task<Void, Never> {
+        Task { [weak self, source] in
+            let snapshot = await source.snapshot()
+            self?.show(snapshot)
+        }
+    }
+
+    /// The provider's button: reads the sign-in from Chrome, the only read that may show the Keychain prompt.
+    ///
+    /// A refresh that is still running cannot do what the press asks for, so the press waits for it to end and
+    /// then runs; it never joins it. When the press has finished, the popover is asked back on screen.
+    ///
+    /// - Returns: The press. Await it to observe when its result was applied.
+    @discardableResult func connect() -> Task<Void, Never> {
+        if let press { return press }
+        let running = task
+        let started = Task { [weak self, source] in
+            await running?.value
+            guard let self else { return }
+            self.pressing = true
+            self.busy = true
+            let begun = DispatchTime.now().uptimeNanoseconds
+            let outcome = await source.connect(now: self.now())
+            self.show(outcome.snapshot)
+            self.log(outcome.events, trigger: .signIn, since: begun)
+            self.settle(outcome.result)
+            self.lastReadEnded = self.now()
+            self.pressing = false
+            self.busy = false
+            self.press = nil
+            // The macOS prompt closed the popover; show the result without another click.
+            self.reopening = true
+            self.onShowRequested?()
+            self.reopening = false
+        }
+        press = started
+        return started
+    }
+
+    /// Refresh, pressed by the owner.
+    @discardableResult func refresh() -> Task<Void, Never>? { read(.refresh) }
+
+    /// One read by the schedule, at launch or after the Mac woke.
+    @discardableResult func scheduledRead() -> Task<Void, Never>? { read(.scheduled) }
+
+    /// Starts a visit: the notice of the last visit goes, and a reading older than a minute is read again.
+    func willOpen() {
+        clock = now()
+        // The popover that comes back after a press shows what that press came to.
+        guard !reopening else { return }
+        notice = ""
+        if let lastReadEnded, now().timeIntervalSince(lastReadEnded) < Self.freshness { return }
+        read(.popover)
+    }
+
+    /// One catch-up read after the Mac wakes, when the last read is older than `interval`.
+    @discardableResult func didWake(interval: TimeInterval) -> Task<Void, Never>? {
+        if let lastReadEnded, now().timeIntervalSince(lastReadEnded) < interval { return nil }
+        return read(.scheduled)
+    }
+
+    /// Reads every stored account with its stored sign-in, or joins the read that is running.
+    ///
+    /// - Returns: The read, or `nil` when the provider is not connected: without a stored sign-in nothing may
+    ///   be read before the owner presses the provider's button.
+    @discardableResult private func read(_ trigger: ReadTrigger) -> Task<Void, Never>? {
+        guard connected else { return nil }
+        // One read at a time: a press reads everything a refresh would, so a refresh joins it.
+        if let press { return press }
+        if let task { return task }
+        busy = true
+        let started = Task { [weak self, source] in
+            guard let self else { return }
+            let begun = DispatchTime.now().uptimeNanoseconds
+            let outcome = await source.refresh(trigger, now: self.now())
+            self.show(outcome.snapshot)
+            self.log(outcome.events, trigger: trigger, since: begun)
+            self.lastReadEnded = self.now()
+            self.task = nil
+            // A press that waited for this read keeps the section busy.
+            if self.press == nil { self.busy = false }
+        }
+        task = started
+        return started
+    }
+
+    // MARK: Accounts
+
+    /// Forgets one card and its sign-in. Called by the menu's Remove and Disconnect items.
+    @discardableResult func remove(_ id: String) -> Task<Void, Never> {
+        Task { [weak self, source] in
+            let snapshot = await source.remove(id)
+            guard let self else { return }
+            self.show(snapshot)
+            self.notice = ""
+            self.offer = nil
+        }
+    }
+
+    /// Opens the provider's sign-in page in Google Chrome. Called by the section's Sign In button.
+    @discardableResult func signIn() -> Task<Void, Never> {
+        Task { [weak self] in
+            guard let self else { return }
+            switch await self.openInChrome(self.text.signInURL) {
+            case .opened: break
+            case .notInstalled: self.notice = "Google Chrome isn’t installed."
+            case .failed: self.notice = "Couldn’t open Google Chrome."
+            }
+        }
+    }
+
+    /// Opens the Files & Folders pane of System Settings. Called by the section's Open System Settings button.
+    func openChromeDataSettings() {
+        if !openSettings(UsageModel.filesAndFoldersSettingsURL) { notice = "Couldn’t open System Settings." }
+    }
+
+    // MARK: Presentation
+
+    private func show(_ snapshot: ProviderSnapshot) {
+        cards = snapshot.cards
+        problems = snapshot.problems
+        connected = snapshot.connected
+        clock = now()
+    }
+
+    /// Turns the result of a press into the section's notice and the button it offers.
+    private func settle(_ result: ConnectResult?) {
+        guard let result else { return }
+        offer = nil
+        switch result {
+        case .added(let count, let overLimit, let unchecked):
+            notice = (count == 1 ? "Added 1 account." : "Added \(count) accounts.")
+                + (overLimit > 0 ? " \(overLimit) more were not added: the limit is \(ProviderLimits.accounts) accounts." : "")
+                + Self.uncheckedText(unchecked)
+        case .overLimit:
+            notice = "No account was added: the limit is \(ProviderLimits.accounts) accounts. Remove one, then press \(text.button)."
+        case .renewed(let count, let unchecked):
+            notice = "No new account was found. The sign-in of \(count) account\(count == 1 ? "" : "s") was renewed."
+                + Self.uncheckedText(unchecked)
+        case .connected:
+            notice = ""
+        case .problem(let problem):
+            notice = Self.caption(for: problem, provider: text.name, button: text.button)
+        case .signInEnded:
+            notice = "The \(text.name) sign-in in Chrome has ended. Sign in again in Chrome, then press \(text.button)."
+            offer = .signIn
+        case .noReadableOrganization:
+            notice = "This sign-in has no Claude Console organization whose billing it can read. Create one at platform.claude.com, or sign in to the account that has one."
+        case .noSignIn:
+            notice = "No \(text.name) sign-in was found in Chrome."
+            offer = .signIn
+        case .permissionNeeded:
+            notice = "MyUsage needs your permission to read the \(text.name) sign-in from Chrome. Press \(text.button) and choose Always Allow."
+        case .chromeDataBlocked:
+            notice = "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage."
+            offer = .openSystemSettings
+        case .unexpected:
+            notice = Self.caption(for: .unexpected(code: ""), provider: text.name, button: text.button)
+        }
+    }
+
+    private static func uncheckedText(_ count: Int) -> String {
+        count > 0 ? " \(count) sign-in\(count == 1 ? "" : "s") could not be checked." : ""
+    }
+
+    /// The one sentence under a card that could not be refreshed, saying what to do next.
+    ///
+    /// - Parameters:
+    ///   - problem: Why the card could not be refreshed.
+    ///   - provider: The provider's name, such as `Muse`.
+    ///   - button: The title of the provider's button.
+    static func caption(for problem: QuotaProblem, provider: String, button: String) -> String {
+        switch problem {
+        case .signInEnded:
+            return "Sign-in ended. Sign in in Chrome, then press \(button)."
+        case .accessDenied:
+            return "This sign-in cannot read billing. Ask the organization’s owner for billing access, or remove this account."
+        case .formatChanged(let rule):
+            return "\(provider) changed its data. MyUsage needs an update. Rule: \(rule)"
+        case .unavailable, .offline:
+            return "Couldn’t refresh. Showing the last reading."
+        case .unexpected:
+            return "Unexpected error. The log has the details. Press Refresh to try again."
+        }
+    }
+
+    /// Writes one log line per event of a read. Every field is a code or a number.
+    private func log(_ events: [ProviderEvent], trigger: ReadTrigger, since begun: UInt64) {
+        let elapsed = (DispatchTime.now().uptimeNanoseconds - begun) / 1_000_000
+        let requestID = UUID()
+        for event in events {
+            recordDiagnostic(UsageReadDiagnostic(trigger: trigger, outcome: event.code, detail: event.detail,
+                                                 durationMilliseconds: elapsed, requestID: requestID, version: version,
+                                                 provider: text.logName, account: event.account))
+        }
+    }
+}
+
+// MARK: - All new providers together
+
+/// Owns the models of the providers other than CodeRabbit and reads them on a schedule.
+///
+/// `AppDelegate` creates it beside ``UsageModel`` and calls it at the same moments: once at launch, when the
+/// popover opens, and when the owner presses Refresh. It keeps its own 30-minute schedule and its own wake rule,
+/// so ``UsageModel`` stays as it is.
+@MainActor final class ProviderHub: ObservableObject {
+    /// How often the background schedule reads, and how old the last read may be before a wake triggers one.
+    static let refreshInterval: TimeInterval = 30 * 60
+    /// The room the popover leaves between itself and the edges of the screen.
+    static let screenMargin: CGFloat = 120
+    /// The height of the popover's header and footer, which do not scroll.
+    static let chromeHeight: CGFloat = 100
+    /// The sections never get less room than this, however small the screen.
+    static let smallestSectionsHeight: CGFloat = 240
+
+    let models: [ProviderModel]
+    /// The visible height of the main screen, set by `AppDelegate` each time the popover opens.
+    @Published var visibleHeight: CGFloat?
+
+    /// Set by `AppDelegate`: shows the popover again after a press.
+    var onShowRequested: (() -> Void)? {
+        didSet { models.forEach { $0.onShowRequested = onShowRequested } }
+    }
+
+    private var scheduler: NSBackgroundActivityScheduler?
+    private var wakeObserver: NSObjectProtocol?
+    private var relays: [AnyCancellable] = []
+
+    /// - Parameter models: One model per provider, in the order their sections are drawn.
+    init(models: [ProviderModel] = []) {
+        self.models = models
+        // The footer shows whether any provider is busy or may read, so their changes are passed on.
+        relays = models.map { model in
+            model.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        }
+    }
+
+    /// Whether any provider is reading.
+    var busy: Bool { models.contains { $0.busy } }
+
+    /// Whether any provider holds a stored sign-in, so that Refresh has something to read.
+    var mayRefresh: Bool { models.contains { $0.connected } }
+
+    /// The most the sections may take, so that the whole popover stays on screen; `nil` before the first open.
+    var sectionsCap: CGFloat? {
+        visibleHeight.map { Self.sectionsCap(forVisibleHeight: $0) }
+    }
+
+    /// The room for the sections on a screen of the given visible height.
+    ///
+    /// The popover keeps ``screenMargin`` free, and its header and footer take ``chromeHeight`` of what is left.
+    static func sectionsCap(forVisibleHeight height: CGFloat) -> CGFloat {
+        max(smallestSectionsHeight, height - screenMargin - chromeHeight)
+    }
+
+    /// Shows the stored cards, starts the schedule and the wake observer, and reads once. Called once at launch.
+    func activate() {
+        guard !models.isEmpty else { return }
+        let background = NSBackgroundActivityScheduler(identifier: "io.laststance.RabbitBar.providers")
+        background.repeats = true
+        background.interval = Self.refreshInterval
+        background.tolerance = 5 * 60
+        background.qualityOfService = .utility
+        background.schedule { [weak self] completion in
+            // The completion handler runs on every path, or macOS stops scheduling the activity.
+            Task { @MainActor in
+                for task in self?.scheduledRead() ?? [] { await task.value }
+                completion(.finished)
+            }
+        }
+        scheduler = background
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.didWake() }
+        }
+        Task { [weak self] in
+            // The stored cards come first, so a provider knows whether it is connected before it reads.
+            for model in self?.models ?? [] { await model.restore().value }
+            self?.scheduledRead()
+        }
+    }
+
+    /// One background read of every connected provider.
+    @discardableResult func scheduledRead() -> [Task<Void, Never>] {
+        models.compactMap { $0.scheduledRead() }
+    }
+
+    /// The popover opens: every provider starts its visit.
+    func willOpen() {
+        models.forEach { $0.willOpen() }
+    }
+
+    /// Refresh, pressed by the owner: every connected provider reads.
+    @discardableResult func refresh() -> [Task<Void, Never>] {
+        models.compactMap { $0.refresh() }
+    }
+
+    /// The Mac woke: every provider whose last read is older than the schedule's interval reads once.
+    func didWake() {
+        models.forEach { $0.didWake(interval: Self.refreshInterval) }
+    }
+}

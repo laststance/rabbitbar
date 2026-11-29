@@ -6,6 +6,7 @@ import SwiftUI
     private var item: NSStatusItem!
     private let popover = NSPopover()
     private lazy var model = AppDelegate.makeModel()
+    private lazy var hub = AppDelegate.makeHub()
     private var terminationSignal: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -21,7 +22,7 @@ import SwiftUI
         button.setAccessibilityLabel("MyUsage")
         button.action = #selector(togglePopover)
         button.target = self
-        let content = NSHostingController(rootView: PopoverView(model: model))
+        let content = NSHostingController(rootView: PopoverView(model: model, hub: hub))
         content.sizingOptions = [.preferredContentSize]
         popover.contentViewController = content
         popover.behavior = .transient
@@ -30,8 +31,10 @@ import SwiftUI
         // The macOS Keychain prompt takes focus and closes the transient popover. The model asks for it back
         // when the read that Use Chrome Sign-In started has finished.
         model.onShowRequested = { [weak self] in self?.showPopover() }
+        hub.onShowRequested = { [weak self] in self?.showPopover() }
         quitOnTerminationSignal()
         model.activate()
+        hub.activate()
 
         // Only an explicit interactive launch brings the popover forward. Login launches remain quiet.
         if ProcessInfo.processInfo.arguments.contains("--show") { showPopover() }
@@ -70,6 +73,14 @@ import SwiftUI
         }
     }
 
+    /// Builds the further providers for the stores this process may use.
+    ///
+    /// The same rule as for CodeRabbit decides: only the installed bundle gets Chrome's cookie store and the
+    /// login keychain. Any other run gets a store that holds no sign-in and keeps secrets in memory.
+    private static func makeHub() -> ProviderHub {
+        ProviderHub(models: [])
+    }
+
     /// Quits the normal way on SIGTERM, which the installer sends before it replaces the app.
     ///
     /// Without a handler the process ends at once and `applicationWillTerminate` never runs, so the rate last seen
@@ -95,7 +106,10 @@ import SwiftUI
 
     private func showPopover() {
         guard let button = item?.button, !popover.isShown else { return }
+        // The sections scroll once the popover would not fit on the screen it opens on.
+        hub.visibleHeight = (button.window?.screen ?? NSScreen.main)?.visibleFrame.height
         model.willOpen()
+        hub.willOpen()
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()

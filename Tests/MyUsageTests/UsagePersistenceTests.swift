@@ -841,7 +841,7 @@ private struct UnregisteredLoginItem: LoginItemService {
         XCTAssertEqual(events.map(\.detail), [nil, nil, "status=503"])
         XCTAssertTrue(events.allSatisfy { $0.durationMilliseconds >= 15 })
         XCTAssertEqual(Set(events.map(\.requestID)).count, 3)
-        let pattern = #"^trigger=refresh outcome=[a-z_]+( status=503)? duration_ms=\d+ request_id=[0-9A-F-]{36} version=1\.2\.0$"#
+        let pattern = #"^provider=coderabbit trigger=refresh outcome=[a-z_]+( status=503)? duration_ms=\d+ request_id=[0-9A-F-]{36} version=1\.2\.0$"#
         for event in events {
             XCTAssertNotNil(event.line.range(of: pattern, options: .regularExpression), event.line)
         }

@@ -1,0 +1,291 @@
+import Foundation
+import LocalAuthentication
+import Security
+import SweetCookieKit
+
+// MARK: - A stored sign-in
+
+/// One cookie of a stored sign-in. Its value is a credential.
+///
+/// It describes itself as `<redacted>`, so a value that slips into a log call or a string never shows.
+struct SiteCookie: Equatable, Codable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    let name: String
+    let value: String
+    /// When the browser would drop the cookie; `nil` for a cookie without an expiry.
+    let expires: Date?
+
+    var description: String { "SiteCookie(<redacted>)" }
+    var debugDescription: String { description }
+}
+
+/// The cookies one Chrome profile would send to one host: the sign-in of a provider other than CodeRabbit.
+///
+/// ``SiteCookieStore`` produces it inside a press of the provider's button. The provider keeps it in the
+/// Keychain through ``SecretStore`` and nowhere else: it never enters preferences, a log or an error.
+struct SiteCookieSession: Equatable, Codable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    let cookies: [SiteCookie]
+
+    var description: String { "SiteCookieSession(<redacted>)" }
+    var debugDescription: String { description }
+
+    /// The `Cookie` header for a request sent at `now`, built from the cookies that have not expired.
+    ///
+    /// - Parameters:
+    ///   - now: The moment the request is sent.
+    ///   - required: A cookie the request is useless without. When it has expired the result is `nil`.
+    /// - Returns: `name=value; name2=value2`, or `nil` when nothing usable is left, which callers treat as
+    ///   signed out.
+    func header(now: Date, requiring required: String? = nil) -> String? {
+        let live = cookies.filter { cookie in cookie.expires.map { $0 > now } ?? true }
+        if let required, !live.contains(where: { $0.name == required }) { return nil }
+        guard !live.isEmpty else { return nil }
+        return live.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+}
+
+// MARK: - Chrome's cookies for a site
+
+/// Chrome's cookie store for a site other than CodeRabbit. Tests replace it with a scripted store.
+///
+/// CodeRabbit keeps its own reader, ``ChromeSessionStore``, which predates this one and is the provider that was
+/// verified live. Both exist until the new providers have been checked with a real sign-in; then CodeRabbit moves
+/// here.
+protocol SiteCookieStore: Sendable {
+    /// Returns one session per Chrome profile that holds cookies for `host`.
+    ///
+    /// - Parameters:
+    ///   - host: The host the requests go to, such as `platform.claude.com`.
+    ///   - required: A cookie a profile must hold to count; `nil` takes any profile with a cookie for the host.
+    ///   - only: The cookies to keep; `nil` keeps every cookie a request to `host` would carry.
+    ///   - interactive: Whether macOS may show its Keychain prompt. Only a press of the provider's button
+    ///     passes `true`.
+    ///   - now: The moment expiry is judged against.
+    /// - Throws: ``ChromeStoreError``.
+    func sessions(host: String, required: String?, only: Set<String>?,
+                  interactive: Bool, now: Date) throws -> [SiteCookieSession]
+}
+
+/// Stands in for Chrome outside the installed bundle: it holds no sign-in and reads nothing.
+struct EmptySiteCookieStore: SiteCookieStore {
+    func sessions(host: String, required: String?, only: Set<String>?,
+                  interactive: Bool, now: Date) throws -> [SiteCookieSession] { [] }
+}
+
+/// Reads a site's cookies from every Chrome profile through SweetCookieKit.
+///
+/// It reuses what ``ChromeCookieStore`` already settled for CodeRabbit: how profiles are found, how a data folder
+/// that macOS keeps from the app is told apart from a Chrome without profiles, how the Chrome Safe Storage key
+/// is asked for, and the cleanup of copies an interrupted read left behind. Failures are reduced to
+/// ``ChromeStoreError`` for the same reason as there: the library's own messages carry profile paths.
+struct ChromeSiteCookieStore: SiteCookieStore {
+    /// Profile discovery, the blocked-folder check and the key request, shared with the CodeRabbit reader.
+    var chrome = ChromeCookieStore()
+    /// Removes copies of Chrome's cookie database that an interrupted read left behind. Tests pass their own,
+    /// so that no test touches the temporary directory.
+    var removeLeftoverCopies: @Sendable () -> Void = { ChromeCookieStore().removeLeftoverCopies() }
+    /// Reads one profile's records for the given domains, never prompting. Tests pass their own, so that no
+    /// test reaches Chrome.
+    var records: @Sendable (BrowserCookieStore, [String], Date) throws -> [BrowserCookieRecord] = { store, domains, now in
+        let query = BrowserCookieQuery(domains: domains, domainMatch: .exact, includeExpired: false, referenceDate: now)
+        // The key was granted just before, or must already be readable: the library never gets to prompt.
+        return try BrowserCookieKeychainAccessGate.withUserInteractionDisallowed {
+            try BrowserCookieClient().records(matching: query, in: store)
+        }
+    }
+
+    func sessions(host: String, required: String?, only: Set<String>?,
+                  interactive: Bool, now: Date) throws -> [SiteCookieSession] {
+        let stores = chrome.discover()
+        // An empty result is checked first: a folder macOS keeps from the app must not read as "no sign-in".
+        if stores.isEmpty {
+            switch chrome.access() {
+            case .open: return []
+            case .blocked: throw ChromeStoreError.dataBlocked
+            case .failed: throw ChromeStoreError.unreadable(code: ChromeCookieStore.folderUnreadableCode)
+            }
+        }
+        removeLeftoverCopies()
+        // Ask for the key before looking for rows, so the prompt appears on this press.
+        if interactive { try chrome.requestKey() }
+        let domains = Self.domains(for: host)
+        var order: [String] = []
+        var byProfile: [String: [BrowserCookieRecord]] = [:]
+        var unreadable = false
+        for store in stores {
+            do {
+                let found = try records(store, domains, now)
+                // One profile can have more than one cookie database; its records are judged together.
+                let profile = "\(store.browser.rawValue)|\(store.profile.id)"
+                if byProfile[profile] == nil { order.append(profile) }
+                byProfile[profile, default: []] += found
+            } catch BrowserCookieError.accessDenied {
+                throw ChromeStoreError.permissionNeeded
+            } catch BrowserCookieError.notFound {
+                continue
+            } catch {
+                // One unreadable profile must not hide a usable sign-in in another.
+                unreadable = true
+            }
+        }
+        var sessions: [SiteCookieSession] = []
+        for profile in order {
+            guard let session = Self.session(for: host, required: required, only: only,
+                                             records: byProfile[profile] ?? [], now: now),
+                  !sessions.contains(session) else { continue }
+            sessions.append(session)
+        }
+        if sessions.isEmpty, unreadable { throw ChromeStoreError.unreadable(code: "chrome:load_failed") }
+        return sessions
+    }
+
+    /// The host and its parent domains, the names a cookie for that host can be stored under.
+    ///
+    /// `platform.claude.com` gives `platform.claude.com` and `claude.com`; a name with two labels gives itself.
+    static func domains(for host: String) -> [String] {
+        let labels = host.lowercased().split(separator: ".").map(String.init)
+        guard labels.count > 2 else { return [host.lowercased()] }
+        // Stop before the last label alone: a cookie is never set for a bare top-level domain.
+        return (0...(labels.count - 2)).map { labels[$0...].joined(separator: ".") }
+    }
+
+    /// Picks, from one profile's records, the cookies a request to `https://<host>/` would carry.
+    ///
+    /// A record counts when it is set for exactly this host, or for this host or a parent of it as a domain
+    /// cookie; when its path is `/`; and when it has a value and has not expired. Of two records with one name
+    /// the one set for the host itself wins, then the one that lasts longer.
+    ///
+    /// - Parameters:
+    ///   - host: The host the requests go to.
+    ///   - required: A cookie the profile must hold; without it the profile gives no session.
+    ///   - only: The cookies to keep, or `nil` for all of them.
+    ///   - records: The records of one Chrome profile.
+    ///   - now: The moment expiry is judged against.
+    /// - Returns: The session, with its cookies in name order, or `nil` when the profile holds nothing usable.
+    static func session(for host: String, required: String?, only: Set<String>?,
+                        records: [BrowserCookieRecord], now: Date) -> SiteCookieSession? {
+        let host = host.lowercased()
+        var chosen: [String: BrowserCookieRecord] = [:]
+        for record in records {
+            guard !record.value.isEmpty, record.path.isEmpty || record.path == "/" else { continue }
+            if let expires = record.expires, expires <= now { continue }
+            let domain = record.domain.lowercased()
+            let applies = record.scope == .hostOnly
+                ? domain == host
+                : domain == host || host.hasSuffix("." + domain)
+            guard applies else { continue }
+            if let only, !only.contains(record.name) { continue }
+            if let existing = chosen[record.name] {
+                let existingIsHost = existing.domain.lowercased() == host
+                let recordIsHost = domain == host
+                // The cookie of the host itself is the more specific one.
+                if existingIsHost, !recordIsHost { continue }
+                if existingIsHost == recordIsHost,
+                   (existing.expires ?? .distantFuture) >= (record.expires ?? .distantFuture) { continue }
+            }
+            chosen[record.name] = record
+        }
+        if let required, chosen[required] == nil { return nil }
+        guard !chosen.isEmpty else { return nil }
+        let cookies = chosen.keys.sorted().compactMap { name in
+            chosen[name].map { SiteCookie(name: name, value: $0.value, expires: $0.expires) }
+        }
+        return SiteCookieSession(cookies: cookies)
+    }
+}
+
+// MARK: - Where sign-ins are kept
+
+/// The place the new providers keep their sign-ins: named items that hold opaque data.
+///
+/// The installed app uses the login keychain through ``KeychainSecretStore``; every other run and every test
+/// uses ``MemorySecretStore``. CodeRabbit keeps its own ``SessionVault`` for now, for the reason given at
+/// ``SiteCookieStore``.
+protocol SecretStore: Sendable {
+    /// - Returns: The item's data, or `nil` when there is no such item.
+    /// - Throws: ``VaultError/locked`` when macOS would have to ask, ``VaultError/failed(code:)`` otherwise.
+    func load(_ account: String) throws -> Data?
+    /// Stores the data under `account`, replacing an item of that name.
+    func save(_ data: Data, account: String, label: String) throws
+    func delete(_ account: String) throws
+}
+
+/// Keeps items in memory. Used by runs outside the installed bundle and by tests.
+final class MemorySecretStore: SecretStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String: Data] = [:]
+
+    func load(_ account: String) throws -> Data? { lock.withLock { items[account] } }
+    func save(_ data: Data, account: String, label: String) throws { lock.withLock { items[account] = data } }
+    func delete(_ account: String) throws { lock.withLock { items[account] = nil } }
+}
+
+/// Generic-password items in the login keychain, service `io.laststance.RabbitBar`, one per stored sign-in.
+///
+/// It follows ``CodeRabbitSession``'s own Keychain item: reads never prompt and report ``VaultError/locked``
+/// instead, and a save deletes and then adds, so the item always belongs to the build that wrote it. That
+/// matters after an ad hoc build, whose items the next build may not read. A sign-in is saved only inside a
+/// press, after it was seen to work, so a failed add loses nothing that still worked.
+struct KeychainSecretStore: SecretStore {
+    private func item(_ account: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: CodeRabbitSession.installedBundleIdentifier,
+         kSecAttrAccount as String: account]
+    }
+
+    func load(_ account: String) throws -> Data? {
+        var query = item(account)
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecReturnData as String] = true
+        // A background read must fail instead of asking. The two string keys are `kSecUseAuthenticationUI` and
+        // `kSecUseAuthenticationUIFail`; their symbols are deprecated, while the file-based keychain needs them.
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        query[kSecUseAuthenticationContext as String] = context
+        query["u_AuthUI"] = "u_AuthUIF"
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        switch status {
+        case errSecSuccess:
+            return result as? Data
+        case errSecItemNotFound:
+            return nil
+        case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
+            throw VaultError.locked
+        default:
+            throw VaultError.failed(code: "keychain:read:\(status)")
+        }
+    }
+
+    func save(_ data: Data, account: String, label: String) throws {
+        // Replacing by delete and add also takes over an item that an earlier signature created.
+        try delete(account)
+        var attributes = item(account)
+        attributes[kSecValueData as String] = data
+        attributes[kSecAttrLabel as String] = label
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        guard status == errSecSuccess else { throw VaultError.failed(code: "keychain:add:\(status)") }
+    }
+
+    func delete(_ account: String) throws {
+        let status = SecItemDelete(item(account) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw VaultError.failed(code: "keychain:delete:\(status)")
+        }
+    }
+}
+
+/// A log-safe name for a failure of Chrome's store or of the Keychain: a seam's own code, never a description.
+///
+/// The new providers call it to fill ``QuotaProblem/unexpected(code:)``.
+func storeErrorCode(_ error: Error) -> String {
+    switch error {
+    case VaultError.locked: return "keychain:locked"
+    case VaultError.failed(let code): return code
+    case ChromeStoreError.unreadable(let code): return code
+    case ChromeStoreError.permissionNeeded: return "chrome:permission"
+    case ChromeStoreError.dataBlocked: return "chrome:data_blocked"
+    default:
+        let underlying = error as NSError
+        return "\(underlying.domain):\(underlying.code)"
+    }
+}

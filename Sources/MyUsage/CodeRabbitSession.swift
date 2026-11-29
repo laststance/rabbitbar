@@ -159,13 +159,35 @@ struct HTTPReply: Sendable {
     }
 }
 
-/// Sends one request to CodeRabbit. Tests replace it with scripted replies.
+/// Sends one request to a provider's host. Tests replace it with scripted replies.
 protocol HTTPTransport: Sendable {
     /// - Parameters:
-    ///   - request: One of the three requests built by ``CodeRabbitUsage``.
+    ///   - request: A request built by the provider, such as one of the three of ``CodeRabbitUsage``.
     ///   - timeout: The longest this request may take in total.
-    /// - Throws: Any error when no reply arrived in time; the session reports it as offline.
+    /// - Throws: Any error when no reply arrived in time; the provider reports it as offline.
     func send(_ request: URLRequest, timeout: TimeInterval) async throws -> HTTPReply
+    /// Sends one request and stops reading its body once it is longer than `maxBytes`.
+    ///
+    /// Muse's discovery downloads script files of unknown size, several at a time; the limit keeps one large
+    /// file from being held in memory whole.
+    ///
+    /// - Parameters:
+    ///   - maxBytes: The longest body to accept, or `nil` for no limit.
+    /// - Throws: ``TransportError/tooLarge`` when the body passes the limit; otherwise as ``send(_:timeout:)``.
+    func send(_ request: URLRequest, timeout: TimeInterval, maxBytes: Int?) async throws -> HTTPReply
+}
+
+extension HTTPTransport {
+    /// A transport that knows no limit sends the request as it is. The scripted transports of the tests use this.
+    func send(_ request: URLRequest, timeout: TimeInterval, maxBytes: Int?) async throws -> HTTPReply {
+        try await send(request, timeout: timeout)
+    }
+}
+
+/// What a transport refuses on its own account, as opposed to a failure of the network.
+enum TransportError: Error, Equatable {
+    /// The body was longer than the caller's limit; the rest was not read.
+    case tooLarge
 }
 
 // MARK: - The session
@@ -789,7 +811,10 @@ enum ChromeDataAccess: Equatable, Sendable {
     case failed
 }
 
-/// Reads `cr-session` from Chrome's cookie store through SweetCookieKit. The only code that imports the library.
+/// Reads `cr-session` from Chrome's cookie store through SweetCookieKit, for CodeRabbit.
+///
+/// ``ChromeSiteCookieStore`` reads the other providers' cookies and reuses this type's profile discovery, its
+/// blocked-folder check and its key request. The two readers are the only code that imports the library.
 ///
 /// The library's error text and its optional logger carry profile paths with the user name, so neither is used:
 /// failures are reduced to ``ChromeStoreError`` (session rule 8).
@@ -979,17 +1004,33 @@ struct ChromeCookieStore: ChromeSessionStore {
     }
 }
 
-/// The connection to CodeRabbit: one ephemeral `URLSession` that stores nothing and follows no redirect.
+/// The connection to one provider: one ephemeral `URLSession` that stores nothing and follows no redirect.
 ///
 /// A default session would write response bodies to its disk cache and cookies to the shared cookie store, and
-/// would follow redirects with the request's headers. This one has no cookie storage and no cache, so the session
+/// would follow redirects with the request's headers. This one has no cookie storage and no cache, so a session
 /// id in the clear exists only in memory and in the Keychain (session rule 9).
+///
+/// Each provider owns one transport with its own allow-list, so a request to any other host, or with a method the
+/// provider never uses, is refused before it leaves the app.
 struct URLSessionTransport: HTTPTransport {
-    private let session: URLSession
+    /// One host a transport may reach, with the HTTP methods allowed there.
+    struct Rule: Equatable, Sendable {
+        let host: String
+        let methods: Set<String>
+    }
 
-    /// - Parameter protocolClasses: URL protocols placed ahead of the system's. The app passes none; the tests
-    ///   pass one that answers every request itself, so no test ever reaches the network.
-    init(protocolClasses: [AnyClass]? = nil) {
+    /// What CodeRabbit's transport may do: read-only requests to its web app (session rule 7).
+    static let codeRabbitRules = [Rule(host: CodeRabbitUsage.host, methods: ["GET"])]
+
+    private let session: URLSession
+    private let rules: [Rule]
+
+    /// - Parameters:
+    ///   - protocolClasses: URL protocols placed ahead of the system's. The app passes none; the tests pass one
+    ///     that answers every request itself, so no test ever reaches the network.
+    ///   - rules: The hosts and methods this transport may use. The default is CodeRabbit's.
+    init(protocolClasses: [AnyClass]? = nil, allowing rules: [Rule] = URLSessionTransport.codeRabbitRules) {
+        self.rules = rules
         let configuration = URLSessionConfiguration.ephemeral
         if let protocolClasses { configuration.protocolClasses = protocolClasses }
         configuration.httpCookieStorage = nil
@@ -1004,9 +1045,16 @@ struct URLSessionTransport: HTTPTransport {
     }
 
     func send(_ request: URLRequest, timeout: TimeInterval) async throws -> HTTPReply {
-        // Session rule 7: only GET requests to the CodeRabbit host over HTTPS ever leave MyUsage.
-        guard let url = request.url, url.scheme == "https", url.host == CodeRabbitUsage.host,
-              request.httpMethod == "GET" else { throw URLError(.badURL) }
+        try await send(request, timeout: timeout, maxBytes: nil)
+    }
+
+    func send(_ request: URLRequest, timeout: TimeInterval, maxBytes: Int?) async throws -> HTTPReply {
+        // Session rule 7: only HTTPS requests to a listed host, with a method listed for it, ever leave the app.
+        let method = request.httpMethod ?? "GET"
+        guard let url = request.url, url.scheme == "https", let host = url.host,
+              rules.contains(where: { $0.host == host && $0.methods.contains(method) }) else {
+            throw URLError(.badURL)
+        }
         var request = request
         request.timeoutInterval = timeout
         request.httpShouldHandleCookies = false
@@ -1015,8 +1063,22 @@ struct URLSessionTransport: HTTPTransport {
         // URLSession's own timeout counts idle time only, so a second task ends a response that trickles in.
         return try await withThrowingTaskGroup(of: HTTPReply.self) { group in
             group.addTask { [session] in
-                let (body, response) = try await session.data(for: outgoing)
+                guard let maxBytes else {
+                    let (body, response) = try await session.data(for: outgoing)
+                    guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                    return Self.reply(from: http, body: body)
+                }
+                // With a limit the body is read as it arrives, so an oversized one is never held whole.
+                let (bytes, response) = try await session.bytes(for: outgoing)
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                var body = Data()
+                for try await byte in bytes {
+                    body.append(byte)
+                    if body.count > maxBytes {
+                        bytes.task.cancel()
+                        throw TransportError.tooLarge
+                    }
+                }
                 return Self.reply(from: http, body: body)
             }
             group.addTask {

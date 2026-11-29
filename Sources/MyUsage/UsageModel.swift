@@ -48,13 +48,19 @@ struct UsageReadDiagnostic {
     let durationMilliseconds: UInt64
     let requestID: UUID
     let version: String
+    /// Which provider was read: `coderabbit`, `claude_console` or `muse`.
+    var provider = "coderabbit"
+    /// The account's position in its section, counted from 1, for a provider with several accounts.
+    var account: Int?
 
     private static let logger = Logger(subsystem: "io.laststance.RabbitBar", category: "UsageRead")
 
     /// The whole log line, for example
-    /// `trigger=refresh outcome=format_changed rule=band_label duration_ms=412 request_id=… version=1.2.0`.
+    /// `provider=coderabbit trigger=refresh outcome=format_changed rule=band_label duration_ms=412 request_id=… version=1.3.0`.
     var line: String {
-        var fields = ["trigger=\(trigger.rawValue)", "outcome=\(outcome.rawValue)"]
+        var fields = ["provider=\(provider)"]
+        if let account { fields.append("account=\(account)") }
+        fields += ["trigger=\(trigger.rawValue)", "outcome=\(outcome.rawValue)"]
         if let detail { fields.append(detail) }
         fields += ["duration_ms=\(durationMilliseconds)", "request_id=\(requestID.uuidString)", "version=\(version)"]
         return fields.joined(separator: " ")

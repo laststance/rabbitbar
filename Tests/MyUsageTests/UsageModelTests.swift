@@ -1323,7 +1323,7 @@ private final class DiagnosticLog {
         XCTAssertEqual(entry.trigger, .refresh)
         XCTAssertEqual(entry.outcome, .formatChanged)
         XCTAssertEqual(entry.detail, "rule=day_total")
-        XCTAssertEqual(entry.line, "trigger=refresh outcome=format_changed rule=day_total duration_ms=\(entry.durationMilliseconds) request_id=\(entry.requestID.uuidString) version=9.9.9")
+        XCTAssertEqual(entry.line, "provider=coderabbit trigger=refresh outcome=format_changed rule=day_total duration_ms=\(entry.durationMilliseconds) request_id=\(entry.requestID.uuidString) version=9.9.9")
     }
 
     func testAnUnavailableServerIsLoggedWithItsStatus() async throws {

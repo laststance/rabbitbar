@@ -1,0 +1,163 @@
+import XCTest
+@testable import MyUsage
+
+/// The texts and colours of a provider card's rows: countdowns, money and the warnings.
+final class QuotaTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_796_000_000)
+
+    // Value: protects=a credit that ends in 16 days and 8 hours reads "16d 8h"; fails_when=days or hours are
+    //   computed from the wrong unit; why_new=new formatter; seam=none; no_claim=none beyond protects
+    func testACountdownOfDaysAndHoursNamesBoth() {
+        // Arrange
+        let end = now.addingTimeInterval(16 * 86_400 + 8 * 3_600)
+
+        // Act
+        let text = Quota.countdown(to: end, now: now)
+
+        // Assert
+        XCTAssertEqual(text, "16d 8h")
+    }
+
+    // Value: protects=a whole number of days shows no "0h"; fails_when=the zero unit is printed; why_new=new
+    //   formatter; seam=none; no_claim=none beyond protects
+    func testACountdownOfWholeDaysLeavesTheZeroHoursOut() {
+        // Arrange
+        let end = now.addingTimeInterval(16 * 86_400)
+
+        // Act
+        let text = Quota.countdown(to: end, now: now)
+
+        // Assert
+        XCTAssertEqual(text, "16d")
+    }
+
+    // Value: protects=under a day the countdown shows hours and minutes; fails_when=the hour branch is skipped;
+    //   why_new=new formatter; seam=none; no_claim=none beyond protects
+    func testACountdownUnderADayShowsHoursAndMinutes() {
+        // Arrange
+        let end = now.addingTimeInterval(4 * 3_600 + 12 * 60)
+
+        // Act
+        let text = Quota.countdown(to: end, now: now)
+
+        // Assert
+        XCTAssertEqual(text, "4h 12m")
+    }
+
+    // Value: protects=61 seconds left read "2m", never less time than is left; fails_when=minutes are rounded
+    //   down; why_new=new formatter; seam=none; no_claim=none beyond protects
+    func testACountdownRoundsMinutesUp() {
+        // Arrange
+        let end = now.addingTimeInterval(61)
+
+        // Act
+        let text = Quota.countdown(to: end, now: now)
+
+        // Assert
+        XCTAssertEqual(text, "2m")
+    }
+
+    // Value: protects=an end that has passed reads "now", not a negative time; fails_when=the guard for the
+    //   past is dropped; why_new=new formatter; seam=none; no_claim=none beyond protects
+    func testACountdownToAPastMomentReadsNow() {
+        // Arrange
+        let end = now.addingTimeInterval(-30)
+
+        // Act
+        let text = Quota.countdown(to: end, now: now)
+
+        // Assert
+        XCTAssertEqual(text, "now")
+    }
+
+    // Value: protects=20000 cents show as $200.00 and -44 cents as -$0.44; fails_when=the minor unit is not
+    //   divided or the sign is lost; why_new=new formatter; seam=none; no_claim=none beyond protects
+    func testMoneyInCentsShowsDollarsAndKeepsANegativeSign() {
+        // Arrange
+        let granted = 20_000
+        let unpaid = -44
+
+        // Act
+        let texts = [Quota.money(minor: granted, exponent: 2, currency: "USD"),
+                     Quota.money(minor: unpaid, exponent: 2, currency: "USD")]
+
+        // Assert
+        XCTAssertEqual(texts, ["$200.00", "-$0.44"])
+    }
+
+    // Value: protects=an amount in another currency keeps that currency; fails_when=the code is ignored and
+    //   dollars are printed; why_new=new formatter; seam=none; no_claim=none beyond protects
+    func testMoneyInAnotherCurrencyKeepsItsCurrency() {
+        // Arrange
+        let minor = 1_250
+
+        // Act
+        let text = Quota.money(minor: minor, exponent: 2, currency: "EUR")
+
+        // Assert
+        XCTAssertEqual(text, "€12.50")
+    }
+
+    // Value: protects=a weekly allowance turns orange at 70 % and red at 90 %, and a credit bar never does;
+    //   fails_when=a threshold moves or credits are tinted by use; why_new=new rule; seam=none; no_claim=the drawn colour
+    func testAnAllowanceBarWarnsFromSeventyPercentAndACreditBarNever() {
+        // Arrange
+        let shares: [Double] = [69, 70, 89, 90]
+
+        // Act
+        let allowance = shares.map { Quota.barTint(usedPercent: $0, kind: .allowance) }
+        let credit = shares.map { Quota.barTint(usedPercent: $0, kind: .credit) }
+
+        // Assert
+        XCTAssertEqual(allowance, [.normal, .warning, .warning, .critical])
+        XCTAssertEqual(credit, [.normal, .normal, .normal, .normal])
+    }
+
+    // Value: protects=a credit with money left warns in its last 72 hours; fails_when=the warning shows for a
+    //   used-up credit or a far-off end; why_new=new rule; seam=none; no_claim=the drawn colour
+    func testACreditWithMoneyLeftWarnsInItsLastSeventyTwoHours() {
+        // Arrange
+        let soon = now.addingTimeInterval(71 * 3_600)
+        let later = now.addingTimeInterval(73 * 3_600)
+
+        // Act
+        let tints = [Quota.countdownTint(usedPercent: 10, ends: soon, kind: .credit, now: now),
+                     Quota.countdownTint(usedPercent: 10, ends: later, kind: .credit, now: now),
+                     Quota.countdownTint(usedPercent: 100, ends: soon, kind: .credit, now: now),
+                     Quota.countdownTint(usedPercent: 10, ends: soon, kind: .allowance, now: now)]
+
+        // Assert
+        XCTAssertEqual(tints, [.warning, .normal, .normal, .normal])
+    }
+
+    // Value: protects=an expiry with fractional seconds is read like one without; fails_when=only one form
+    //   parses and the countdown disappears; why_new=new parser; seam=none; no_claim=other date forms
+    func testAnExpiryParsesWithAndWithoutFractionalSeconds() {
+        // Arrange
+        let plain = "2026-12-16T00:00:00Z"
+        let fractional = "2026-12-16T00:00:00.000Z"
+
+        // Act
+        let dates = [Quota.timestamp(plain), Quota.timestamp(fractional), Quota.timestamp("next Tuesday")]
+
+        // Assert
+        XCTAssertEqual(dates, [Date(timeIntervalSince1970: 1_797_379_200), Date(timeIntervalSince1970: 1_797_379_200), nil])
+    }
+
+    // Value: protects=each problem writes its own log code and names its cause; fails_when=a problem logs as
+    //   another or drops its rule; why_new=new enum; seam=none; no_claim=the unified log itself
+    func testEachProblemWritesItsOwnLogCodeAndCause() {
+        // Arrange
+        let problems: [QuotaProblem] = [.signInEnded, .accessDenied, .formatChanged(rule: "console_amount"),
+                                        .unavailable(status: "503"), .offline, .unexpected(code: "keychain:locked")]
+
+        // Act
+        let codes = problems.map(\.logCode.rawValue)
+        let details = problems.map(\.logDetail)
+
+        // Assert
+        XCTAssertEqual(codes, ["sign_in_expired", "unavailable", "format_changed", "unavailable", "offline", "unexpected"])
+        XCTAssertEqual(details, [nil, "status=billing_denied", "rule=console_amount", "status=503", nil,
+                                 "error=keychain:locked"])
+    }
+}
