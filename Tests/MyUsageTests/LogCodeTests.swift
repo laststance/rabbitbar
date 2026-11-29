@@ -1,5 +1,5 @@
 import XCTest
-@testable import RabbitBar
+@testable import MyUsage
 
 /// Pins the codes a read can write to the log and keeps the README's table in step with them.
 ///
@@ -63,7 +63,7 @@ final class LogCodeTests: XCTestCase {
         let message = state.message(showsReading: true)
 
         // Assert
-        XCTAssertEqual(message, "macOS blocked RabbitBar from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under RabbitBar.")
+        XCTAssertEqual(message, "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage.")
         XCTAssertEqual(state.action, .openSystemSettings)
         XCTAssertEqual(state.reading, .dimmed)
         XCTAssertFalse(state.awaitsSignIn)

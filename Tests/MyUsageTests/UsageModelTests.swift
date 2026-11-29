@@ -1,6 +1,6 @@
 import ServiceManagement
 import XCTest
-@testable import RabbitBar
+@testable import MyUsage
 
 /// A Launch at Login registration the test controls, so the settings switch never touches the real login items.
 ///
@@ -85,7 +85,7 @@ private final class ChromeOpener: @unchecked Sendable {
         self.held = held
     }
 
-    /// Every URL RabbitBar asked Chrome to open, oldest first.
+    /// Every URL MyUsage asked Chrome to open, oldest first.
     var opened: [URL] { lock.withLock { urls } }
 
     func open(_ url: URL) async -> ChromeOpening {
@@ -586,7 +586,7 @@ private final class DiagnosticLog {
         XCTAssertTrue(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.rateRetrieved, Self.launchDate)
-        XCTAssertEqual(model.message, "RabbitBar needs your permission to read the CodeRabbit sign-in from Chrome.")
+        XCTAssertEqual(model.message, "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome.")
     }
 
     func testAnotherAccountOrOrganizationHidesTheReadingAndOffersOpenCodeRabbit() async throws {
@@ -637,7 +637,7 @@ private final class DiagnosticLog {
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.rateRetrieved, Self.launchDate)
         XCTAssertNil(model.previousRate)
-        XCTAssertEqual(model.message, "CodeRabbit changed its usage data. RabbitBar needs an update before it can read it.")
+        XCTAssertEqual(model.message, "CodeRabbit changed its usage data. MyUsage needs an update before it can read it.")
     }
 
     func testAnUnavailableServerKeepsTheDatedReadingAndSaysTheRefreshFailed() async throws {
@@ -712,7 +712,7 @@ private final class DiagnosticLog {
         XCTAssertFalse(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.rateRetrieved, Self.launchDate)
-        XCTAssertEqual(model.message, "RabbitBar hit an unexpected error. The log has the details. Press Refresh to try again.")
+        XCTAssertEqual(model.message, "MyUsage hit an unexpected error. The log has the details. Press Refresh to try again.")
     }
 
     // MARK: First launch, upgrade and relaunch
@@ -734,7 +734,7 @@ private final class DiagnosticLog {
         XCTAssertNil(scheduled)
         XCTAssertEqual(session.triggers, [])
         XCTAssertFalse(model.busy)
-        XCTAssertEqual(model.message, "RabbitBar reads your CodeRabbit sign-in from Google Chrome, so your usage appears here even when Chrome is closed.")
+        XCTAssertEqual(model.message, "MyUsage reads your CodeRabbit sign-in from Google Chrome, so your usage appears here even when Chrome is closed.")
     }
 
     func testAnUpgradeShowsNoNumbersUntilUseChromeSignInThenComparesWithTheSavedVisitRate() async throws {
@@ -899,7 +899,7 @@ private final class DiagnosticLog {
         XCTAssertTrue(model.showsReading)
         XCTAssertTrue(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
-        XCTAssertEqual(model.message, "macOS blocked RabbitBar from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under RabbitBar.")
+        XCTAssertEqual(model.message, "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage.")
     }
 
     func testChromeDataBlockedAtTheFirstPressOffersOpenSystemSettingsFirstAndUseChromeSignInAsTheNextStep() async throws {
@@ -920,7 +920,7 @@ private final class DiagnosticLog {
         XCTAssertTrue(model.offersChromeSignInRetry)
     }
 
-    func testAnOwnerBlockedAtTheFirstPressCanUseChromeSignInAgainWithoutQuittingRabbitBar() async throws {
+    func testAnOwnerBlockedAtTheFirstPressCanUseChromeSignInAgainWithoutQuittingMyUsage() async throws {
         // Arrange
         let notEnrolled = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)
         let session = ControlledSession(launchStatus: notEnrolled)
@@ -1441,7 +1441,7 @@ private final class DiagnosticLog {
         // Arrange
         let defaults = isolatedDefaults()
         let markers = testCacheDirectory(for: defaults)
-        let leftovers = FileManager.default.temporaryDirectory.appendingPathComponent("RabbitBarTests-" + UUID().uuidString)
+        let leftovers = FileManager.default.temporaryDirectory.appendingPathComponent("MyUsageTests-" + UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: leftovers) }
         let webKitFolder = leftovers.appendingPathComponent("WebKit/io.laststance.RabbitBar")
         try FileManager.default.createDirectory(at: webKitFolder, withIntermediateDirectories: true)
@@ -1674,7 +1674,7 @@ private final class DiagnosticLog {
         // Arrange
         let defaults = isolatedDefaults()
         let markers = testCacheDirectory(for: defaults)
-        let leftovers = FileManager.default.temporaryDirectory.appendingPathComponent("RabbitBarTests-" + UUID().uuidString)
+        let leftovers = FileManager.default.temporaryDirectory.appendingPathComponent("MyUsageTests-" + UUID().uuidString)
         let webKitFolder = leftovers.appendingPathComponent("io.laststance.RabbitBar")
         try FileManager.default.createDirectory(at: webKitFolder, withIntermediateDirectories: true)
         try Data("site data".utf8).write(to: webKitFolder.appendingPathComponent("data.db"))

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Builds the three CodeRabbit API requests RabbitBar sends and turns their responses into the app's reading types.
+/// Builds the three CodeRabbit API requests MyUsage sends and turns their responses into the app's reading types.
 ///
 /// It exists so that the wire format (procedure names, tRPC envelope, field names) stays in one file and never
 /// leaks into the session or the model. It holds no state: the session actor calls the request builders, sends
@@ -12,7 +12,7 @@ import Foundation
 /// - ``historyLimit`` is 500, not 1. With `limit: 1` the server returned a different `transitions` array, and
 ///   the current-record rule reads the last transition, so the larger limit keeps that rule faithful to the card.
 /// - The percentage of a bounded band is `min(100, (used / threshold × 100).rounded())`, a whole number. The
-///   official card draws a bar without printing a number, so this is RabbitBar's own reading of that bar.
+///   official card draws a bar without printing a number, so this is MyUsage's own reading of that bar.
 enum CodeRabbitUsage {
     /// Host of the CodeRabbit web app whose tRPC endpoint serves all three queries.
     static let host = "app.coderabbit.ai"
@@ -27,7 +27,7 @@ enum CodeRabbitUsage {
 
     // MARK: Results
 
-    /// What RabbitBar needs from `session.getSession`: the organization the web session currently points at.
+    /// What MyUsage needs from `session.getSession`: the organization the web session currently points at.
     ///
     /// The session actor decodes it first and passes ``currentOrgID`` to ``userRequest(cookie:userAgent:currentOrgID:)``.
     struct SessionInfo: Equatable {
@@ -35,12 +35,12 @@ enum CodeRabbitUsage {
         let currentOrgID: String
     }
 
-    /// What RabbitBar needs from `session.getUser`: who is signed in and in which organization.
+    /// What MyUsage needs from `session.getUser`: who is signed in and in which organization.
     ///
     /// The session actor compares it against the account rules and passes ``userName`` and ``organizationID`` to
     /// ``historyRequest(cookie:userAgent:userName:organizationID:timeZoneID:)``.
     struct UserInfo: Equatable {
-        /// `provider + ":" + provider_user_id`, the same owner string RabbitBar already stores, e.g. `github:123`.
+        /// `provider + ":" + provider_user_id`, the same owner string MyUsage already stores, e.g. `github:123`.
         let account: String
         /// `user.user_name`, which the history query takes as its `username` input.
         let userName: String
@@ -74,7 +74,7 @@ enum CodeRabbitUsage {
         let activity: ActivityReading
     }
 
-    /// The single failure every decoder throws when a response does not match what RabbitBar expects.
+    /// The single failure every decoder throws when a response does not match what MyUsage expects.
     ///
     /// It carries only the name of the broken rule and never any text from the response, because bodies can hold
     /// tokens and personal data. The model turns it into the "data format changed" state and logs ``rule``.
@@ -97,7 +97,7 @@ enum CodeRabbitUsage {
     ///
     /// - Parameters:
     ///   - cookie: The value of the `cr-session` cookie, without its name.
-    ///   - userAgent: RabbitBar's own `User-Agent`, so the app identifies itself honestly.
+    ///   - userAgent: MyUsage's own `User-Agent`, so the app identifies itself honestly.
     /// - Returns: A GET request with no input and no organization header.
     static func sessionRequest(cookie: String, userAgent: String) -> URLRequest {
         request(procedure: "session.getSession", input: nil, cookie: cookie, userAgent: userAgent)
@@ -107,7 +107,7 @@ enum CodeRabbitUsage {
     ///
     /// - Parameters:
     ///   - cookie: The value of the `cr-session` cookie, without its name.
-    ///   - userAgent: RabbitBar's own `User-Agent`.
+    ///   - userAgent: MyUsage's own `User-Agent`.
     ///   - currentOrgID: ``SessionInfo/currentOrgID`` from the previous call.
     /// - Returns: A GET request whose input is `{"currentOrgId": id}`.
     static func userRequest(cookie: String, userAgent: String, currentOrgID: String) -> URLRequest {
@@ -118,7 +118,7 @@ enum CodeRabbitUsage {
     ///
     /// - Parameters:
     ///   - cookie: The value of the `cr-session` cookie, without its name.
-    ///   - userAgent: RabbitBar's own `User-Agent`.
+    ///   - userAgent: MyUsage's own `User-Agent`.
     ///   - userName: ``UserInfo/userName``.
     ///   - organizationID: ``UserInfo/organizationID``; the server answers 400 without this header.
     ///   - timeZoneID: The Mac's current IANA zone identifier. The server groups days in it and echoes it as `bucketTimeZone`.
@@ -445,7 +445,7 @@ private struct HistoryPayload: Decodable {
 
 /// Decodes the first element of a JSON array and leaves the rest undecoded.
 ///
-/// The history query returns up to 500 events and RabbitBar reads one of them. Decoding all of them strictly would
+/// The history query returns up to 500 events and MyUsage reads one of them. Decoding all of them strictly would
 /// turn a field that an older event lacks into the "data format changed" state for no reason.
 private struct FirstElement<Element: Decodable>: Decodable {
     let first: Element?

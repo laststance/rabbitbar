@@ -1,5 +1,5 @@
 import XCTest
-@testable import RabbitBar
+@testable import MyUsage
 
 /// Covers how ``ChromeCookieStore`` tells a Chrome without profiles from a data folder that could not be listed.
 ///

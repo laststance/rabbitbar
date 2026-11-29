@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 import XCTest
-@testable import RabbitBar
+@testable import MyUsage
 
 /// Draws the popover in every state to PNG files, for pull request screenshots.
 ///
@@ -9,8 +9,9 @@ import XCTest
 /// network failure. Here a scripted session puts the model into each state and the real `PopoverView` is drawn off
 /// screen with synthetic numbers. Nothing on the screen is captured.
 ///
-/// It is skipped unless `RABBITBAR_SNAPSHOT_DIR` names a folder:
-/// `RABBITBAR_SNAPSHOT_DIR=/tmp/rabbitbar-shots swift test --filter PopoverSnapshotTests`
+/// It is skipped unless `MYUSAGE_SNAPSHOT_DIR` names a folder (`RABBITBAR_SNAPSHOT_DIR`, the variable's earlier
+/// name, is read when the new one is unset):
+/// `MYUSAGE_SNAPSHOT_DIR=/tmp/myusage-shots swift test --filter PopoverSnapshotTests`
 @MainActor final class PopoverSnapshotTests: XCTestCase {
     /// The moment every snapshot is taken at, so retrieval dates are the same in each run.
     private let moment = Date(timeIntervalSince1970: 1_795_859_520)
@@ -89,8 +90,11 @@ import XCTest
 
     func testDrawsThePopoverInEveryStateForPullRequestScreenshots() async throws {
         // Arrange
-        guard let path = ProcessInfo.processInfo.environment["RABBITBAR_SNAPSHOT_DIR"], !path.isEmpty else {
-            throw XCTSkip("Set RABBITBAR_SNAPSHOT_DIR to a folder to draw the popover states.")
+        let environment = ProcessInfo.processInfo.environment
+        // The earlier name still works, so notes written for RabbitBar keep drawing the states.
+        let named = [environment["MYUSAGE_SNAPSHOT_DIR"], environment["RABBITBAR_SNAPSHOT_DIR"]]
+        guard let path = named.compactMap({ $0 }).first(where: { !$0.isEmpty }) else {
+            throw XCTSkip("Set MYUSAGE_SNAPSHOT_DIR to a folder to draw the popover states.")
         }
         let folder = URL(fileURLWithPath: path, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

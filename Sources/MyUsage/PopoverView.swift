@@ -29,7 +29,7 @@ private struct DisclosureEscape: NSViewRepresentable {
     }
 }
 
-/// Presents the current `UsageState` when the owner opens the menu bar rabbit: the sentence and button of the
+/// Presents the current `UsageState` when the owner opens the menu bar item: the sentence and button of the
 /// state, and the last verified reading shown, dimmed or hidden as that state asks.
 struct PopoverView: View {
     @ObservedObject var model: UsageModel
@@ -59,7 +59,7 @@ struct PopoverView: View {
                         set: { model.toggleLogin($0) }
                     ))
                     Divider()
-                    Button("Quit CodeRabbit Usage") { model.quit() }
+                    Button("Quit MyUsage") { model.quit() }
                         .keyboardShortcut("q")
                 } label: {
                     Image(systemName: "ellipsis").font(.system(size: 14, weight: .bold))
@@ -91,7 +91,7 @@ struct PopoverView: View {
                         Label("Last saved reading", systemImage: "clock")
                             .font(.caption).foregroundStyle(.secondary)
                             .padding(.horizontal, 17).padding(.top, 8)
-                            .accessibilityIdentifier("RabbitBar.lastReading")
+                            .accessibilityIdentifier("MyUsage.lastReading")
                     }
                     VStack(alignment: .leading, spacing: 0) {
                         ratePanel
@@ -141,7 +141,7 @@ struct PopoverView: View {
                     // The rule's name lets the owner report exactly what changed.
                     if case .formatChanged(let rule) = model.state {
                         Text("Rule: \(rule)").font(.caption).monospaced()
-                            .accessibilityIdentifier("RabbitBar.rule")
+                            .accessibilityIdentifier("MyUsage.rule")
                     }
                 }
                 .multilineTextAlignment(.leading)
@@ -151,7 +151,7 @@ struct PopoverView: View {
             }
             .font(.callout).foregroundStyle(.secondary)
             .padding(.horizontal, 17).padding(.top, 10)
-            .accessibilityIdentifier("RabbitBar.message")
+            .accessibilityIdentifier("MyUsage.message")
         }
         if !model.notice.isEmpty {
             Label(model.notice, systemImage: "exclamationmark.triangle")
@@ -231,7 +231,7 @@ struct PopoverView: View {
                     }
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("\(number(rate.hourly)) reviews/hour")
-                    .accessibilityIdentifier("RabbitBar.hourly")
+                    .accessibilityIdentifier("MyUsage.hourly")
                     Spacer(minLength: 2)
                     if let previous = model.previousRate, previous != rate.hourly {
                         Text("\(previous < rate.hourly ? "↑" : "↓") from \(number(previous)) last visit")
@@ -241,7 +241,7 @@ struct PopoverView: View {
                 }
                 HStack(spacing: 4) {
                     Text(rate.usedText)
-                        .accessibilityIdentifier("RabbitBar.count")
+                        .accessibilityIdentifier("MyUsage.count")
                     // Only a band with an upper bound has a threshold to explain.
                     if rate.threshold != nil {
                         Button {
@@ -259,7 +259,7 @@ struct PopoverView: View {
                     Spacer()
                     if let percent = rate.percent {
                         Text("\(number(percent))% used").fontWeight(.semibold)
-                            .accessibilityIdentifier("RabbitBar.percent")
+                            .accessibilityIdentifier("MyUsage.percent")
                     }
                 }
                 .font(.system(size: 11.5))
@@ -288,7 +288,7 @@ struct PopoverView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Refill rate").font(.headline)
                 Text(RateReading.noActivityText).font(.callout).foregroundStyle(.secondary)
-                    .accessibilityIdentifier("RabbitBar.noActivity")
+                    .accessibilityIdentifier("MyUsage.noActivity")
             }
             .padding(.horizontal, 17).padding(.vertical, 10)
         } else {
@@ -429,7 +429,7 @@ struct DailyActivityView: View {
                 .padding(.vertical, 5).padding(.horizontal, 8)
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
                 .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("RabbitBar.selectedDay")
+                .accessibilityIdentifier("MyUsage.selectedDay")
             }
         }
     }
@@ -538,7 +538,7 @@ struct DailyActivityView: View {
         .onTapGesture { selectedDate = day.date; graphFocused = true }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(dateName(day.date, includeYear: true)), \(eventLabel), \(day.within) within limit, \(day.limited) rate limited, \(day.credits) continued with credits")
-        .accessibilityIdentifier("RabbitBar.day." + day.date)
+        .accessibilityIdentifier("MyUsage.day." + day.date)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { selectedDate = day.date }
     }

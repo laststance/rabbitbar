@@ -19,7 +19,7 @@ enum ReadTrigger: String, Sendable {
     case refresh
     /// The owner pressed Use Chrome Sign-In. The only trigger that may show a Keychain prompt.
     case signIn = "sign_in"
-    /// A check while RabbitBar waits for a sign-in in Chrome (session rule 5).
+    /// A check while MyUsage waits for a sign-in in Chrome (session rule 5).
     case waiting
 }
 
@@ -36,7 +36,7 @@ enum UsageOutcome: Equatable, Sendable {
     case signInExpired
     /// A Keychain prompt was denied, or a silent read would have needed one.
     case permissionNeeded
-    /// macOS refused the read of Chrome's data folder, so RabbitBar cannot tell whether Chrome holds a sign-in.
+    /// macOS refused the read of Chrome's data folder, so MyUsage cannot tell whether Chrome holds a sign-in.
     case chromeDataBlocked
     /// A valid session belongs to another account, or has another organization selected.
     case differentAccount
@@ -46,7 +46,7 @@ enum UsageOutcome: Equatable, Sendable {
     case unavailable(status: String, retryAfter: Date?)
     /// A request did not reach the server, or the read took longer than its limits.
     case offline
-    /// Chrome's store or RabbitBar's Keychain item could not be read or written.
+    /// Chrome's store or MyUsage's Keychain item could not be read or written.
     case unexpected(code: String)
     /// The stored session changed while this read was running, so it wrote nothing (session rule 12).
     case superseded
@@ -83,7 +83,7 @@ protocol UsageSession: AnyObject, Sendable {
 
 /// A CodeRabbit web session: the value of the `cr-session` cookie and when it ends.
 ///
-/// Its value is a credential. It lives in memory and in RabbitBar's Keychain item, and never reaches a log.
+/// Its value is a credential. It lives in memory and in MyUsage's Keychain item, and never reaches a log.
 struct SessionCredential: Equatable, Codable, Sendable {
     let value: String
     let expires: Date?
@@ -94,13 +94,13 @@ enum ChromeStoreError: Error, Equatable {
     /// macOS denied the Chrome Safe Storage key, or would have had to ask during a silent read.
     case permissionNeeded
     /// macOS refused the read of Chrome's data folder. macOS 27 does that without asking, until the owner turns on
-    /// RabbitBar's Google Chrome switch under Files & Folders in System Settings.
+    /// MyUsage's Google Chrome switch under Files & Folders in System Settings.
     case dataBlocked
     /// The store could not be listed, copied or parsed. `code` names the failure without any path.
     case unreadable(code: String)
 }
 
-/// Chrome's cookie store, as far as RabbitBar reads it. Tests replace it with a scripted store.
+/// Chrome's cookie store, as far as MyUsage reads it. Tests replace it with a scripted store.
 protocol ChromeSessionStore: Sendable {
     /// Returns every `cr-session` row for the CodeRabbit host that has not passed its expiry, newest first.
     ///
@@ -115,7 +115,7 @@ protocol ChromeSessionStore: Sendable {
     func removeLeftoverCopies()
 }
 
-/// Why RabbitBar's own stored session could not be used.
+/// Why MyUsage's own stored session could not be used.
 enum VaultError: Error, Equatable {
     /// macOS would have to ask before releasing the item, which a background read never allows.
     case locked
@@ -124,7 +124,7 @@ enum VaultError: Error, Equatable {
     case failed(code: String)
 }
 
-/// The place RabbitBar keeps the imported session. The installed app uses the login keychain; every other run and
+/// The place MyUsage keeps the imported session. The installed app uses the login keychain; every other run and
 /// every test uses memory.
 protocol SessionVault: Sendable {
     func load() throws -> SessionCredential?
@@ -170,10 +170,10 @@ protocol HTTPTransport: Sendable {
 
 // MARK: - The session
 
-/// Owns RabbitBar's CodeRabbit session: where it comes from, where it is kept, whose it may be and when it ends.
+/// Owns MyUsage's CodeRabbit session: where it comes from, where it is kept, whose it may be and when it ends.
 ///
 /// It exists so that every rule about the credential sits behind one call. `UsageModel` asks for a read and gets
-/// an outcome; it never sees a cookie. The actor imports `cr-session` from Chrome, keeps it in RabbitBar's Keychain
+/// an outcome; it never sees a cookie. The actor imports `cr-session` from Chrome, keeps it in MyUsage's Keychain
 /// item, applies the account rules and writes the owner binding, replaces the cookie when the server sends a new
 /// one, looks in Chrome again after a 401 and holds the wait after a 429.
 ///
@@ -187,7 +187,7 @@ actor CodeRabbitSession: UsageSession {
     static let ownerKey = "confirmed-chrome-personal-owner"
     /// Preference key of the enrollment mark (session rule 11).
     static let enrollmentKey = "chrome-sign-in-enrolled-v1"
-    /// The only organization whose usage RabbitBar shows, compared without case.
+    /// The only organization whose usage MyUsage shows, compared without case.
     static let organization = "laststance"
     /// The longest one request may take.
     static let requestLimit: TimeInterval = 20
@@ -222,7 +222,7 @@ actor CodeRabbitSession: UsageSession {
     /// Creates the session and performs the launch duties, which need no waiting.
     ///
     /// The duties are: remove temporary copies an interrupted import left behind, and apply the reset rule. Without
-    /// a bound owner RabbitBar keeps nothing, so the stored session and the enrollment mark are deleted and the app
+    /// a bound owner MyUsage keeps nothing, so the stored session and the enrollment mark are deleted and the app
     /// starts at first launch. The caller discards the saved reading when ``launchStatus`` has no owner.
     ///
     /// - Parameters:
@@ -232,7 +232,7 @@ actor CodeRabbitSession: UsageSession {
     ///   - transport: The connection to CodeRabbit.
     ///   - now: The clock; tests pin it.
     ///   - timeZoneID: The Mac's time zone identifier, sent with the usage query.
-    ///   - userAgent: RabbitBar's own `User-Agent`.
+    ///   - userAgent: MyUsage's own `User-Agent`.
     ///   - locale: Locale for the texts ``CodeRabbitUsage`` formats.
     init(defaults: UserDefaults, vault: SessionVault, chrome: ChromeSessionStore, transport: HTTPTransport,
          now: @escaping @Sendable () -> Date = { Date() },
@@ -252,7 +252,7 @@ actor CodeRabbitSession: UsageSession {
         var mark = defaults.bool(forKey: Self.enrollmentKey)
         var storedExpiry: Date?
         if storedOwner == nil {
-            // The reset rule: nothing RabbitBar kept can bind the previous account again.
+            // The reset rule: nothing MyUsage kept can bind the previous account again.
             try? vault.delete()
             defaults.removeObject(forKey: Self.enrollmentKey)
             mark = false
@@ -344,7 +344,7 @@ actor CodeRabbitSession: UsageSession {
         return await scan(interactive: interactive, waiting: trigger == .waiting, pass: &pass)
     }
 
-    /// Runs the three requests for the session RabbitBar has stored, or has just stored.
+    /// Runs the three requests for the session MyUsage has stored, or has just stored.
     private func usage(with stored: SessionCredential, pass: inout Pass) async -> Attempt {
         var credential = stored
         let identity = await identify(&credential, deadline: pass.deadline)
@@ -552,7 +552,7 @@ actor CodeRabbitSession: UsageSession {
 
     // MARK: Writes
 
-    /// Makes `credential` RabbitBar's stored session, if this read is still the current one.
+    /// Makes `credential` MyUsage's stored session, if this read is still the current one.
     ///
     /// - Returns: The outcome that ends the read when nothing was written, otherwise `nil`.
     private func store(_ credential: SessionCredential, pass: inout Pass) -> UsageOutcome? {
@@ -593,10 +593,10 @@ actor CodeRabbitSession: UsageSession {
 
     // MARK: Helpers
 
-    /// RabbitBar's own `User-Agent`: the app name and its version, nothing else.
+    /// MyUsage's own `User-Agent`: the app name and its version, nothing else.
     static var defaultUserAgent: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        return "RabbitBar/\(version ?? "dev")"
+        return "MyUsage/\(version ?? "dev")"
     }
 
     /// The name of the validation rule behind a decoding failure.
@@ -655,6 +655,11 @@ extension CodeRabbitSession {
     }
 
     /// The bundle identifier of the installed app, the only process that reads Chrome and the Keychain.
+    ///
+    /// It keeps the app's first name, RabbitBar, on purpose. macOS ties the Files & Folders switch, the Keychain
+    /// permissions and the login item to the identifier and the signature, and the preferences domain, the
+    /// Keychain service and the log subsystem are derived from it. Renaming it would make MyUsage a new app to
+    /// macOS and lose all of them.
     static let installedBundleIdentifier = "io.laststance.RabbitBar"
 
     /// Decides which stores a process gets.
@@ -703,7 +708,7 @@ private struct EmptyChromeStore: ChromeSessionStore {
     func removeLeftoverCopies() {}
 }
 
-/// RabbitBar's own Keychain item: a generic password in the login keychain, service `io.laststance.RabbitBar`,
+/// MyUsage's own Keychain item: a generic password in the login keychain, service `io.laststance.RabbitBar`,
 /// account `cr-session`, holding the session id and its expiry.
 ///
 /// Items in the login keychain are never synchronized, and `kSecAttrAccessible` has no effect there. What protects
@@ -734,7 +739,7 @@ private struct KeychainSessionVault: SessionVault {
             guard let data = result as? Data,
                   let credential = try? JSONDecoder().decode(SessionCredential.self, from: data),
                   !credential.value.isEmpty else {
-                // An item RabbitBar cannot understand is of no use; the next import replaces it.
+                // An item MyUsage cannot understand is of no use; the next import replaces it.
                 try delete()
                 return nil
             }
@@ -756,7 +761,7 @@ private struct KeychainSessionVault: SessionVault {
         try delete()
         var attributes = item
         attributes[kSecValueData as String] = data
-        attributes[kSecAttrLabel as String] = "RabbitBar CodeRabbit session"
+        attributes[kSecAttrLabel as String] = "MyUsage CodeRabbit session"
         let status = SecItemAdd(attributes as CFDictionary, nil)
         guard status == errSecSuccess else { throw VaultError.failed(code: "keychain:add:\(status)") }
     }
@@ -769,9 +774,9 @@ private struct KeychainSessionVault: SessionVault {
     }
 }
 
-/// What listing Chrome's data folders says about RabbitBar's access to them.
+/// What listing Chrome's data folders says about MyUsage's access to them.
 ///
-/// The cookie library reports no profile for a Chrome that never ran, for a folder macOS keeps from RabbitBar and
+/// The cookie library reports no profile for a Chrome that never ran, for a folder macOS keeps from MyUsage and
 /// for a folder it could not list at all. ``ChromeCookieStore/sessions(interactive:now:)`` asks for this when the
 /// library found no profile, to tell the three apart.
 enum ChromeDataAccess: Equatable, Sendable {
@@ -800,7 +805,7 @@ struct ChromeCookieStore: ChromeSessionStore {
     /// Finds Chrome's profiles that have a cookie database. The default asks the cookie library; tests pass their
     /// own.
     var discover: @Sendable () -> [BrowserCookieStore] = { BrowserCookieClient().stores(for: .chrome) }
-    /// Says whether RabbitBar can list Chrome's data folders. ``sessions(interactive:now:)`` asks only when
+    /// Says whether MyUsage can list Chrome's data folders. ``sessions(interactive:now:)`` asks only when
     /// ``discover`` found no profile. Tests pass their own.
     var access: @Sendable () -> ChromeDataAccess = { ChromeCookieStore.chromeDataAccess() }
     /// Asks macOS for the Chrome Safe Storage key with its prompt allowed. Tests pass their own, so that no test
@@ -957,7 +962,7 @@ struct ChromeCookieStore: ChromeSessionStore {
 
     /// Asks macOS for the Chrome Safe Storage key with its prompt allowed, and discards the value at once.
     ///
-    /// Requesting the key is what makes macOS record Always Allow for RabbitBar. A missing item means Chrome never
+    /// Requesting the key is what makes macOS record Always Allow for MyUsage. A missing item means Chrome never
     /// ran on this Mac, which the read of the store then reports as nothing found.
     private static func requestSafeStorageKey() throws {
         let query: [String: Any] = [
@@ -999,7 +1004,7 @@ struct URLSessionTransport: HTTPTransport {
     }
 
     func send(_ request: URLRequest, timeout: TimeInterval) async throws -> HTTPReply {
-        // Session rule 7: only GET requests to the CodeRabbit host over HTTPS ever leave RabbitBar.
+        // Session rule 7: only GET requests to the CodeRabbit host over HTTPS ever leave MyUsage.
         guard let url = request.url, url.scheme == "https", url.host == CodeRabbitUsage.host,
               request.httpMethod == "GET" else { throw URLError(.badURL) }
         var request = request

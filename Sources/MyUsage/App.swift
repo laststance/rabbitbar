@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Owns the rabbit status item and the real popover lifecycle used to measure a visit.
+/// Owns the status item and the real popover lifecycle used to measure a visit.
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var item: NSStatusItem!
     private let popover = NSPopover()
@@ -12,12 +12,13 @@ import SwiftUI
         NSApp.setActivationPolicy(.accessory)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         guard let button = item.button else { return }
-        let rabbit = NSImage(systemSymbolName: "hare.fill", accessibilityDescription: nil)
-        rabbit?.isTemplate = true
-        button.image = rabbit
-        if rabbit == nil { button.title = "🐇" }
-        button.toolTip = "CodeRabbit usage"
-        button.setAccessibilityLabel("CodeRabbit usage")
+        // A gauge, because the app shows several allowances, not CodeRabbit alone.
+        let gauge = NSImage(systemSymbolName: "gauge.with.needle", accessibilityDescription: nil)
+        gauge?.isTemplate = true
+        button.image = gauge
+        if gauge == nil { button.title = "%" }
+        button.toolTip = "MyUsage"
+        button.setAccessibilityLabel("MyUsage")
         button.action = #selector(togglePopover)
         button.target = self
         let content = NSHostingController(rootView: PopoverView(model: model))
@@ -59,7 +60,7 @@ import SwiftUI
                               cacheFailureDirectory: support.appending(path: "\(identifier)/FailedCacheWrites"),
                               legacyFiles: legacy)
         case .development:
-            let message = "DEV_STORES: this is not the installed RabbitBar.app, so Chrome's cookie store and the "
+            let message = "DEV_STORES: this is not the installed MyUsage.app, so Chrome's cookie store and the "
                 + "Keychain are not read. The session is kept in memory and preferences are separate.\n"
             FileHandle.standardError.write(Data(message.utf8))
             // A separate instance, never `.standard`, also keeps the cache's grant apart from the installed app's.
@@ -111,7 +112,7 @@ import SwiftUI
     func popoverDidClose(_ notification: Notification) { model.didClose() }
 }
 
-@main enum RabbitBarApp {
+@main enum MyUsageApp {
     @MainActor static func main() {
         let application = NSApplication.shared
         let delegate = AppDelegate()

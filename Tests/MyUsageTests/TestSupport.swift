@@ -1,5 +1,5 @@
 import XCTest
-@testable import RabbitBar
+@testable import MyUsage
 
 extension XCTestCase {
     /// Returns a marker directory for an isolated preferences suite and releases the cache's grants at teardown.
@@ -19,7 +19,7 @@ extension XCTestCase {
 
     /// Creates an isolated preferences suite that is removed at teardown.
     func isolatedDefaults() -> UserDefaults {
-        let suite = "RabbitBarTests." + UUID().uuidString
+        let suite = "MyUsageTests." + UUID().uuidString
         let store = UserDefaults(suiteName: suite)!
         addTeardownBlock { store.removePersistentDomain(forName: suite) }
         return store
