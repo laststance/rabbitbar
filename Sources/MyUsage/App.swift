@@ -88,7 +88,11 @@ import SwiftUI
             source: ClaudeConsoleAccounts(defaults: defaults, secrets: secrets, cookies: cookies,
                                           transport: URLSessionTransport(allowing: ClaudeConsole.rules)),
             text: ClaudeConsole.text)
-        return ProviderHub(models: [console])
+        let muse = ProviderModel(
+            source: MuseSession(defaults: defaults, secrets: secrets, cookies: cookies,
+                                transport: URLSessionTransport(allowing: MuseUsage.rules)),
+            text: MuseUsage.text)
+        return ProviderHub(models: [console, muse])
     }
 
     /// Quits the normal way on SIGTERM, which the installer sends before it replaces the app.

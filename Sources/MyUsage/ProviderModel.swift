@@ -39,6 +39,32 @@ enum ConnectResult: Equatable, Sendable {
     case unexpected(code: String)
 }
 
+extension ConnectResult {
+    /// The log event of a press that settled no account. The providers log it when a press added nothing.
+    var event: ProviderEvent {
+        switch self {
+        case .added, .renewed, .connected:
+            return ProviderEvent(account: nil, code: .ready, detail: nil)
+        case .overLimit:
+            return ProviderEvent(account: nil, code: .unavailable, detail: "status=account_limit")
+        case .problem(let problem):
+            return ProviderEvent(account: nil, code: problem.logCode, detail: problem.logDetail)
+        case .signInEnded:
+            return ProviderEvent(account: nil, code: .signInExpired, detail: nil)
+        case .noReadableOrganization:
+            return ProviderEvent(account: nil, code: .unavailable, detail: "status=no_api_organization")
+        case .noSignIn:
+            return ProviderEvent(account: nil, code: .noSignIn, detail: nil)
+        case .permissionNeeded:
+            return ProviderEvent(account: nil, code: .permissionNeeded, detail: nil)
+        case .chromeDataBlocked:
+            return ProviderEvent(account: nil, code: .chromeDataBlocked, detail: nil)
+        case .unexpected(let code):
+            return ProviderEvent(account: nil, code: .unexpected, detail: "error=\(code)")
+        }
+    }
+}
+
 /// One finished read of one account, reduced to what the log line says about it.
 struct ProviderEvent: Equatable, Sendable {
     /// The account's position in the section, counted from 1; `nil` for a provider with one account and for a

@@ -160,4 +160,27 @@ final class QuotaTests: XCTestCase {
         XCTAssertEqual(details, [nil, "status=billing_denied", "rule=console_amount", "status=503", nil,
                                  "error=keychain:locked"])
     }
+
+    // Value: protects=VoiceOver reads a credit row with what is left, the used share and when it ends, and an
+    //   allowance row with the used share once and when it resets; fails_when=the share is read twice or a
+    //   reset is called an end; why_new=the Muse row's value is the share itself; seam=none; no_claim=VoiceOver itself (text only)
+    func testVoiceOverReadsACreditRowAndAnAllowanceRowEachInItsOwnWords() {
+        // Arrange
+        let credit = (label: "API credit (Ultra)", used: 75.0, value: "$50.00 left", countdown: "16d 8h")
+        let allowance = (label: "Weekly", used: 9.0, value: "9% used", countdown: "3d 2h")
+
+        // Act
+        let spoken = [
+            QuotaCardView.spokenMeter(label: credit.label, usedPercent: credit.used, value: credit.value,
+                                      countdown: credit.countdown, kind: .credit),
+            QuotaCardView.spokenMeter(label: allowance.label, usedPercent: allowance.used, value: allowance.value,
+                                      countdown: allowance.countdown, kind: .allowance),
+            QuotaCardView.spokenMeter(label: allowance.label, usedPercent: allowance.used, value: allowance.value,
+                                      countdown: nil, kind: .allowance)
+        ]
+
+        // Assert
+        XCTAssertEqual(spoken, ["API credit (Ultra), $50.00 left, 75% used, ends in 16d 8h",
+                                "Weekly, 9% used, resets in 3d 2h", "Weekly, 9% used"])
+    }
 }

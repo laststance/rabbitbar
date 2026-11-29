@@ -158,8 +158,8 @@ struct QuotaCardView: View {
             }
             .font(.system(size: 12))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(label), \(value), \(Quota.percent(usedPercent)) used"
-                                + (countdown.map { ", ends in \($0)" } ?? ""))
+            .accessibilityLabel(Self.spokenMeter(label: label, usedPercent: usedPercent, value: value,
+                                                 countdown: countdown, kind: kind))
         case .amount(let label, let value):
             HStack(spacing: 8) {
                 Text(label).lineLimit(1)
@@ -169,6 +169,24 @@ struct QuotaCardView: View {
             .font(.system(size: 12))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(label), \(value)")
+        }
+    }
+
+    /// What VoiceOver says for one meter row, which it reads as a single element.
+    ///
+    /// A credit's value names the money left, so the used share is added; an allowance's value is the used
+    /// share already. A credit ends, an allowance resets.
+    ///
+    /// - Parameters:
+    ///   - value: The row's value text, such as `$50.00 left` or `9% used`.
+    ///   - countdown: The row's countdown text, or `nil` when the row has no end.
+    static func spokenMeter(label: String, usedPercent: Double, value: String, countdown: String?,
+                            kind: MeterKind) -> String {
+        switch kind {
+        case .credit:
+            return "\(label), \(value), \(Quota.percent(usedPercent)) used" + (countdown.map { ", ends in \($0)" } ?? "")
+        case .allowance:
+            return "\(label), \(value)" + (countdown.map { ", resets in \($0)" } ?? "")
         }
     }
 

@@ -1,0 +1,457 @@
+import XCTest
+@testable import MyUsage
+
+/// A scripted muse.ai: one deploy with one valid action id, a set of signed-in cookies, and its script files.
+///
+/// It answers the three kinds of request the session sends and counts them, so a test can say how often the
+/// action was searched for and whether a script file was fetched with the sign-in.
+private final class FakeMuse: @unchecked Sendable {
+    private let lock = NSLock()
+    private var action = "0123456789abcdef0123456789abcdef01234567"
+    private var signedIn: Set<String> = ["hatch_sess=fake-muse"]
+    private var postReply: HTTPReply?
+    private var everyActionIsStale = false
+    private var pages = 0
+    private var posted: [String] = []
+    private var chunkCookies: [String?] = []
+    private var onPage: (@Sendable () -> Void)?
+
+    /// The used share and the reset time the subscription answers with.
+    var percentUsed = 9
+    var resetsAt = 1_796_266_400
+
+    var pageRequests: Int { lock.withLock { pages } }
+    /// The action ids of every subscription request so far.
+    var postedActions: [String] { lock.withLock { posted } }
+    /// The `Cookie` header of every script file request so far.
+    var cookiesSentWithChunks: [String?] { lock.withLock { chunkCookies } }
+
+    /// muse.ai deploys: the action id changes.
+    func deploy(_ newAction: String) { lock.withLock { action = newAction } }
+    func signOut(_ cookie: String) { lock.withLock { _ = signedIn.remove(cookie) } }
+    /// Every subscription request gets this reply, whatever its action id.
+    func answerPosts(with reply: HTTPReply?) { lock.withLock { postReply = reply } }
+    /// The site changed so that no action id is accepted, not even the one its scripts name.
+    func refuseEveryAction() { lock.withLock { everyActionIsStale = true } }
+    /// Runs when the page is fetched, for a test that lets time pass during a search.
+    func whenThePageIsFetched(_ work: @escaping @Sendable () -> Void) { lock.withLock { onPage = work } }
+
+    var transport: ScriptedSiteTransport {
+        ScriptedSiteTransport { [self] request in try answer(request) }
+    }
+
+    private func answer(_ request: URLRequest) throws -> HTTPReply {
+        let cookie = request.value(forHTTPHeaderField: "Cookie")
+        let path = request.url?.path ?? ""
+        if request.httpMethod == "POST" {
+            let sent = request.value(forHTTPHeaderField: "Next-Action") ?? ""
+            let (reply, valid, known, stale) = lock.withLock { () -> (HTTPReply?, String, Bool, Bool) in
+                posted.append(sent)
+                return (postReply, action, signedIn.contains(cookie ?? ""), everyActionIsStale)
+            }
+            if let reply { return reply }
+            guard known else { return HTTPReply(status: 401, body: Data(#"{"error":"Authentication required"}"#.utf8)) }
+            guard sent == valid, !stale else { return HTTPReply(status: 404, body: Data("Server action not found.".utf8)) }
+            let body = "0:{\"b\":\"fake-build\"}\n1:{\"success\":true,\"subscription\":{\"tier\":{\"name\":\"Muse Free\"},\"usage\":{\"percentUsed\":\(percentUsed),\"resetsAt\":\(resetsAt)},\"usageRowValueLabel\":\"\(percentUsed)% used\"}}\n"
+            return HTTPReply(status: 200, body: Data(body.utf8))
+        }
+        if path == "/" {
+            let (known, work) = lock.withLock { () -> (Bool, (@Sendable () -> Void)?) in
+                pages += 1
+                return (signedIn.contains(cookie ?? ""), onPage)
+            }
+            work?()
+            guard known else { return HTTPReply(status: 307, headers: ["Location": "https://auth.muse.ai/login"]) }
+            return HTTPReply(status: 200, body: Data(#"<script src="/_next/static/chunks/app.js"></script><script src="/_next/static/chunks/loader.js"></script>"#.utf8))
+        }
+        let valid = lock.withLock { () -> String in
+            chunkCookies.append(cookie)
+            return action
+        }
+        switch path {
+        case "/_next/static/chunks/app.js":
+            return HTTPReply(status: 200, body: Data(#"e.A(434304).then(({preloadHatchSettingsData:e})=>e({}))"#.utf8))
+        case "/_next/static/chunks/loader.js":
+            return HTTPReply(status: 200, body: Data(#"},56115,s=>{s.v(t=>Promise.all(["static/chunks/other.js"]))},434304,s=>{s.v(t=>Promise.all(["static/chunks/settings.js"].map(t=>s.l(t))))}"#.utf8))
+        case "/_next/static/chunks/settings.js":
+            return HTTPReply(status: 200, body: Data(#"(0,d.createServerReference)("\#(valid)",d.callServer,void 0,d.findSourceMapURL,"fetchSubscriptionAction")"#.utf8))
+        default:
+            return HTTPReply(status: 404)
+        }
+    }
+}
+
+/// When MyUsage reads Muse, how it finds muse.ai's subscription action again after a deploy, and what it keeps.
+///
+/// Chrome, the Keychain and muse.ai are scripted. Every cookie value is fake.
+final class MuseSessionTests: XCTestCase {
+    private let firstAction = "0123456789abcdef0123456789abcdef01234567"
+    private let secondAction = "89abcdef0123456789abcdef0123456789abcdef"
+
+    private func session(_ value: String = "fake-muse") -> SiteCookieSession {
+        SiteCookieSession(cookies: [SiteCookie(name: "hatch_sess", value: value, expires: nil)])
+    }
+
+    private struct Fakes {
+        let muse: MuseSession
+        let site: FakeMuse
+        let cookies: ScriptedSiteCookieStore
+        let secrets: CountingSecretStore
+        let defaults: UserDefaults
+        let clock: ManualClock
+    }
+
+    private func make(sessions: [SiteCookieSession]? = nil, site: FakeMuse = FakeMuse()) -> Fakes {
+        let cookies = ScriptedSiteCookieStore(sessions ?? [session()])
+        let secrets = CountingSecretStore()
+        let defaults = isolatedDefaults()
+        let clock = ManualClock()
+        let muse = MuseSession(defaults: defaults, secrets: secrets, cookies: cookies, transport: site.transport,
+                               clock: { clock.now })
+        return Fakes(muse: muse, site: site, cookies: cookies, secrets: secrets, defaults: defaults, clock: clock)
+    }
+
+    /// Connects Muse through one press and returns the fakes.
+    private func connected(site: FakeMuse = FakeMuse()) async -> Fakes {
+        let fakes = make(site: site)
+        _ = await fakes.muse.connect(now: fakes.clock.now)
+        return fakes
+    }
+
+    // MARK: Connect Muse
+
+    // Value: protects=a signed-out Chrome profile does not hide the profile that is signed in; the card shows
+    //   and the sign-in is stored; fails_when=the first profile's 401 ends the press; why_new=new provider;
+    //   seam=none; no_claim=real Chrome and the real muse.ai (scripted)
+    func testConnectUsesTheFirstProfileWhoseSignInWorks() async {
+        // Arrange
+        let fakes = make(sessions: [session("fake-signed-out"), session()])
+
+        // Act
+        let outcome = await fakes.muse.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .connected)
+        XCTAssertEqual(outcome.snapshot.cards.map(\.badge), ["Free"])
+        XCTAssertEqual(outcome.snapshot.cards.first?.lines, [
+            .meter(label: "Weekly", usedPercent: 9, value: "9% used", ends: Date(timeIntervalSince1970: 1_796_266_400),
+                   kind: .allowance)])
+        XCTAssertTrue(outcome.snapshot.connected)
+        XCTAssertEqual(fakes.secrets.accounts, ["muse"])
+        XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), firstAction)
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .ready, detail: nil)])
+    }
+
+    // Value: protects=without a muse.ai sign-in in Chrome the press says so and stores nothing;
+    //   fails_when=an empty or signed-out Chrome leaves Muse marked connected; why_new=new provider; seam=none;
+    //   no_claim=real Chrome (scripted store)
+    func testWithoutASignInInChromeThePressStoresNothing() async {
+        // Arrange
+        let empty = make(sessions: [])
+        let signedOut = make(sessions: [session("fake-signed-out")])
+
+        // Act
+        let results = [await empty.muse.connect(now: empty.clock.now), await signedOut.muse.connect(now: signedOut.clock.now)]
+
+        // Assert
+        XCTAssertEqual(results.map(\.result), [.noSignIn, .noSignIn])
+        XCTAssertEqual(results.map(\.snapshot), [ProviderSnapshot(), ProviderSnapshot()])
+        XCTAssertEqual(empty.secrets.accounts + signedOut.secrets.accounts, [])
+        XCTAssertEqual(results[0].events, [ProviderEvent(account: nil, code: .noSignIn, detail: nil)])
+    }
+
+    // Value: protects=a sign-in that cannot be saved leaves Muse not connected; fails_when=a card stays that
+    //   no refresh can read; why_new=found by the outside review; seam=none; no_claim=the real Keychain (scripted failure)
+    func testASignInThatCannotBeSavedLeavesMuseNotConnected() async {
+        // Arrange
+        let fakes = make()
+        fakes.secrets.failSaves(with: .failed(code: "keychain:add:-25299"))
+
+        // Act
+        let outcome = await fakes.muse.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .unexpected(code: "keychain:add:-25299"))
+        XCTAssertEqual(outcome.snapshot, ProviderSnapshot())
+    }
+
+    // Value: protects=the sign-in is kept in the Keychain only; fails_when=a cookie value is written to
+    //   preferences; why_new=new stored records; seam=none; no_claim=the real Keychain (memory store)
+    func testPreferencesHoldTheReadingAndNoCookieValue() async throws {
+        // Arrange
+        let fakes = await connected()
+
+        // Act
+        let preferences = String(decoding: try XCTUnwrap(fakes.defaults.data(forKey: MuseSession.readingKey)), as: UTF8.self)
+        let keychain = String(decoding: fakes.secrets.allBytes, as: UTF8.self)
+
+        // Assert
+        XCTAssertTrue(preferences.contains("Weekly"))
+        XCTAssertFalse(preferences.contains("fake-muse"))
+        XCTAssertTrue(keychain.contains("fake-muse"))
+    }
+
+    // MARK: Finding the action again
+
+    // Value: protects=while muse.ai has not deployed, a refresh is one request and no search;
+    //   fails_when=every refresh downloads the site's script files; why_new=new provider; seam=none; no_claim=real traffic
+    func testAStoredActionThatStillWorksNeedsNoSearch() async {
+        // Arrange
+        let fakes = await connected()
+        let pagesAfterConnect = fakes.site.pageRequests
+
+        // Act
+        let outcome = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .ready, detail: nil)])
+        XCTAssertEqual(fakes.site.pageRequests, pagesAfterConnect)
+        XCTAssertEqual(fakes.site.postedActions.last, firstAction)
+    }
+
+    // Value: protects=after a deploy the new action is found with exactly one search and one retry, and the
+    //   numbers come back without the owner; fails_when=a deploy ends as an error or searches in a loop;
+    //   why_new=new provider; seam=none; no_claim=today's muse.ai build (scripted site)
+    func testAfterADeployTheNewActionIsFoundWithOneSearchAndOneRetry() async {
+        // Arrange
+        let fakes = await connected()
+        let pagesBefore = fakes.site.pageRequests
+        let postsBefore = fakes.site.postedActions.count
+        fakes.site.deploy(secondAction)
+        fakes.site.percentUsed = 12
+
+        // Act
+        let outcome = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.problems, [:])
+        XCTAssertEqual(outcome.snapshot.cards.first?.lines.first,
+                       .meter(label: "Weekly", usedPercent: 12, value: "12% used",
+                              ends: Date(timeIntervalSince1970: 1_796_266_400), kind: .allowance))
+        XCTAssertEqual(fakes.site.pageRequests - pagesBefore, 1)
+        XCTAssertEqual(Array(fakes.site.postedActions.dropFirst(postsBefore)), [firstAction, secondAction])
+        XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), secondAction)
+    }
+
+    // Value: protects=when the action the scripts name is refused as well, the card says muse.ai changed and
+    //   the stored id is dropped; fails_when=the read retries forever or keeps a dead id; why_new=new provider;
+    //   seam=none; no_claim=muse.ai's real changes
+    func testWhenTheFoundActionIsRefusedAsWellTheCardSaysMuseChanged() async {
+        // Arrange
+        let fakes = await connected()
+        let pagesBefore = fakes.site.pageRequests
+        fakes.site.refuseEveryAction()
+
+        // Act
+        let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+        XCTAssertEqual(outcome.snapshot.cards.count, 1)
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .formatChanged, detail: "rule=muse_action")])
+        XCTAssertEqual(fakes.site.pageRequests - pagesBefore, 1)
+        XCTAssertNil(fakes.defaults.string(forKey: MuseSession.actionKey))
+    }
+
+    // Value: protects=after a failed search the schedule does not search again for six hours, and Refresh
+    //   does; fails_when=megabytes are downloaded every 30 minutes; why_new=engineering review; seam=none;
+    //   no_claim=real traffic (scripted site)
+    func testAfterAFailedSearchTheScheduleWaitsSixHoursAndRefreshDoesNot() async {
+        // Arrange
+        let fakes = await connected()
+        fakes.site.refuseEveryAction()
+        _ = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+        let pagesAfterTheFailure = fakes.site.pageRequests
+
+        // Act
+        fakes.clock.advance(3_600)
+        _ = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        _ = await fakes.muse.refresh(.popover, now: fakes.clock.now)
+        let duringTheWait = fakes.site.pageRequests - pagesAfterTheFailure
+        fakes.clock.advance(5 * 3_600 + 1)
+        _ = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        let afterTheWait = fakes.site.pageRequests - pagesAfterTheFailure
+        _ = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+        let afterRefresh = fakes.site.pageRequests - pagesAfterTheFailure
+
+        // Assert
+        XCTAssertEqual([duringTheWait, afterTheWait, afterRefresh], [0, 1, 2])
+    }
+
+    // Value: protects=a script file is never fetched with the sign-in; fails_when=the cookies travel to
+    //   static files; why_new=new provider; seam=none; no_claim=none beyond protects
+    func testNoScriptFileIsFetchedWithTheSignIn() async {
+        // Arrange
+        let fakes = make()
+
+        // Act
+        _ = await fakes.muse.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(fakes.site.cookiesSentWithChunks, [nil, nil, nil])
+    }
+
+    // Value: protects=a search that takes longer than a minute ends as offline; fails_when=a slow site holds
+    //   a read open; why_new=new provider; seam=none; no_claim=real waiting (clock moved by the scripted site)
+    func testASearchThatTakesLongerThanAMinuteEndsAsOffline() async {
+        // Arrange
+        let fakes = make()
+        let clock = fakes.clock
+        fakes.site.whenThePageIsFetched { clock.advance(61) }
+
+        // Act
+        let outcome = await fakes.muse.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .problem(.offline))
+        XCTAssertFalse(outcome.snapshot.connected)
+    }
+
+    // MARK: Refresh
+
+    // Value: protects=a sign-in muse.ai no longer accepts shows as ended, keeps the last reading and starts
+    //   no search; fails_when=a sign-out is taken for a deploy; why_new=new provider; seam=none; no_claim=muse.ai's real status codes
+    func testAnEndedSignInKeepsTheLastReadingAndStartsNoSearch() async {
+        // Arrange
+        let fakes = await connected()
+        let pagesBefore = fakes.site.pageRequests
+        fakes.site.signOut("hatch_sess=fake-muse")
+
+        // Act
+        let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.problems, ["muse": .signInEnded])
+        XCTAssertEqual(outcome.snapshot.cards.count, 1)
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .signInExpired, detail: nil)])
+        XCTAssertEqual(fakes.site.pageRequests, pagesBefore)
+    }
+
+    // Value: protects=a busy server, a rate limit and a bot challenge keep the stored action and start no
+    //   search; fails_when=a 503 throws the working id away; why_new=engineering review; seam=none;
+    //   no_claim=muse.ai's real status codes
+    func testABusyServerARateLimitAndAChallengeKeepTheStoredActionAndStartNoSearch() async {
+        // Arrange
+        let replies = [HTTPReply(status: 503), HTTPReply(status: 429, headers: ["Retry-After": "600"]),
+                       HTTPReply(status: 403, headers: ["x-vercel-mitigated": "challenge"])]
+
+        // Act
+        var problems: [QuotaProblem?] = []
+        var searches: [Int] = []
+        var keptActions: [String?] = []
+        for reply in replies {
+            let fakes = await connected()
+            let pagesBefore = fakes.site.pageRequests
+            fakes.site.answerPosts(with: reply)
+            let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+            problems.append(outcome.snapshot.problems["muse"])
+            searches.append(fakes.site.pageRequests - pagesBefore)
+            keptActions.append(fakes.defaults.string(forKey: MuseSession.actionKey))
+        }
+
+        // Assert
+        XCTAssertEqual(problems, [.unavailable(status: "503"), .unavailable(status: "429"), .unavailable(status: "challenge")])
+        XCTAssertEqual(searches, [0, 0, 0])
+        XCTAssertEqual(keptActions, [firstAction, firstAction, firstAction])
+    }
+
+    // Value: protects=after a rate limit the schedule waits as long as muse.ai asked, and Refresh still asks;
+    //   fails_when=a rate-limited account is asked every 30 minutes; why_new=engineering review; seam=none;
+    //   no_claim=muse.ai's real limits
+    func testAfterARateLimitTheScheduleWaitsAndRefreshStillAsks() async {
+        // Arrange
+        let fakes = await connected()
+        fakes.site.answerPosts(with: HTTPReply(status: 429, headers: ["Retry-After": "600"]))
+        _ = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+        let postsBefore = fakes.site.postedActions.count
+
+        // Act
+        fakes.clock.advance(300)
+        let scheduled = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        let afterSchedule = fakes.site.postedActions.count - postsBefore
+        _ = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+        let afterRefresh = fakes.site.postedActions.count - postsBefore
+
+        // Assert
+        XCTAssertEqual(scheduled.events, [ProviderEvent(account: nil, code: .unavailable, detail: "status=429")])
+        XCTAssertEqual([afterSchedule, afterRefresh], [0, 1])
+    }
+
+    // Value: protects=a Keychain item that is gone shows as an ended sign-in and a silent network as offline,
+    //   both with the last reading; fails_when=the card disappears; why_new=new provider; seam=none;
+    //   no_claim=the real Keychain and network (scripted)
+    func testAMissingKeychainItemAndASilentNetworkKeepTheLastReading() async {
+        // Arrange
+        let missing = await connected()
+        missing.secrets.drop("muse")
+        let silent = await connected()
+        silent.site.answerPosts(with: nil)
+        let silentTransportMuse = MuseSession(defaults: silent.defaults, secrets: silent.secrets, cookies: silent.cookies,
+                                              transport: ScriptedSiteTransport { _ in throw URLError(.timedOut) },
+                                              clock: { silent.clock.now })
+
+        // Act
+        let afterLoss = await missing.muse.refresh(.refresh, now: missing.clock.now)
+        let afterSilence = await silentTransportMuse.refresh(.scheduled, now: silent.clock.now)
+
+        // Assert
+        XCTAssertEqual(afterLoss.snapshot.problems, ["muse": .signInEnded])
+        XCTAssertEqual(afterSilence.snapshot.problems, ["muse": .offline])
+        XCTAssertEqual(afterLoss.snapshot.cards.count + afterSilence.snapshot.cards.count, 2)
+    }
+
+    // Value: protects=Disconnect deletes the sign-in and the reading; fails_when=the Keychain item or the
+    //   card survives; why_new=new provider; seam=none; no_claim=the real Keychain (memory store)
+    func testDisconnectDeletesTheSignInAndTheReading() async {
+        // Arrange
+        let fakes = await connected()
+
+        // Act
+        let snapshot = await fakes.muse.remove("muse")
+        let afterRefresh = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(snapshot, ProviderSnapshot())
+        XCTAssertEqual(fakes.secrets.accounts, [])
+        XCTAssertNil(fakes.defaults.data(forKey: MuseSession.readingKey))
+        XCTAssertEqual(afterRefresh.events, [])
+    }
+
+    // MARK: The press rule
+
+    // Value: protects=while Muse is not connected, launching, opening, Refresh and the schedule touch neither
+    //   Chrome nor the Keychain nor the network; fails_when=anything is read before the press; why_new=new
+    //   provider; seam=none; no_claim=the real stores (counting fakes)
+    func testWhileNotConnectedNothingIsReadFromChromeTheKeychainOrTheNetwork() async {
+        // Arrange
+        let fakes = make()
+
+        // Act
+        let snapshot = await fakes.muse.snapshot()
+        _ = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        _ = await fakes.muse.refresh(.popover, now: fakes.clock.now)
+        _ = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(snapshot, ProviderSnapshot())
+        XCTAssertEqual(fakes.cookies.readCount, 0)
+        XCTAssertEqual(fakes.secrets.callCount, 0)
+        XCTAssertEqual(fakes.site.postedActions.count + fakes.site.pageRequests, 0)
+    }
+
+    // Value: protects=once connected, refreshes use the stored sign-in and never look in Chrome;
+    //   fails_when=a background read opens Chrome's cookie store; why_new=new provider; seam=none;
+    //   no_claim=the real cookie store (counting fake)
+    func testOnceConnectedRefreshNeverLooksInChrome() async {
+        // Arrange
+        let fakes = await connected()
+
+        // Act
+        _ = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+        _ = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(fakes.cookies.readCount, 1)
+        XCTAssertEqual(fakes.cookies.interactiveFlags, [true])
+    }
+}

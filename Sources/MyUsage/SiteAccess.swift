@@ -274,6 +274,16 @@ struct KeychainSecretStore: SecretStore {
     }
 }
 
+extension HTTPReply {
+    /// Whether the reply is a bot-challenge page of the host's edge network and not an answer of the service.
+    ///
+    /// Cloudflare marks such a reply with `cf-mitigated` and Vercel with `x-vercel-mitigated`, whatever the
+    /// status. The new providers report it as unavailable: it says nothing about the sign-in.
+    var isBotChallenge: Bool {
+        header("cf-mitigated") != nil || header("x-vercel-mitigated") != nil
+    }
+}
+
 /// A log-safe name for a failure of Chrome's store or of the Keychain: a seam's own code, never a description.
 ///
 /// The new providers call it to fill ``QuotaProblem/unexpected(code:)``.

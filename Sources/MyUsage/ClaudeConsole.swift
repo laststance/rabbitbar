@@ -475,7 +475,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
             // Chrome held sign-ins, and every one was rejected.
             result = .signInEnded
         }
-        if events.isEmpty { events = [Self.event(for: result)] }
+        if events.isEmpty { events = [result.event] }
         return ProviderOutcome(snapshot: current(), events: events, result: result)
     }
 
@@ -592,7 +592,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
         do { reply = try await transport.send(request, timeout: limit) }
         catch { return .problem(.offline) }
         // A bot-challenge page says nothing about the sign-in, whatever its status.
-        if reply.header("cf-mitigated") != nil { return .problem(.unavailable(status: "challenge")) }
+        if reply.isBotChallenge { return .problem(.unavailable(status: "challenge")) }
         switch reply.status {
         case 200: return .body(reply.body)
         case 401: return .rejected
@@ -642,31 +642,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
 
     /// A press that ended before any account was settled.
     private func ended(_ result: ConnectResult) -> ProviderOutcome {
-        ProviderOutcome(snapshot: current(), events: [Self.event(for: result)], result: result)
-    }
-
-    /// The log event of a press that settled no account.
-    private static func event(for result: ConnectResult) -> ProviderEvent {
-        switch result {
-        case .added, .renewed, .connected:
-            return ProviderEvent(account: nil, code: .ready, detail: nil)
-        case .overLimit:
-            return ProviderEvent(account: nil, code: .unavailable, detail: "status=account_limit")
-        case .problem(let problem):
-            return ProviderEvent(account: nil, code: problem.logCode, detail: problem.logDetail)
-        case .signInEnded:
-            return ProviderEvent(account: nil, code: .signInExpired, detail: nil)
-        case .noReadableOrganization:
-            return ProviderEvent(account: nil, code: .unavailable, detail: "status=no_api_organization")
-        case .noSignIn:
-            return ProviderEvent(account: nil, code: .noSignIn, detail: nil)
-        case .permissionNeeded:
-            return ProviderEvent(account: nil, code: .permissionNeeded, detail: nil)
-        case .chromeDataBlocked:
-            return ProviderEvent(account: nil, code: .chromeDataBlocked, detail: nil)
-        case .unexpected(let code):
-            return ProviderEvent(account: nil, code: .unexpected, detail: "error=\(code)")
-        }
+        ProviderOutcome(snapshot: current(), events: [result.event], result: result)
     }
 
     /// The name of the validation rule behind a decoding failure.
