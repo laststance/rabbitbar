@@ -18,7 +18,7 @@ private final class FakeMuse: @unchecked Sendable {
     private var namesOversizedChunk = false
     private var namesNoSubscriptionAction = false
     private var lostScriptFiles: Set<String> = []
-    private var scriptFileStatuses: [String: Int] = [:]
+    private var scriptFileReplies: [String: HTTPReply] = [:]
 
     /// The used share and the reset time the subscription answers with.
     var percentUsed = 9
@@ -45,13 +45,15 @@ private final class FakeMuse: @unchecked Sendable {
     func renameTheSubscriptionAction() { lock.withLock { namesNoSubscriptionAction = true } }
     /// The network keeps one script file back: its request gets no reply.
     func loseTheReply(ofScriptFile path: String) { lock.withLock { _ = lostScriptFiles.insert(path) } }
-    /// One script file is answered with this status and without a body.
-    func answerScriptFile(_ path: String, withStatus status: Int) { lock.withLock { scriptFileStatuses[path] = status } }
+    /// One script file is answered with this status and these headers, and without a body.
+    func answerScriptFile(_ path: String, withStatus status: Int, headers: [String: String] = [:]) {
+        lock.withLock { scriptFileReplies[path] = HTTPReply(status: status, headers: headers) }
+    }
     /// The network is back: every script file is answered as the deploy has it.
     func deliverEveryScriptFile() {
         lock.withLock {
             lostScriptFiles = []
-            scriptFileStatuses = [:]
+            scriptFileReplies = [:]
         }
     }
     /// Runs when the page is fetched, for a test that lets time pass during a search.
@@ -89,13 +91,13 @@ private final class FakeMuse: @unchecked Sendable {
             let first = oversized ? #"<script src="/_next/static/chunks/oversized.js"></script>"# : ""
             return HTTPReply(status: 200, body: Data((first + #"<script src="/_next/static/chunks/app.js"></script><script src="/_next/static/chunks/loader.js"></script>"#).utf8))
         }
-        let (valid, lost, status) = lock.withLock { () -> (String, Bool, Int?) in
+        let (valid, lost, scripted) = lock.withLock { () -> (String, Bool, HTTPReply?) in
             chunkCookies.append(cookie)
-            return (action, lostScriptFiles.contains(path), scriptFileStatuses[path])
+            return (action, lostScriptFiles.contains(path), scriptFileReplies[path])
         }
         // The network kept the file back: no reply at all, or a status without a body.
         if lost { throw URLError(.timedOut) }
-        if let status { return HTTPReply(status: status) }
+        if let scripted { return scripted }
         switch path {
         case "/_next/static/chunks/app.js":
             return HTTPReply(status: 200, body: Data(#"e.A(434304).then(({preloadHatchSettingsData:e})=>e({}))"#.utf8))
@@ -213,7 +215,7 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(outcome.result, .noSignIn)
         XCTAssertEqual(fakes.site.pageRequests, 0)
         XCTAssertEqual(fakes.site.postedActions, ["0000000000000000000000000000000000000000"])
-        XCTAssertNil(fakes.defaults.object(forKey: MuseSession.discoveryFailedKey))
+        XCTAssertNil(fakes.defaults.object(forKey: MuseSession.searchHeldUntilKey))
     }
 
     // Value: protects=a sign-in that cannot be saved leaves Muse not connected; fails_when=a card stays that
@@ -567,11 +569,11 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), firstAction)
     }
 
-    // Value: protects=Connect Muse that muse.ai refuses with 403 says so and stores nothing;
-    //   fails_when=the press says "No Muse sign-in was found in Chrome" while Chrome is signed in;
-    //   why_new=found by the pre-landing review: a 403 passed every profile over as signed out; seam=none;
-    //   no_claim=muse.ai's real answer to a request it refuses (scripted)
-    func testAPressThatMuseRefusesWith403SaysSoAndDoesNotClaimThatNoSignInWasFound() async {
+    // Value: protects=Connect Muse that muse.ai refuses with 403, also with the action its scripts name, says
+    //   that Muse changed and stores nothing; fails_when=the press says "No Muse sign-in was found in Chrome"
+    //   while Chrome is signed in; why_new=found by the pre-landing review: a 403 passed every profile over
+    //   as signed out; seam=none; no_claim=muse.ai's real answer to a request it refuses (scripted)
+    func testAPressThatMuseRefusesWith403SaysThatMuseChangedAndNotThatNoSignInWasFound() async {
         // Arrange
         let fakes = make()
         fakes.site.answerPosts(with: HTTPReply(status: 403))
@@ -580,17 +582,45 @@ final class MuseSessionTests: XCTestCase {
         let outcome = await fakes.muse.connect(now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(outcome.result, .problem(.unavailable(status: "403")))
-        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .unavailable, detail: "status=403")])
+        XCTAssertEqual(outcome.result, .problem(.formatChanged(rule: "muse_action")))
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .formatChanged, detail: "rule=muse_action")])
         XCTAssertEqual(fakes.secrets.accounts, [])
         XCTAssertFalse(outcome.snapshot.connected)
     }
 
-    // Value: protects=a search that the network kept a script file from ends as that network problem, and
-    //   the next read searches again; fails_when=a dropped connection or a busy server during the search reads
-    //   as "Muse changed its data" and holds the search back for six hours; why_new=found by the pre-landing
-    //   review: a script file that failed counted as empty; seam=none; no_claim=muse.ai's real script files (scripted)
-    func testASearchThatTheNetworkKeptAScriptFileFromIsNotAChangedSite() async {
+    // Value: protects=when muse.ai refuses with 403 the action a search just found, the card says that Muse
+    //   changed and the reads the owner did not ask for leave the search alone for six hours;
+    //   fails_when=every scheduled read and every opening of the popover downloads the script files again for
+    //   as long as muse.ai keeps refusing; why_new=found by the second review round: once a 403 stopped
+    //   counting as a sign-out, nothing held this search back; seam=none; no_claim=muse.ai's real answers (scripted)
+    func testAfterAFoundActionIsRefusedWith403TheScheduleDoesNotSearchAgainForSixHours() async {
+        // Arrange: no action id is known any more, and muse.ai refuses every request for the subscription with 403.
+        let fakes = await connected()
+        fakes.defaults.removeObject(forKey: MuseSession.actionKey)
+        fakes.site.answerPosts(with: HTTPReply(status: 403))
+        let first = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        let pagesAfterTheSearch = fakes.site.pageRequests
+
+        // Act
+        fakes.clock.advance(6 * 3600 - 1)
+        let held = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        let pagesWhileHeld = fakes.site.pageRequests
+        fakes.clock.advance(1)
+        _ = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(first.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+        XCTAssertEqual(held.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+        XCTAssertEqual(pagesWhileHeld - pagesAfterTheSearch, 0)
+        XCTAssertEqual(fakes.site.pageRequests - pagesWhileHeld, 1)
+    }
+
+    // Value: protects=a search that the network kept a script file from ends as that network problem, waits
+    //   half an hour and then searches again; fails_when=a dropped connection or a busy server during the
+    //   search reads as "Muse changed its data" and holds the search back for six hours, or every opening of
+    //   the popover downloads the script files again; why_new=found by the pre-landing review: a script file
+    //   that failed counted as empty; the wait by its second round; seam=none; no_claim=muse.ai's real script files (scripted)
+    func testASearchThatTheNetworkKeptAScriptFileFromIsNotAChangedSiteAndIsTriedAgainAfterHalfAnHour() async {
         // Arrange: muse.ai deploys, and the file that names the new action does not arrive.
         let dropped = await connected()
         dropped.site.deploy(secondAction)
@@ -602,16 +632,50 @@ final class MuseSessionTests: XCTestCase {
         // Act
         let outcomes = [await dropped.muse.refresh(.scheduled, now: dropped.clock.now),
                         await busy.muse.refresh(.scheduled, now: busy.clock.now)]
-        let heldBack = [dropped, busy].map { $0.defaults.object(forKey: MuseSession.discoveryFailedKey) != nil }
-        // The network is back: the schedule's next read searches again at once.
+        // The network is back at once, and the popover opens a minute before the half hour is over.
         dropped.site.deliverEveryScriptFile()
+        let requestsAfterTheSearch = dropped.site.pageRequests + dropped.site.postedActions.count
+        dropped.clock.advance(30 * 60 - 1)
+        let tooEarly = await dropped.muse.refresh(.popover, now: dropped.clock.now)
+        let requestsTooEarly = dropped.site.pageRequests + dropped.site.postedActions.count
+        dropped.clock.advance(1)
         let afterwards = await dropped.muse.refresh(.scheduled, now: dropped.clock.now)
 
         // Assert
         XCTAssertEqual(outcomes.map(\.snapshot.problems), [["muse": .offline], ["muse": .unavailable(status: "503")]])
-        XCTAssertEqual(heldBack, [false, false])
+        XCTAssertEqual(tooEarly.snapshot.problems, ["muse": .offline])
+        XCTAssertEqual(requestsTooEarly - requestsAfterTheSearch, 0)
         XCTAssertEqual(afterwards.snapshot.problems, [:])
         XCTAssertEqual(dropped.defaults.string(forKey: MuseSession.actionKey), secondAction)
+    }
+
+    // Value: protects=a 429 on a script file holds back the reads the owner did not ask for as long as muse.ai
+    //   asked, at most an hour, and Refresh still searches; fails_when=the schedule keeps downloading script
+    //   files from a server that asked MyUsage to slow down, against what the README says about 429;
+    //   why_new=found by the second review round: only a 429 on the action itself set the wait; seam=none;
+    //   no_claim=muse.ai's real limits (scripted)
+    func testARateLimitOnAScriptFileHoldsTheUnaskedReadsBackAsLongAsMuseAsked() async {
+        // Arrange: muse.ai deploys and answers the file that names the new action with 429 for 50 minutes.
+        let fakes = await connected()
+        fakes.site.deploy(secondAction)
+        fakes.site.answerScriptFile("/_next/static/chunks/settings.js", withStatus: 429, headers: ["Retry-After": "3000"])
+
+        // Act
+        let limited = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        fakes.site.deliverEveryScriptFile()
+        let requestsAfterTheSearch = fakes.site.pageRequests + fakes.site.postedActions.count
+        fakes.clock.advance(2999)
+        let waiting = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        let requestsWhileWaiting = fakes.site.pageRequests + fakes.site.postedActions.count
+        fakes.clock.advance(1)
+        let afterwards = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(limited.snapshot.problems, ["muse": .unavailable(status: "429")])
+        XCTAssertEqual(waiting.snapshot.problems, ["muse": .unavailable(status: "429")])
+        XCTAssertEqual(requestsWhileWaiting - requestsAfterTheSearch, 0)
+        XCTAssertEqual(afterwards.snapshot.problems, [:])
+        XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), secondAction)
     }
 
     // Value: protects=Disconnect deletes the sign-in and the reading; fails_when=the Keychain item or the

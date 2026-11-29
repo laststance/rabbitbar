@@ -243,17 +243,21 @@ actor MuseSession: QuotaSource {
     /// Name of the Keychain item that holds the sign-in.
     static let secretName = "muse"
     /// Preference keys: the last card with its problem, whether a sign-in is stored, the action id that last
-    /// worked, and when a search for the action last failed.
+    /// worked, and until when reads the owner did not ask for leave the search for the action alone.
     static let readingKey = "muse-reading-v1"
     static let connectedKey = "muse-connected-v1"
     static let actionKey = "muse-action-id-v1"
-    static let discoveryFailedKey = "muse-discovery-failed-v1"
+    static let searchHeldUntilKey = "muse-search-held-until-v1"
     /// The longest one request may take.
     static let requestLimit: TimeInterval = 20
     /// The longest a whole search for the action may take.
     static let discoveryLimit: TimeInterval = 60
-    /// How long reads the owner did not ask for leave a failed search alone.
+    /// How long reads the owner did not ask for leave the search alone after one that showed that muse.ai
+    /// changed: its scripts no longer name the action, or muse.ai refuses the action they name.
     static let discoveryWait: TimeInterval = 6 * 3600
+    /// How long they leave it alone after a search that the network cut short. It is the schedule's own
+    /// interval, so a popover that opens in between does not download the script files again.
+    static let searchRetryWait: TimeInterval = 30 * 60
 
     /// The last card and what kept it from being refreshed, as preferences hold them. No sign-in is in it.
     private struct StoredReading: Codable {
@@ -340,12 +344,7 @@ actor MuseSession: QuotaSource {
         guard let stored, let session = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
               let cookie = session.header(now: clock()) else { return finished(.signInEnded) }
         // After a failed search the schedule and the popover wait; Refresh always may search.
-        var mayDiscover = trigger == .refresh
-        if !mayDiscover {
-            let failed = defaults.object(forKey: Self.discoveryFailedKey) as? Date
-            mayDiscover = failed.map { clock().timeIntervalSince($0) >= Self.discoveryWait } ?? true
-        }
-        let outcome = await read(cookie: cookie, mayDiscover: mayDiscover)
+        let outcome = await read(cookie: cookie, mayDiscover: trigger == .refresh || searchIsDue())
         // Disconnect may have run while the request was on the way; then its result is dropped.
         guard defaults.bool(forKey: Self.connectedKey) else { return ProviderOutcome(snapshot: current()) }
         switch outcome {
@@ -378,7 +377,9 @@ actor MuseSession: QuotaSource {
     ///   - cookie: The `Cookie` header of the sign-in.
     ///   - mayDiscover: Whether a search for the action may run when the stored id is refused or missing.
     private func read(cookie: String, mayDiscover: Bool) async -> Reading {
-        let cannotSearch = Reading.problem(.formatChanged(rule: ProviderRule.museAction.rawValue))
+        let changed = QuotaProblem.formatChanged(rule: ProviderRule.museAction.rawValue)
+        // While a failed search holds the next one back, a read repeats what that search ended with.
+        let cannotSearch = Reading.problem(reading().problem ?? changed)
         if let action = defaults.string(forKey: Self.actionKey) {
             switch await ask(action: action, cookie: cookie) {
             case .stale: break
@@ -407,23 +408,47 @@ actor MuseSession: QuotaSource {
         switch await discover(cookie: cookie) {
         case .signedOut: return .signedOut
         case .problem(let problem):
-            if case .formatChanged = problem { defaults.set(clock(), forKey: Self.discoveryFailedKey) }
+            // A search that failed holds the next one back, whatever made it fail.
+            holdSearch(after: problem)
             return .problem(problem)
         case .action(let found): action = found
         }
         switch await ask(action: action, cookie: cookie) {
-        case .stale:
+        case .stale, .settled(.problem(.unavailable(status: "403"))):
             // The action that was just found is refused as well: the site changed more than its id.
-            defaults.set(clock(), forKey: Self.discoveryFailedKey)
-            return .problem(.formatChanged(rule: ProviderRule.museAction.rawValue))
+            holdSearch(after: changed)
+            return .problem(changed)
         case .settled(let reading):
-            // The id is kept only once a subscription came back with it.
-            if case .subscription = reading {
+            switch reading {
+            case .subscription:
+                // The id is kept only once a subscription came back with it.
                 defaults.set(action, forKey: Self.actionKey)
-                defaults.removeObject(forKey: Self.discoveryFailedKey)
+                defaults.removeObject(forKey: Self.searchHeldUntilKey)
+            case .problem(let problem):
+                // The id was found and its answer was not: without a kept id the next read would search again.
+                holdSearch(after: problem)
+            case .signedOut:
+                break
             }
             return reading
         }
+    }
+
+    /// Holds back the next search that the owner does not ask for.
+    ///
+    /// Without it every scheduled read and every opening of the popover would download muse.ai's script files
+    /// again for as long as the search keeps failing. The wait is six hours after a search that showed that
+    /// muse.ai changed, and half an hour after one that the network cut short.
+    private func holdSearch(after problem: QuotaProblem) {
+        var wait = Self.searchRetryWait
+        if case .formatChanged = problem { wait = Self.discoveryWait }
+        defaults.set(clock().addingTimeInterval(wait), forKey: Self.searchHeldUntilKey)
+    }
+
+    /// Whether a read the owner did not ask for may search for the action: not while a failed search holds it back.
+    private func searchIsDue() -> Bool {
+        guard let until = defaults.object(forKey: Self.searchHeldUntilKey) as? Date else { return true }
+        return clock() >= until
     }
 
     private enum Asked {
@@ -470,8 +495,8 @@ actor MuseSession: QuotaSource {
     /// ```
     ///
     /// A search that read every file and found no action ends as `muse_action`. A search that the network kept
-    /// a file from ends as that network problem: it says nothing about muse.ai's build, and the next read
-    /// searches again.
+    /// a file from ends as that network problem: it says nothing about muse.ai's build. Either way
+    /// ``read(cookie:mayDiscover:)`` holds the next search back for a while.
     private func discover(cookie: String) async -> Discovery {
         let failed = Discovery.problem(.formatChanged(rule: ProviderRule.museAction.rawValue))
         let deadline = clock().addingTimeInterval(Self.discoveryLimit)
@@ -486,10 +511,13 @@ actor MuseSession: QuotaSource {
         var text = ""
         // The first script file the network kept back. With one, a search that finds nothing proves nothing.
         var keptBack: QuotaProblem?
+        // The longest wait a 429 on a script file asked for.
+        var waitAsked: Date?
         for start in stride(from: 0, to: paths.count, by: MuseUsage.batchSize) {
             guard clock() < deadline else { return .problem(.offline) }
             let batch = await chunks(Array(paths[start..<min(start + MuseUsage.batchSize, paths.count)]))
             keptBack = keptBack ?? batch.keptBack
+            waitAsked = [waitAsked, batch.retryAfter].compactMap { $0 }.max()
             text += "\n" + batch.bodies.joined(separator: "\n")
             // More text than any build's page scripts hold means the search has gone wrong.
             guard text.utf8.count <= MuseUsage.discoveryByteLimit else { return failed }
@@ -501,6 +529,7 @@ actor MuseSession: QuotaSource {
                 guard clock() < deadline else { return .problem(.offline) }
                 let found = await chunks(Array(settings[begin..<min(begin + MuseUsage.batchSize, settings.count)]))
                 keptBack = keptBack ?? found.keptBack
+                waitAsked = [waitAsked, found.retryAfter].compactMap { $0 }.max()
                 for body in found.bodies {
                     if let action = MuseUsage.actionID(in: body) { return .action(action) }
                 }
@@ -508,14 +537,18 @@ actor MuseSession: QuotaSource {
             break
         }
         // Nothing was found. With every file read, the site changed; with a file kept back, that is not known.
-        return keptBack.map { Discovery.problem($0) } ?? failed
+        guard let keptBack else { return failed }
+        // A 429 on a script file holds back the reads the owner did not ask for, as one on the action does.
+        if let waitAsked { retryAfter = waitAsked }
+        return .problem(keptBack)
     }
 
-    /// A batch of script files: their texts in the order asked for, and why one is missing when the network
-    /// kept it back.
+    /// A batch of script files: their texts in the order asked for, why one is missing when the network kept
+    /// it back, and until when a 429 among them asked MyUsage to wait.
     private struct Batch {
         var bodies: [String]
         var keptBack: QuotaProblem?
+        var retryAfter: Date?
     }
 
     /// Fetches script files together, without the sign-in.
@@ -524,31 +557,38 @@ actor MuseSession: QuotaSource {
     /// it. A file the network kept back (no reply, a robot check, 429 or a server error) is empty too and is
     /// reported, because a search that missed a file for such a reason says nothing about muse.ai's build.
     private func chunks(_ paths: [String]) async -> Batch {
-        await withTaskGroup(of: (Int, String, QuotaProblem?).self) { group in
+        await withTaskGroup(of: (Int, String, QuotaProblem?, Date?).self) { group in
             for (index, path) in paths.enumerated() {
-                group.addTask { [transport] in
+                group.addTask { [transport, clock] in
                     let reply: HTTPReply
                     do {
                         reply = try await transport.send(MuseUsage.chunkRequest(path: path), timeout: Self.requestLimit,
                                                          maxBytes: MuseUsage.chunkByteLimit)
                     } catch TransportError.tooLarge {
-                        return (index, "", nil)
+                        return (index, "", nil, nil)
                     } catch {
-                        return (index, "", .offline)
+                        return (index, "", .offline, nil)
                     }
-                    if reply.isBotChallenge { return (index, "", .unavailable(status: "challenge")) }
+                    if reply.isBotChallenge { return (index, "", .unavailable(status: "challenge"), nil) }
                     switch reply.status {
-                    case 200: return (index, String(decoding: reply.body, as: UTF8.self), nil)
-                    case 429, 500...599: return (index, "", .unavailable(status: "\(reply.status)"))
-                    default: return (index, "", nil)
+                    case 200:
+                        return (index, String(decoding: reply.body, as: UTF8.self), nil, nil)
+                    case 429:
+                        return (index, "", .unavailable(status: "429"),
+                                CodeRabbitSession.retryDate(reply.header("Retry-After"), now: clock()))
+                    case 500...599:
+                        return (index, "", .unavailable(status: "\(reply.status)"), nil)
+                    default:
+                        return (index, "", nil, nil)
                     }
                 }
             }
-            var batch = Batch(bodies: Array(repeating: "", count: paths.count), keptBack: nil)
+            var batch = Batch(bodies: Array(repeating: "", count: paths.count), keptBack: nil, retryAfter: nil)
             var failures: [Int: QuotaProblem] = [:]
-            for await (index, body, failure) in group {
+            for await (index, body, failure, wait) in group {
                 batch.bodies[index] = body
                 failures[index] = failure
+                batch.retryAfter = [batch.retryAfter, wait].compactMap { $0 }.max()
             }
             // The first in the order of the paths, so that the same replies always name the same failure.
             batch.keptBack = failures.keys.min().flatMap { failures[$0] }
