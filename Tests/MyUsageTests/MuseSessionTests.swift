@@ -1165,6 +1165,44 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(outcome.snapshot, ProviderSnapshot())
     }
 
+    // Value: protects=a cookie muse.ai renews for one account is kept when the owner disconnects another account
+    //   while that request is on its way; fails_when=the refresh drops it, the Keychain keeps the old value and the
+    //   card says the sign-in ended once muse.ai refuses that; why_new=found by the review of #37, where several
+    //   Muse accounts meet the cookie take-over; seam=none; no_claim=real timing (the disconnect runs inside the
+    //   scripted request)
+    func testDisconnectingAnotherMuseAccountDuringARefreshKeepsTheCookieMuseRenewed() async throws {
+        // Arrange: two accounts. While the first account's request is on its way, the owner disconnects the second,
+        // and muse.ai's answer renews the first account's sign-in and refuses its old value from then on.
+        let site = FakeMuse()
+        site.signIn("hatch_sess=fake-muse-second", percentUsed: 40)
+        let hooked = HookedSiteTransport(site.transport)
+        let secrets = CountingSecretStore()
+        let clock = ManualClock()
+        let muse = MuseSession(defaults: isolatedDefaults(), secrets: secrets,
+                               cookies: ScriptedSiteCookieStore([session(), session("fake-muse-second")]),
+                               transport: hooked, clock: { clock.now })
+        _ = await muse.connect(now: clock.now)
+        site.renewTheSignIn(to: "fake-muse-renewed")
+        hooked.beforeAnswering { [muse] request in
+            guard request.httpMethod == "POST",
+                  request.value(forHTTPHeaderField: "Cookie") == "hatch_sess=fake-muse" else { return }
+            _ = await muse.remove("muse:2")
+        }
+
+        // Act
+        _ = await muse.refresh(.refresh, now: clock.now)
+        hooked.beforeAnswering(nil)
+        let next = await muse.refresh(.refresh, now: clock.now)
+
+        // Assert
+        let stored = try XCTUnwrap(secrets.load("muse"))
+        XCTAssertEqual(try JSONDecoder().decode(SiteCookieSession.self, from: stored).header(now: clock.now),
+                       "hatch_sess=fake-muse-renewed")
+        XCTAssertEqual(secrets.accounts, ["muse"])
+        XCTAssertEqual(next.snapshot.cards.map(\.id), ["muse:1"])
+        XCTAssertEqual(next.snapshot.problems, [:])
+    }
+
     // MARK: The press rule
 
     // Value: protects=while Muse is not connected, launching, opening, Refresh and the schedule touch neither

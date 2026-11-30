@@ -584,11 +584,12 @@ actor MuseSession: QuotaSource {
             let reading = await read(&session, mayDiscover: mayDiscover, since: started, otherwise: account.problem)
             // One failed search is enough for a refresh: the next account's would find the same.
             if searchFailures != failures { mayDiscover = false }
+            // A cookie muse.ai renewed is kept whatever the read came to, so the stored sign-in lasts as Chrome's does.
+            // A Disconnect of another account during the read does not drop it; this account's own forgot its sign-in.
+            if session != kept, accounts().contains(where: { $0.slot == slot }) { keep(session, slot: slot) }
             // A Disconnect may have run while a request was on its way; then the read stopped and its result is
             // dropped.
             guard generation == started else { continue }
-            // A cookie muse.ai renewed is kept whatever the read came to, so the stored sign-in lasts as Chrome's does.
-            if session != kept { keep(session, slot: slot) }
             switch reading {
             case .subscription(let subscription):
                 // muse.ai answered, so a wait that an earlier 429 asked for is over.
