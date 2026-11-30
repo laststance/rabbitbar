@@ -203,6 +203,8 @@ enum ProviderOffer: Equatable {
     @Published private(set) var busy = false
     /// True while the read that the provider's button started is running.
     @Published private(set) var pressing = false
+    /// True while that press still waits for a refresh that was running when the button was pressed.
+    @Published private(set) var pressWaits = false
     /// What the last press came to, or what the owner just tried. It lasts until the next visit.
     @Published private(set) var notice = ""
     /// The step the last press offered beside that sentence. It goes when the sentence goes.
@@ -258,6 +260,13 @@ enum ProviderOffer: Equatable {
     /// section with no other card shows no such line.
     var retrieved: Date? { cards.filter { problems[$0.id] == nil }.map(\.retrieved).min() }
 
+    /// The line under the provider's button while its press runs: that it waits for a running refresh, then that
+    /// it reads the sign-in from Chrome; `nil` while no press runs. ``ProviderSection`` draws it beside a spinner.
+    var pressProgress: String? {
+        guard pressing else { return nil }
+        return pressWaits ? "Waiting for the refresh to finish…" : "Reading your sign-in from Chrome…"
+    }
+
     /// Whether the section draws the provider's own button: always before a sign-in is stored, always for a
     /// provider with several accounts, for a single account whose card only that button can repair (its
     /// sign-in ended, or the Keychain no longer releases it), because the card then tells the owner to press it,
@@ -304,9 +313,11 @@ enum ProviderOffer: Equatable {
         // The click shows at once: a press that waits for a running read would otherwise look like no press.
         pressing = true
         busy = true
+        pressWaits = running != nil
         let started = Task { [weak self, source] in
             await running?.value
             guard let self else { return }
+            self.pressWaits = false
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.connect(now: self.now())
             self.show(outcome.snapshot)

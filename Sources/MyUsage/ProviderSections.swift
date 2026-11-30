@@ -78,10 +78,10 @@ struct ProviderSection: View {
                             .buttonStyle(.borderedProminent).disabled(model.pressing)
                     }
                 }
-                if model.pressing {
+                if let progress = model.pressProgress {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("Reading your sign-in from Chrome…")
+                        Text(progress)
                     }
                     .font(.callout)
                 }

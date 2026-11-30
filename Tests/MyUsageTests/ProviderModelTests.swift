@@ -306,6 +306,33 @@ private final class DiagnosticSink {
         XCTAssertFalse(model.pressing)
     }
 
+    // Value: protects=a press that waits for a running refresh says that it waits, and says that it reads the
+    //   sign-in from Chrome once it does; fails_when=a waiting press already claims to read Chrome, where no macOS
+    //   prompt comes yet; why_new=issue #16, from the outside design review of #15; seam=none; no_claim=the drawn line
+    func testAPressThatWaitsForARunningRefreshSaysThatItWaits() async throws {
+        // Arrange
+        let source = ControlledSource(connected())
+        let model = makeModel(source)
+        await model.restore().value
+        let refresh = try XCTUnwrap(model.refresh())
+        await settle { source.pendingRefreshes == 1 }
+
+        // Act
+        let press = model.connect()
+        let whileTheRefreshRuns = model.pressProgress
+        source.finishRefresh(ProviderOutcome(snapshot: connected()))
+        await refresh.value
+        await settle { source.pendingConnects == 1 }
+        let whileThePressReads = model.pressProgress
+        source.finishConnect(ProviderOutcome(snapshot: connected(), result: .renewed(count: 1, unchecked: 0)))
+        await press.value
+
+        // Assert
+        XCTAssertEqual(whileTheRefreshRuns, "Waiting for the refresh to finish…")
+        XCTAssertEqual(whileThePressReads, "Reading your sign-in from Chrome…")
+        XCTAssertNil(model.pressProgress)
+    }
+
     // Value: protects=a grant's long name takes a second line and stays whole; fails_when=two grants that
     //   differ at the end of a long name look the same, because both are cut after one line;
     //   why_new=found by the outside design review; seam=none; no_claim=the drawn text itself (its height only)
