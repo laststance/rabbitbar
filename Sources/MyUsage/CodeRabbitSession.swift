@@ -683,8 +683,7 @@ extension CodeRabbitSession {
     ///
     /// Do not change it. macOS ties the Files & Folders switch, the Keychain permissions and the login item to the
     /// identifier and the signature, and the preferences domain, the Keychain service and the log subsystem are
-    /// derived from it. Another identifier would make MyUsage a new app to macOS; ``CarryOver`` exists for the one
-    /// time that happened.
+    /// derived from it. Another identifier would make MyUsage a new app to macOS and lose all of them.
     static let installedBundleIdentifier = "io.laststance.MyUsage"
 
     /// Decides which stores a process gets.

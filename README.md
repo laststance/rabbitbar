@@ -6,7 +6,7 @@ MyUsage is a personal Apple Silicon menu bar app. Click the gauge in the menu ba
 - **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
 - **Muse**: how much of your weekly allowance is used, and the time until it resets.
 
-It works with Google Chrome closed, and it follows macOS Appearance. Up to version 1.3 it had another bundle identifier: see [Upgrading from 1.3](#upgrading-from-13).
+It works with Google Chrome closed, and it follows macOS Appearance. Up to version 1.3 it had another bundle identifier: install [1.4.0](https://github.com/ryota-murakami/my-usage/pull/26) over it first, which moves what it stored.
 
 ## Install and open
 
@@ -182,15 +182,12 @@ With `unexpected` the line adds `error=<name>` as in the table above. `keychain:
 - Standard output is one line, the installed path. Notes, warnings and errors go to standard error, and each error ends with `fix:` and what to do next.
 - If MyUsage is running from the install folder, the script quits it before the swap and starts the new build afterwards.
 - `MYUSAGE_INSTALL_DIR` changes the folder that receives `MyUsage.app`.
-- `--carry-over-from <identifier>` replaces a MyUsage that has this earlier bundle identifier and moves what it stored: see [Upgrading from 1.3](#upgrading-from-13).
 
 | Exit status | Code in the message | What happened |
 |---|---|---|
 | 0 | none, or the warning `ADHOC_SIGNING` | Installed. |
-| 0 | the warning `PREVIOUS_LEFT_BEHIND` | Installed, and everything was copied. Some data is still stored under the earlier identifier. |
 | 1 | `DESTINATION_OCCUPIED` | Something that is not MyUsage is at the install path. Nothing was replaced. |
 | 1 | `STILL_RUNNING` | MyUsage did not quit within 5 seconds. Nothing was replaced. |
-| 1 | `CARRY_OVER_FAILED` | The data of the earlier identifier was not moved. Nothing of it was changed and the earlier app is in place. |
 | 1 | `RELAUNCH_FAILED` | The new build is installed but did not start. |
 | 1 | none | The build or the signing failed; the message is the tool's own. |
 | 2 | `UNKNOWN_OPTION` | An argument the script does not know. Nothing was done. |
@@ -207,40 +204,6 @@ MYUSAGE_SIGN_IDENTITY="<an identity from that list>" ./Scripts/install.sh --open
 ```
 
 `MYUSAGE_SIGN_IDENTITY=-` signs ad hoc on purpose, as CI does.
-
-## Upgrading from 1.3
-
-Up to 1.3 MyUsage had another bundle identifier. macOS ties preferences, Keychain items and permissions to the identifier, so version 1.4 is a new app to macOS, and a plain install refuses to replace the earlier one. Run:
-
-```sh
-./Scripts/install.sh --open
-```
-
-It stops with `DESTINATION_OCCUPIED` and prints the earlier identifier. Run it again with that identifier:
-
-```sh
-./Scripts/install.sh --open --carry-over-from <the identifier it printed>
-```
-
-- The script quits the earlier app. The new build then copies your settings, your last reading and every stored sign-in, and reads all of it back. macOS asks once for each stored sign-in, because the items still belong to the earlier identifier: enter your login password and choose **Allow**.
-- Only when all of it reads back the same is the app replaced, and only then is the data under the earlier identifier removed. If you refuse a prompt, or anything fails, the earlier app and its data stay as they were, and you can run the same command again.
-- It needs a signature that lasts. A build signed ad hoc refuses the move, because the next build could not read the sign-ins it copied.
-- The new build may remove only what it copied. If the earlier app was used in between, nothing is removed and the earlier app goes back into place. What cannot be removed stays, and the script says so with `PREVIOUS_LEFT_BEHIND`.
-- The move cannot be cut off with Ctrl-C or by closing the terminal, so that it never stops in the middle. To stop it, refuse a prompt. MyUsage cannot be opened while it runs.
-
-Three things belong to macOS and cannot be moved. Allow them once more:
-
-- "Chrome Safe Storage", at the next press of **Use Chrome Sign-In**, **Add Account** or **Connect Muse**.
-- On macOS 27, Chrome's data under **Privacy & Security → Files & Folders**: see [Install and open](#install-and-open).
-- **Launch at Login** in the **…** menu, if you use it.
-
-Then check this Mac:
-
-```sh
-./Scripts/first-name.sh --mac --clean
-```
-
-It moves what earlier builds and their tests left in the Library and application folders to the Trash, counts what still carries the app's first name, and ends with `PASS` or `FAIL`. It reads the attributes and the access lists of Keychain items and never a secret. One entry only you can remove: the access list of Chrome's own item "Chrome Safe Storage" still names the earlier app, which you once allowed. Open that item in Keychain Access, choose **Access Control** and remove the entry.
 
 ## Use another account
 

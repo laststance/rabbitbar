@@ -42,7 +42,6 @@ struct UsageCache {
     let defaults: UserDefaults
     let failureDirectory: URL
     private let bootSessionID: UUID?
-    private let grantScope: GrantScope
     private static let logger = Logger(subsystem: "io.laststance.MyUsage", category: "UsageCache")
 
     /// The kernel issues a fresh UUID at boot. A missing or malformed response cannot establish a restart.
@@ -54,22 +53,10 @@ struct UsageCache {
         return UUID(uuidString: String(cString: bytes))
     }()
 
-    /// What names the semaphore behind a record's grant. An ordinary cache uses MyUsage's own; ``CarryOver`` also
-    /// opens the record the app saved under its earlier identifier.
-    struct GrantScope {
-        var identifier = CodeRabbitSession.installedBundleIdentifier
-        /// The first letters of the semaphore's name.
-        var prefix = "mu"
-        /// The preferences domain in the name. Without one, the cache's own preferences give it.
-        var domain: String?
-    }
-
-    init(defaults: UserDefaults, failureDirectory: URL, bootSessionID: UUID? = UsageCache.systemBootSessionID,
-         grantScope: GrantScope = GrantScope()) {
+    init(defaults: UserDefaults, failureDirectory: URL, bootSessionID: UUID? = UsageCache.systemBootSessionID) {
         self.defaults = defaults
         self.failureDirectory = failureDirectory
         self.bootSessionID = bootSessionID
-        self.grantScope = grantScope
     }
 
     /// Darwin's named semaphore survives application relaunches independently of preferences or marker files.
@@ -79,11 +66,11 @@ struct UsageCache {
         let name: String
         let receipt: URL
 
-        init(directory: URL, scope: GrantScope, domain: String, stem: String) {
+        init(directory: URL, domain: String, stem: String) {
             // Locate the grant even if neither the preference domain nor the marker directory can be read.
-            let place = "\(scope.identifier)/\(getuid())/\(domain)/\(stem)"
+            let place = "\(CodeRabbitSession.installedBundleIdentifier)/\(getuid())/\(domain)/\(stem)"
             let digest = SHA256.hash(data: Data(place.utf8)).prefix(13).map { String(format: "%02x", $0) }.joined()
-            name = "/\(scope.prefix)." + digest // Darwin limits the name to 31 bytes including the terminator.
+            name = "/mu." + digest // Darwin limits the name to 31 bytes including the terminator.
             receipt = directory.appendingPathComponent(stem + "-offline-receipt")
         }
 
@@ -125,9 +112,8 @@ struct UsageCache {
 
     private func offlineGrant(for names: Names) -> OfflineGrant {
         // Equivalent custom paths share a grant even before their directory exists.
-        let domain = grantScope.domain
-            ?? (defaults === UserDefaults.standard ? "standard" : FilePath(failureDirectory.path).lexicallyNormalized().string)
-        return OfflineGrant(directory: failureDirectory, scope: grantScope, domain: domain, stem: names.stem)
+        let domain = defaults === UserDefaults.standard ? "standard" : FilePath(failureDirectory.path).lexicallyNormalized().string
+        return OfflineGrant(directory: failureDirectory, domain: domain, stem: names.stem)
     }
 
     /// An older receipt that storage cannot erase must stay revoked for the rest of this boot.
@@ -217,9 +203,6 @@ struct UsageCache {
             throw error
         }
     }
-
-    /// The preference keys a saved reading occupies.
-    static var recordKeys: [String] { [Names.current.cacheKey, Names.current.grantKey, Names.current.bootKey] }
 
     /// Removes the saved reading. `UsageModel` calls it only when no owner is bound, at launch.
     func discard() { discard(.current) }

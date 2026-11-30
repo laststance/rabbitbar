@@ -2,7 +2,7 @@
 # Builds, signs and installs MyUsage.app. stdout carries only the installed path; everything else goes to stderr.
 set -euo pipefail
 
-usage_line="usage: ./Scripts/install.sh [--open] [--carry-over-from <identifier>] [--help]"
+usage_line="usage: ./Scripts/install.sh [--open] [--help]"
 app_identifier="io.laststance.MyUsage"
 
 print_help() {
@@ -14,11 +14,6 @@ install folder is quit before the swap and started again afterwards.
 
 Options:
   --open   Start the new build and show its popover when the install finishes.
-  --carry-over-from <identifier>
-           Replace a MyUsage that has this earlier bundle identifier. Its
-           sign-ins, settings and last reading are copied and read back before
-           anything is replaced, and removed under the earlier identifier
-           afterwards. macOS asks once for each stored sign-in.
   --help   Print this help and exit.
 
 Environment:
@@ -32,28 +27,15 @@ Output:
   standard error. Each error ends with "fix:" and what to do next.
 
 Exit status:
-  0  Installed. A warning may have been printed (ADHOC_SIGNING, or
-     PREVIOUS_LEFT_BEHIND: some data is still stored under the earlier
-     identifier).
+  0  Installed. A warning may have been printed (ADHOC_SIGNING).
   1  Failed. The message names one of these codes, or is the build's own error:
        DESTINATION_OCCUPIED  Something that is not MyUsage is at the install
                              path. Nothing was replaced.
        STILL_RUNNING         MyUsage did not quit within 5 s. Nothing was
                              replaced.
-       CARRY_OVER_FAILED     The data of the earlier identifier was not moved.
-                             Nothing of it was changed and the earlier app is in
-                             place.
        RELAUNCH_FAILED       The new build is installed but did not start.
   2  UNKNOWN_OPTION: an argument this script does not know. Nothing was done.
 EOF
-}
-
-# Whether $1 can be an earlier identifier of MyUsage: another name beside the current one, under the same owner. It
-# names a folder and a preferences domain, where a difference in the letters' case is none.
-is_earlier_identifier() {
-    local owner="${app_identifier%.*}."
-    [[ "$1" == "$owner"* && "${1#"$owner"}" =~ ^[A-Za-z0-9-]+$ ]] \
-        && [[ "$(tr '[:upper:]' '[:lower:]' <<<"$1")" != "$(tr '[:upper:]' '[:lower:]' <<<"$app_identifier")" ]]
 }
 
 # Arguments are parsed before the lock re-exec so that a bad flag fails without touching anything.
@@ -63,17 +45,9 @@ if [[ "${1:-}" == "--locked-install" ]]; then
     locked=1
     shift
 fi
-previous=""
 while (( $# )); do
     case "$1" in
         --open) open_after=1 ;;
-        --carry-over-from)
-            previous="${2:-}"
-            if ! is_earlier_identifier "$previous"; then
-                echo "install: --carry-over-from needs the bundle identifier of an earlier MyUsage; nothing was done (UNKNOWN_OPTION). fix: rerun with that identifier. $usage_line" >&2
-                exit 2
-            fi
-            shift ;;
         --help) print_help; exit 0 ;;
         *) echo "install: unknown option '$1'; nothing was done (UNKNOWN_OPTION). fix: rerun with an option from this line. $usage_line" >&2; exit 2 ;;
     esac
@@ -87,7 +61,6 @@ mkdir -p "$dest_dir"
 if (( ! locked )); then
     again=(--locked-install)
     (( open_after )) && again+=(--open)
-    [[ -n "$previous" ]] && again+=(--carry-over-from "$previous")
     exec /usr/bin/lockf -k "$dest_dir/.myusage-install.lock" "$PWD/Scripts/install.sh" "${again[@]}"
 fi
 
@@ -208,63 +181,20 @@ if [[ -L "$dest" ]]; then
     exit 1
 elif [[ -e "$dest" ]]; then
     found="$(identifier_of "$dest")"
-    # Only a previous MyUsage may be replaced: one with this identifier, or with the earlier one the owner named.
-    if [[ "$found" != "$app_identifier" && ( -z "$previous" || "$found" != "$previous" ) ]]; then
-        hint=""
-        if is_earlier_identifier "$found" && [[ -x "$dest/Contents/MacOS/MyUsage" ]]; then
-            hint=". If it is your MyUsage from before 1.4, rerun with --carry-over-from $found"
-        fi
-        echo "install: Another application occupies $dest; nothing was replaced (DESTINATION_OCCUPIED). fix: move that bundle away or set MYUSAGE_INSTALL_DIR, then rerun ./Scripts/install.sh$hint" >&2
+    # Only a previous MyUsage may be replaced.
+    if [[ "$found" != "$app_identifier" ]]; then
+        echo "install: Another application occupies $dest; nothing was replaced (DESTINATION_OCCUPIED). fix: move that bundle away or set MYUSAGE_INSTALL_DIR, then rerun ./Scripts/install.sh" >&2
         exit 1
     fi
 fi
-
-# Copies what the earlier identifier stored, before anything is replaced. The new build does it, because only an app
-# with the new identifier can create Keychain items that the new identifier may read. `arch` is looked up on PATH:
-# CI replaces it, so that no check ever runs the real build.
-carry_over() {
-    arch -arm64 "$app/Contents/MacOS/MyUsage" --carry-over-from "$previous" >&2 && return 0
-    # The earlier app was quit for the copy, so it comes back. The message is last: writing to a closed terminal fails.
-    if (( was_running )); then open "$dest" >&2 || true; fi
-    echo "install: the data of $previous was not copied; nothing of it was changed and nothing was replaced (CARRY_OVER_FAILED). fix: do what the line above says; 'this' is ./Scripts/install.sh with the same options" >&2
-    exit 1
-}
-
-# Removes what the earlier identifier stored. The new build refuses unless its copy was complete.
-erase_previous() {
-    local status=0
-    arch -arm64 "$dest/Contents/MacOS/MyUsage" --erase-previous "$previous" >&2 || status=$?
-    if (( status == 3 )); then
-        # The earlier app was used after its data was copied, or the copies cannot be read. Nothing was erased and the
-        # new build was never opened, so what was installed before goes back, and the next run copies what it finds.
-        mv "$dest" "$app"
-        if [[ -e "$stage/previous.app" ]]; then mv "$stage/previous.app" "$dest"; fi
-        if (( was_running )); then open "$dest" >&2 || true; fi
-        echo "install: the data of $previous could not be moved; nothing of it was changed and what was installed before is back in place (CARRY_OVER_FAILED). fix: do what the line above says; 'this' is ./Scripts/install.sh with the same options" >&2
-        exit 1
-    elif (( status )); then
-        echo "warning: some data is still stored under $previous (PREVIOUS_LEFT_BEHIND). fix: do what the line above says; 'this' is ./Scripts/install.sh with the same options" >&2
-    fi
-}
 
 was_running=0
 quit_running
-if [[ -n "$previous" ]]; then
-    # Nothing cuts the move off from here to its end, not Ctrl-C and not a closed terminal: in between the earlier app
-    # lies in the staging folder, which goes when this script ends.
-    trap '' HUP INT QUIT TERM PIPE
-    carry_over
-fi
 if [[ -e "$dest" ]]; then
     mv "$dest" "$stage/previous.app"
 fi
 mv "$app" "$dest"
-if [[ -n "$previous" ]]; then
-    erase_previous
-    trap - HUP INT QUIT TERM PIPE
-fi
-# A terminal that was closed meanwhile takes no line, and what was running is started again all the same.
-echo "$dest" || true
+echo "$dest"
 # Start the new build only when one was running before or the owner asked for it.
 if (( was_running || open_after )); then
     relaunch

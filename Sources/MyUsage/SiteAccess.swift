@@ -226,12 +226,9 @@ final class MemorySecretStore: SecretStore, @unchecked Sendable {
 /// matters after an ad hoc build, whose items the next build may not read. A sign-in is saved only inside a
 /// press, after it was seen to work, so a failed add loses nothing that still worked.
 struct KeychainSecretStore: SecretStore {
-    /// The app's own service. Only ``CarryOver`` names another one.
-    var service = CodeRabbitSession.installedBundleIdentifier
-
     private func item(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
+         kSecAttrService as String: CodeRabbitSession.installedBundleIdentifier,
          kSecAttrAccount as String: account]
     }
 

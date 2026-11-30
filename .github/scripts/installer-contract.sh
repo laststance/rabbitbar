@@ -1,8 +1,7 @@
 #!/bin/bash
-# Checks the contract of Scripts/install.sh: flags, stdout, each error code with its exit status, and the move from
-# an earlier bundle identifier.
-# Every install goes into a fresh temporary folder, and quit, relaunch and the move use stand-in processes, a fake
-# `open` and a fake `arch`, so no real MyUsage is ever started.
+# Checks the contract of Scripts/install.sh: flags, stdout, and each error code with its exit status.
+# Every install goes into a fresh temporary folder, and quit and relaunch use stand-in processes
+# and a fake `open`, so no real MyUsage is ever started.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 unset MYUSAGE_INSTALL_DIR
@@ -38,29 +37,6 @@ echo "$*" >>"$FAKE_OPEN_LOG"
 exit 0
 EOF
 chmod +x "$work/bin/open"
-# A fake `arch` in front of the real one. Instead of running a MyUsage it records the step it was asked for, which
-# identifier the app at the install path has at that moment and whether MyUsage is running there, and ends with the
-# status the check chose. Anything else goes to the real `arch`.
-cat >"$work/bin/arch" <<'EOF'
-#!/bin/sh
-case "$2" in
-*/MyUsage.app/Contents/MacOS/MyUsage) ;;
-*) exec /usr/bin/arch "$@" ;;
-esac
-at="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$MYUSAGE_INSTALL_DIR/MyUsage.app/Contents/Info.plist" 2>/dev/null)"
-runs=no
-[ -n "$STANDIN_PID" ] && kill -0 "$STANDIN_PID" 2>/dev/null && case "$(ps -o stat= -p "$STANDIN_PID")" in Z*) ;; *) runs=yes ;; esac
-echo "$3 $4 installed=$at running=$runs" >>"$FAKE_ARCH_LOG"
-# Ctrl-C and a closed terminal reach the installer while the step runs.
-[ -n "$FAKE_INTERRUPT" ] && for s in INT HUP QUIT TERM PIPE; do kill -"$s" "$PPID"; done
-case "$3" in
---carry-over-from) exit "${FAKE_COPY_STATUS:-0}" ;;
---erase-previous) exit "${FAKE_ERASE_STATUS:-0}" ;;
-*) exit 99 ;;
-esac
-EOF
-chmod +x "$work/bin/arch"
-export FAKE_ARCH_LOG="$work/arch.log" STANDIN_PID="" FAKE_INTERRUPT=""
 export PATH="$work/bin:$PATH"
 
 # A stand-in for the app: "ignore-term" ignores SIGTERM, otherwise SIGTERM ends it.
@@ -84,11 +60,6 @@ make_standin_bundle() {
         -c "Add :CFBundleExecutable string MyUsage" "$app/Contents/Info.plist" >/dev/null
 }
 
-# Prints the bundle identifier of <dir>/MyUsage.app.
-identifier_in() {
-    /usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/MyUsage.app/Contents/Info.plist"
-}
-
 # Prints a checksum list of every file in the bundle at $1.
 bundle_fingerprint() {
     (cd "$1" && find . -type f -exec shasum {} + | sort)
@@ -105,8 +76,8 @@ grep -q "fix: " "$work/err" || fail "--bogus did not say how to fix it"
 echo "check: --help exits 0 and names the flags, the variables and the codes" >&2
 run_install --help
 [[ "$status" -eq 0 ]] || fail "--help exited $status, expected 0"
-for word in --open --carry-over-from MYUSAGE_SIGN_IDENTITY MYUSAGE_INSTALL_DIR UNKNOWN_OPTION DESTINATION_OCCUPIED \
-    STILL_RUNNING CARRY_OVER_FAILED RELAUNCH_FAILED ADHOC_SIGNING PREVIOUS_LEFT_BEHIND; do
+for word in --open MYUSAGE_SIGN_IDENTITY MYUSAGE_INSTALL_DIR UNKNOWN_OPTION DESTINATION_OCCUPIED STILL_RUNNING \
+    RELAUNCH_FAILED ADHOC_SIGNING; do
     grep -q -- "$word" "$work/out" || fail "--help does not name $word"
 done
 
@@ -121,7 +92,6 @@ grep -q "install: signed ad hoc" "$work/err" || fail "stderr does not say which 
 codesign --verify --strict "$dir/MyUsage.app" || fail "the installed bundle does not verify"
 [[ "$(ls -1 "$dir")" == "MyUsage.app" ]] || fail "the install folder holds something besides MyUsage.app"
 [[ ! -e "$FAKE_OPEN_LOG" ]] || fail "a plain install with nothing running called open"
-[[ ! -e "$FAKE_ARCH_LOG" ]] || fail "a plain install ran the new build"
 
 echo "check: a bundle that is not MyUsage stops the install with DESTINATION_OCCUPIED" >&2
 dir="$(mktemp -d "$work/occupied.XXXXXX")"
@@ -134,8 +104,6 @@ MYUSAGE_INSTALL_DIR="$dir" run_install
 grep -q "(DESTINATION_OCCUPIED)" "$work/err" || fail "stderr does not report DESTINATION_OCCUPIED"
 [[ ! -s "$work/out" ]] || fail "DESTINATION_OCCUPIED case printed on stdout"
 [[ ! -e "$dir/MyUsage.app/Contents/MacOS" ]] || fail "the other bundle was replaced"
-# The hint to move its data would be an invitation to delete another app's.
-grep -q -- "--carry-over-from" "$work/err" && fail "the installer offered to move the data of another app"
 
 echo "check: a MyUsage that ignores SIGTERM stops the install with STILL_RUNNING" >&2
 dir="$(mktemp -d "$work/still.XXXXXX")"
@@ -194,178 +162,5 @@ MYUSAGE_INSTALL_DIR="$dir" run_install --open
 grep -q "(RELAUNCH_FAILED)" "$work/err" || fail "--open did not try to start the new build"
 [[ "$(cat "$work/out")" == "$dir/MyUsage.app" ]] || fail "--open case did not print the installed path"
 [[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app --args --show" ]] || fail "open was not asked to show the popover"
-
-echo "check: --carry-over-from takes one bundle identifier that is not the app's own" >&2
-export FAKE_OPEN_LOG="$work/open-badmove.log"
-for value in "" before ../../Documents com.example.other io.laststance io.laststance. io.laststance./.. \
-    io.laststance.a/b io.laststance.a.b io.laststance.MyUsage io.laststance.myusage io.laststance.MYUSAGE --open; do
-    run_install --carry-over-from ${value:+"$value"}
-    [[ "$status" -eq 2 ]] || fail "--carry-over-from '$value' exited $status, expected 2"
-    grep -q "(UNKNOWN_OPTION)" "$work/err" || fail "--carry-over-from '$value' did not name the code UNKNOWN_OPTION"
-    [[ ! -s "$work/out" && ! -e "$FAKE_ARCH_LOG" ]] || fail "--carry-over-from '$value' did something"
-done
-
-# Value: protects=an earlier MyUsage is never replaced by an install that would leave its sign-ins behind;
-#   fails_when=the installer takes any identifier, or does not say what to run instead; why_new=the identifier
-#   changed; seam=none; no_claim=the owner's real app (a stand-in bundle with another identifier)
-echo "check: a MyUsage with an earlier identifier is replaced only when the owner names that identifier" >&2
-for arguments in "" "--carry-over-from io.laststance.Another"; do
-    dir="$(mktemp -d "$work/unnamed.XXXXXX")"
-    make_standin_bundle "$dir" io.laststance.Before
-    before="$(bundle_fingerprint "$dir/MyUsage.app")"
-    export FAKE_OPEN_LOG="$work/open-unnamed.log"
-    # shellcheck disable=SC2086 # the words of the case are two arguments on purpose
-    MYUSAGE_INSTALL_DIR="$dir" run_install $arguments
-    [[ "$status" -eq 1 ]] || fail "an earlier identifier exited $status, expected 1 (arguments: $arguments)"
-    grep -q "(DESTINATION_OCCUPIED)" "$work/err" || fail "stderr does not report DESTINATION_OCCUPIED"
-    grep -q -- "rerun with --carry-over-from io.laststance.Before" "$work/err" || fail "stderr does not say how to move"
-    [[ "$before" == "$(bundle_fingerprint "$dir/MyUsage.app")" ]] || fail "the earlier bundle was changed"
-    [[ ! -e "$FAKE_ARCH_LOG" ]] || fail "data was moved although the install was refused"
-done
-
-# Value: protects=the earlier app's data is copied while that app is still installed and no longer running, and
-#   removed only once the new build is in place; fails_when=the order changes, or the option is lost in the lock
-#   re-exec; why_new=the move deletes the only copy of real sign-ins; seam=arch; no_claim=what the new build does
-#   with the data (CarryOverTests)
-echo "check: a move copies before the swap, erases after it, and starts the new build" >&2
-dir="$(mktemp -d "$work/move.XXXXXX")"
-make_standin_bundle "$dir" io.laststance.Before
-"$dir/MyUsage.app/Contents/MacOS/MyUsage" &
-standin_pid=$!
-export STANDIN_PID="$standin_pid" FAKE_OPEN_LOG="$work/open-move.log"
-MYUSAGE_INSTALL_DIR="$dir" run_install --carry-over-from io.laststance.Before --open
-# The fake open starts nothing, so the install ends with RELAUNCH_FAILED after the bundle is in place.
-[[ "$status" -eq 1 ]] || fail "a move exited $status, expected 1 from RELAUNCH_FAILED"
-grep -q "(RELAUNCH_FAILED)" "$work/err" || fail "a move did not try to start the new build"
-[[ "$(cat "$work/out")" == "$dir/MyUsage.app" ]] || fail "a move did not print exactly the installed path"
-[[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app --args --show" ]] || fail "open was not asked to show the popover"
-printf '%s\n' "--carry-over-from io.laststance.Before installed=io.laststance.Before running=no" \
-    "--erase-previous io.laststance.Before installed=io.laststance.MyUsage running=no" >"$work/expected"
-diff "$work/expected" "$FAKE_ARCH_LOG" >&2 || fail "the steps of the move or their order changed"
-[[ "$(identifier_in "$dir")" == io.laststance.MyUsage ]] || fail "the new build is not in place after a move"
-[[ "$(ls -1 "$dir")" == "MyUsage.app" ]] || fail "the install folder holds something besides MyUsage.app"
-standin_pid=""
-export STANDIN_PID=""
-rm -f "$FAKE_ARCH_LOG"
-
-# Value: protects=a move that could not copy leaves the owner with the app and the data they had, running again if
-#   it ran; fails_when=the app is swapped, or anything is erased, after a failed copy; why_new=as above; seam=arch;
-#   no_claim=what the new build does with the data (CarryOverTests)
-echo "check: a move whose copy fails replaces and erases nothing and starts the earlier app again" >&2
-for was_running in yes no; do
-    dir="$(mktemp -d "$work/nocopy.XXXXXX")"
-    make_standin_bundle "$dir" io.laststance.Before
-    before="$(bundle_fingerprint "$dir/MyUsage.app")"
-    if [[ "$was_running" == yes ]]; then
-        "$dir/MyUsage.app/Contents/MacOS/MyUsage" &
-        standin_pid=$!
-    fi
-    export FAKE_OPEN_LOG="$work/open-nocopy-$was_running.log"
-    FAKE_COPY_STATUS=1 MYUSAGE_INSTALL_DIR="$dir" run_install --carry-over-from io.laststance.Before --open
-    [[ "$status" -eq 1 ]] || fail "a failed copy exited $status, expected 1"
-    grep -q "(CARRY_OVER_FAILED)" "$work/err" || fail "stderr does not report CARRY_OVER_FAILED"
-    [[ ! -s "$work/out" ]] || fail "a failed copy printed on stdout"
-    [[ "$before" == "$(bundle_fingerprint "$dir/MyUsage.app")" ]] || fail "the earlier bundle was changed"
-    [[ "$(wc -l <"$FAKE_ARCH_LOG" | tr -d ' ')" -eq 1 ]] || fail "something was erased after a failed copy"
-    if [[ "$was_running" == yes ]]; then
-        [[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app" ]] || fail "the earlier app was not started again"
-    else
-        [[ ! -e "$FAKE_OPEN_LOG" ]] || fail "an app that was not running was started"
-    fi
-    standin_pid=""
-    rm -f "$FAKE_ARCH_LOG"
-done
-
-echo "check: a move that leaves something behind is installed and warns with PREVIOUS_LEFT_BEHIND" >&2
-dir="$(mktemp -d "$work/left.XXXXXX")"
-make_standin_bundle "$dir" io.laststance.Before
-export FAKE_OPEN_LOG="$work/open-left.log"
-FAKE_ERASE_STATUS=1 MYUSAGE_INSTALL_DIR="$dir" run_install --carry-over-from io.laststance.Before
-[[ "$status" -eq 0 ]] || fail "a move that left something behind exited $status, expected 0"
-grep -q "warning: .*(PREVIOUS_LEFT_BEHIND)" "$work/err" || fail "stderr does not warn with PREVIOUS_LEFT_BEHIND"
-[[ "$(identifier_in "$dir")" == io.laststance.MyUsage ]] || fail "the new build is not in place"
-rm -f "$FAKE_ARCH_LOG"
-
-# Value: protects=an earlier app that was used while its data was being moved goes back into place and nothing is
-#   lost or stranded; fails_when=the new build stays and opens, after which its data and the earlier app's can no
-#   longer be brought together; why_new=as above; seam=arch; no_claim=what the new build does with the data
-echo "check: a move whose erase finds newer data puts the earlier app back and starts it again" >&2
-for was_running in yes no; do
-    dir="$(mktemp -d "$work/newer.XXXXXX")"
-    make_standin_bundle "$dir" io.laststance.Before
-    before="$(bundle_fingerprint "$dir/MyUsage.app")"
-    if [[ "$was_running" == yes ]]; then
-        "$dir/MyUsage.app/Contents/MacOS/MyUsage" &
-        standin_pid=$!
-    fi
-    export FAKE_OPEN_LOG="$work/open-newer-$was_running.log"
-    FAKE_ERASE_STATUS=3 MYUSAGE_INSTALL_DIR="$dir" run_install --carry-over-from io.laststance.Before --open
-    [[ "$status" -eq 1 ]] || fail "newer data exited $status, expected 1"
-    grep -q "(CARRY_OVER_FAILED)" "$work/err" || fail "stderr does not report CARRY_OVER_FAILED"
-    [[ ! -s "$work/out" ]] || fail "a move that was taken back printed on stdout"
-    [[ "$before" == "$(bundle_fingerprint "$dir/MyUsage.app")" ]] || fail "the earlier app is not back in place"
-    [[ "$(ls -1 "$dir")" == "MyUsage.app" ]] || fail "the install folder holds something besides MyUsage.app"
-    if [[ "$was_running" == yes ]]; then
-        [[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app" ]] || fail "the earlier app was not started again"
-    else
-        [[ ! -e "$FAKE_OPEN_LOG" ]] || fail "an app that was not running was started"
-    fi
-    standin_pid=""
-    rm -f "$FAKE_ARCH_LOG"
-done
-
-# Value: protects=as above, for a first install: there is no earlier app to put back, and the new build must not stay
-#   over data that was not moved; fails_when=it stays and opens; why_new=as above; seam=arch; no_claim=as above
-echo "check: a move whose erase finds newer data leaves no app where there was none" >&2
-dir="$(mktemp -d "$work/absent.XXXXXX")"
-export FAKE_OPEN_LOG="$work/open-absent.log"
-FAKE_ERASE_STATUS=3 MYUSAGE_INSTALL_DIR="$dir" run_install --carry-over-from io.laststance.Before --open
-[[ "$status" -eq 1 ]] || fail "newer data without an installed app exited $status, expected 1"
-[[ -z "$(ls -1 "$dir")" ]] || fail "the new build stayed over data that was not moved"
-[[ ! -s "$work/out" && ! -e "$FAKE_OPEN_LOG" ]] || fail "a move that was taken back started or reported an app"
-rm -f "$FAKE_ARCH_LOG"
-
-# Value: protects=Ctrl-C or a closed terminal during a step never ends the script between the swap and its end, when
-#   the earlier app lies in a folder that goes with the script; fails_when=a signal ends it; why_new=as above;
-#   seam=arch (it sends the signals); no_claim=SIGKILL and a power failure, after which the folder stays
-echo "check: a move goes on to its end when it is interrupted, and takes newer data back even then" >&2
-for erase in 0 3; do
-    dir="$(mktemp -d "$work/interrupt.XXXXXX")"
-    make_standin_bundle "$dir" io.laststance.Before
-    before="$(bundle_fingerprint "$dir/MyUsage.app")"
-    export FAKE_OPEN_LOG="$work/open-interrupt-$erase.log"
-    FAKE_INTERRUPT=yes FAKE_ERASE_STATUS="$erase" MYUSAGE_INSTALL_DIR="$dir" run_install --carry-over-from io.laststance.Before
-    [[ "$(wc -l <"$FAKE_ARCH_LOG" | tr -d ' ')" -eq 2 ]] || fail "an interrupted move did not run both steps"
-    if [[ "$erase" == 0 ]]; then
-        [[ "$status" -eq 0 && "$(identifier_in "$dir")" == io.laststance.MyUsage ]] || fail "an interrupted move did not finish ($status)"
-    else
-        [[ "$status" -eq 1 && "$before" == "$(bundle_fingerprint "$dir/MyUsage.app")" ]] \
-            || fail "an interrupted move did not put the earlier app back ($status)"
-    fi
-    rm -f "$dir/.myusage-install.lock"
-    [[ "$(ls -1A "$dir")" == "MyUsage.app" ]] || fail "an interrupted move left something behind"
-    rm -f "$FAKE_ARCH_LOG"
-done
-
-echo "check: a move whose terminal is gone by the end still starts the new build" >&2
-dir="$(mktemp -d "$work/noterminal.XXXXXX")"
-make_standin_bundle "$dir" io.laststance.Before
-"$dir/MyUsage.app/Contents/MacOS/MyUsage" &
-standin_pid=$!
-export FAKE_OPEN_LOG="$work/open-noterminal.log"
-# Standard output is closed, so the line with the installed path cannot be written.
-MYUSAGE_INSTALL_DIR="$dir" ./Scripts/install.sh --carry-over-from io.laststance.Before >&- 2>"$work/err" || true
-[[ "$(cat "$FAKE_OPEN_LOG" 2>/dev/null)" == "$dir/MyUsage.app" ]] || fail "the new build was not started without a terminal"
-standin_pid=""
-rm -f "$FAKE_ARCH_LOG"
-
-echo "check: the same command finishes a move that was interrupted after the swap" >&2
-dir="$(mktemp -d "$work/resume.XXXXXX")"
-make_standin_bundle "$dir"
-export FAKE_OPEN_LOG="$work/open-resume.log"
-MYUSAGE_INSTALL_DIR="$dir" run_install --carry-over-from io.laststance.Before
-[[ "$status" -eq 0 ]] || fail "finishing a move exited $status, expected 0"
-[[ "$(cut -d' ' -f1 "$FAKE_ARCH_LOG" | tr '\n' ' ')" == "--carry-over-from --erase-previous " ]] \
-    || fail "finishing a move did not run both steps"
 
 echo "installer contract: all checks passed" >&2
