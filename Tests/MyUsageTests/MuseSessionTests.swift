@@ -22,6 +22,7 @@ private final class FakeMuse: @unchecked Sendable {
     private var pageReply: HTTPReply?
     private var pageIsOversized = false
     private var settingsPadding = (files: 0, bytesEach: 0)
+    private var renewal: String?
 
     /// The used share and the reset time the subscription answers with.
     var percentUsed = 9
@@ -33,6 +34,9 @@ private final class FakeMuse: @unchecked Sendable {
     /// The `Cookie` header of every script file request so far.
     var cookiesSentWithChunks: [String?] { lock.withLock { chunkCookies } }
 
+    /// muse.ai renews the sign-in in its next answer with a subscription: the reply sets `hatch_sess` to this value,
+    /// and from then on only the new value is signed in.
+    func renewTheSignIn(to value: String) { lock.withLock { renewal = value } }
     /// muse.ai deploys: the action id changes.
     func deploy(_ newAction: String) { lock.withLock { action = newAction } }
     func signOut(_ cookie: String) { lock.withLock { _ = signedIn.remove(cookie) } }
@@ -91,7 +95,15 @@ private final class FakeMuse: @unchecked Sendable {
             guard known else { return HTTPReply(status: 401, body: Data(#"{"error":"Authentication required"}"#.utf8)) }
             guard sent == valid, !stale else { return HTTPReply(status: 404, body: Data("Server action not found.".utf8)) }
             let body = "0:{\"b\":\"fake-build\"}\n1:{\"success\":true,\"subscription\":{\"tier\":{\"name\":\"Muse Free\"},\"usage\":{\"percentUsed\":\(percentUsed),\"resetsAt\":\(resetsAt)},\"usageRowValueLabel\":\"\(percentUsed)% used\"}}\n"
-            return HTTPReply(status: 200, body: Data(body.utf8))
+            let renewed = lock.withLock { () -> String? in
+                guard let value = renewal else { return nil }
+                renewal = nil
+                signedIn.remove(cookie ?? "")
+                signedIn.insert("hatch_sess=\(value)")
+                return value
+            }
+            let cookies = renewed.map { [ReplyCookie(name: "hatch_sess", value: $0, expires: nil)] } ?? []
+            return HTTPReply(status: 200, cookies: cookies, body: Data(body.utf8))
         }
         if path == "/" {
             let (known, work, oversized, scripted, long) = lock.withLock { () -> (Bool, (@Sendable () -> Void)?, Bool, HTTPReply?, Bool) in
@@ -853,6 +865,43 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(refreshed.snapshot.problems, [:])
         XCTAssertEqual(scheduled.snapshot.problems, [:])
         XCTAssertEqual(fakes.site.postedActions.count - postsBefore, 1)
+    }
+
+    // Value: protects=a cookie muse.ai renews during a refresh is kept and sent from then on; fails_when=the
+    //   stored sign-in keeps the value taken from Chrome and the card says the sign-in ended once muse.ai stops
+    //   accepting it; why_new=issue #16 ("Take over Set-Cookie"); seam=none; no_claim=whether the real muse.ai
+    //   renews its session cookie (scripted site)
+    func testARefreshKeepsTheCookieMuseRenewedAndSendsItFromThenOn() async throws {
+        // Arrange
+        let fakes = await connected()
+        fakes.site.renewTheSignIn(to: "fake-muse-renewed")
+
+        // Act
+        let renewing = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        let next = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual([renewing.snapshot.problems, next.snapshot.problems], [[:], [:]])
+        let stored = try XCTUnwrap(fakes.secrets.load("muse"))
+        XCTAssertEqual(try JSONDecoder().decode(SiteCookieSession.self, from: stored).header(now: fakes.clock.now),
+                       "hatch_sess=fake-muse-renewed")
+    }
+
+    // Value: protects=a cookie muse.ai renews during Connect Muse is what the press stores; fails_when=the press
+    //   stores the value taken from Chrome, which muse.ai no longer accepts, and the next refresh says the sign-in
+    //   ended; why_new=issue #16 ("Take over Set-Cookie"); seam=none; no_claim=the real muse.ai (scripted site)
+    func testAPressStoresTheCookieMuseRenewedDuringIt() async {
+        // Arrange
+        let fakes = make()
+        fakes.site.renewTheSignIn(to: "fake-muse-renewed")
+
+        // Act
+        let press = await fakes.muse.connect(now: fakes.clock.now)
+        let refreshed = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(press.result, .connected)
+        XCTAssertEqual(refreshed.snapshot.problems, [:])
     }
 
     // Value: protects=Disconnect deletes the sign-in and the reading; fails_when=the Keychain item or the

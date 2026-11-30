@@ -41,6 +41,36 @@ struct SiteCookieSession: Equatable, Codable, Sendable, CustomStringConvertible,
         guard !live.isEmpty else { return nil }
         return live.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
     }
+
+    /// The sign-in after a reply: each of its cookies that the reply sets anew takes the new value and expiry.
+    ///
+    /// The Claude Console and muse.ai may renew a session cookie in any reply. MyUsage used to send the value it
+    /// took from Chrome until the service stopped accepting it, so a stored sign-in could end before the one in
+    /// Chrome. ``ClaudeConsoleAccounts`` and ``MuseSession`` call this after every request that carried the
+    /// sign-in, keep the result, and send it from then on, as CodeRabbit's session does with its cookie.
+    ///
+    /// Only cookies the sign-in holds are taken over: a reply's other cookies are not part of it. A cookie the
+    /// reply deletes, with an empty value or an expiry that has passed, is ignored; the next request shows whether
+    /// the service still accepts the sign-in. A cookie whose value stays is taken over only when its expiry moves
+    /// a day or more later, so that a service that renews the expiry in every reply does not cause a Keychain
+    /// write every time.
+    ///
+    /// - Parameters:
+    ///   - cookies: The reply's `Set-Cookie`s, as ``URLSessionTransport`` reduced them.
+    ///   - now: The moment an expiry is judged against.
+    /// - Returns: The renewed sign-in, or this one when the reply renews nothing.
+    func renewed(by cookies: [ReplyCookie], now: Date) -> SiteCookieSession {
+        var kept = self.cookies
+        for cookie in cookies {
+            guard !cookie.value.isEmpty, cookie.expires.map({ $0 > now }) ?? true,
+                  let index = kept.firstIndex(where: { $0.name == cookie.name }) else { continue }
+            // A cookie without an expiry counts as the latest one.
+            let later = (cookie.expires ?? .distantFuture).timeIntervalSince(kept[index].expires ?? .distantFuture)
+            guard cookie.value != kept[index].value || later >= 86_400 else { continue }
+            kept[index] = SiteCookie(name: cookie.name, value: cookie.value, expires: cookie.expires)
+        }
+        return SiteCookieSession(cookies: kept)
+    }
 }
 
 // MARK: - Chrome's cookies for a site

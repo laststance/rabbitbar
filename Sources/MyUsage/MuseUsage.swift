@@ -369,9 +369,11 @@ actor MuseSession: QuotaSource {
         }
         let started = generation
         // Each profile's sign-in is tried in turn; a signed-out one does not hide a working one.
-        for session in sessions {
-            guard let cookie = session.header(now: clock()) else { continue }
-            switch await read(cookie: cookie, mayDiscover: true, since: started) {
+        for found in sessions {
+            guard found.header(now: clock()) != nil else { continue }
+            // The sign-in in hand: a cookie a reply renews replaces the one Chrome gave, and that is what is stored.
+            var session = found
+            switch await read(&session, mayDiscover: true, since: started) {
             case .signedOut:
                 continue
             case .stopped:
@@ -420,13 +422,16 @@ actor MuseSession: QuotaSource {
         catch VaultError.locked { return finished(.keychainLocked) }
         catch { return finished(.unexpected(code: storeErrorCode(error))) }
         // An item that is gone, cannot be understood or holds only expired cookies is a sign-in that ended.
-        guard let stored, let session = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
-              let cookie = session.header(now: clock()) else { return finished(.signInEnded) }
+        guard let stored, let kept = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
+              kept.header(now: clock()) != nil else { return finished(.signInEnded) }
         let started = generation
+        var session = kept
         // After a failed search the schedule and the popover wait; Refresh always may search.
-        let outcome = await read(cookie: cookie, mayDiscover: trigger == .refresh || searchIsDue(), since: started)
+        let outcome = await read(&session, mayDiscover: trigger == .refresh || searchIsDue(), since: started)
         // Disconnect may have run while a request was on its way; then the read stopped and its result is dropped.
         guard generation == started else { return ProviderOutcome(snapshot: current()) }
+        // A cookie muse.ai renewed is kept whatever the read came to, so the stored sign-in lasts as Chrome's does.
+        if session != kept { keep(session) }
         switch outcome {
         case .subscription(let subscription):
             // muse.ai answered, so a wait that an earlier 429 asked for is over.
@@ -465,16 +470,16 @@ actor MuseSession: QuotaSource {
     /// Asks for the subscription with the stored action id, and finds the action again when that id is stale.
     ///
     /// - Parameters:
-    ///   - cookie: The `Cookie` header of the sign-in.
+    ///   - session: The sign-in sent. A cookie a reply renews replaces it in place.
     ///   - mayDiscover: Whether a search for the action may run when the stored id is refused or missing.
     ///   - started: The count of Disconnects when the read began. Once it moved on, the read sends nothing more.
-    private func read(cookie: String, mayDiscover: Bool, since started: Int) async -> Reading {
+    private func read(_ session: inout SiteCookieSession, mayDiscover: Bool, since started: Int) async -> Reading {
         let changed = QuotaProblem.formatChanged(rule: ProviderRule.museAction.rawValue)
         // While a failed search holds the next one back, a read repeats what that search ended with. A wait that an
         // earlier version set has no problem beside it; the card's own stands in for it.
         let cannotSearch = Reading.problem(heldSearchProblem() ?? reading().problem ?? changed)
         if let action = defaults.string(forKey: Self.actionKey) {
-            switch await ask(action: action, cookie: cookie, since: started) {
+            switch await ask(action: action, session: &session, since: started) {
             case .stale: break
             case .settled(let reading): return reading
             }
@@ -484,7 +489,7 @@ actor MuseSession: QuotaSource {
             // No id is known yet. A visitor muse.ai does not know gets its public page with status 200, in which
             // a search finds nothing and would end as "changed its data". So the sign-in is checked first, with
             // an id no build has: only a sign-in muse.ai accepts gets past the 401.
-            switch await ask(action: MuseUsage.unknownAction, cookie: cookie, since: started) {
+            switch await ask(action: MuseUsage.unknownAction, session: &session, since: started) {
             case .settled(.signedOut):
                 return .signedOut
             case .settled(.stopped):
@@ -502,7 +507,7 @@ actor MuseSession: QuotaSource {
         guard generation == started else { return .stopped }
         defaults.removeObject(forKey: Self.actionKey)
         let action: String
-        switch await discover(cookie: cookie, since: started) {
+        switch await discover(session: &session, since: started) {
         case .signedOut: return .signedOut
         case .stopped: return .stopped
         case .problem(let problem):
@@ -511,7 +516,7 @@ actor MuseSession: QuotaSource {
             return .problem(problem)
         case .action(let found): action = found
         }
-        switch await ask(action: action, cookie: cookie, since: started) {
+        switch await ask(action: action, session: &session, since: started) {
         case .stale, .settled(.problem(.unavailable(status: "403"))):
             // The action that was just found is refused as well: the site changed more than its id.
             holdSearch(after: changed)
@@ -575,13 +580,18 @@ actor MuseSession: QuotaSource {
 
     /// Sends the subscription request with one action id and sorts its reply.
     ///
-    /// - Parameter started: The count of Disconnects when the read began; a Disconnect since then sends nothing.
-    private func ask(action: String, cookie: String, since started: Int) async -> Asked {
+    /// - Parameters:
+    ///   - session: The sign-in sent. A cookie the reply renews replaces it in place.
+    ///   - started: The count of Disconnects when the read began; a Disconnect since then sends nothing.
+    private func ask(action: String, session: inout SiteCookieSession, since started: Int) async -> Asked {
         guard generation == started else { return .settled(.stopped) }
+        // A sign-in whose cookies expired meanwhile is one muse.ai would not accept.
+        guard let cookie = session.header(now: clock()) else { return .settled(.signedOut) }
         let reply: HTTPReply
         do { reply = try await transport.send(MuseUsage.subscriptionRequest(action: action, cookie: cookie),
                                               timeout: Self.requestLimit) }
         catch { return .settled(.problem(.offline)) }
+        session = session.renewed(by: reply.cookies, now: clock())
         if reply.isBotChallenge { return .settled(.problem(.unavailable(status: "challenge"))) }
         if MuseUsage.isSignedOut(reply) { return .settled(.signedOut) }
         if MuseUsage.isStale(reply) { return .stale }
@@ -618,15 +628,16 @@ actor MuseSession: QuotaSource {
     /// A search that read every file and found no action ends as `muse_action`, and so does one that met a page
     /// longer than 2 MB or read more than 8 MB of script text. A search that the network kept
     /// a file from ends as that network problem: it says nothing about muse.ai's build. Either way
-    /// ``read(cookie:mayDiscover:since:)`` holds the next search back for a while. A Disconnect during the search
+    /// ``read(_:mayDiscover:since:)`` holds the next search back for a while. A Disconnect during the search
     /// stops it before its next batch of script files.
-    private func discover(cookie: String, since started: Int) async -> Discovery {
+    private func discover(session: inout SiteCookieSession, since started: Int) async -> Discovery {
         let failed = Discovery.problem(.formatChanged(rule: ProviderRule.museAction.rawValue))
         let deadline = clock().addingTimeInterval(Self.discoveryLimit)
         // The latest end of a wait that a 429 on the page or on a script file asked for. It holds back the reads
         // the owner did not ask for, as one on the action does, whatever the search ends with.
         var waitAsked: Date?
         defer { holdReads(until: waitAsked) }
+        guard let cookie = session.header(now: clock()) else { return .signedOut }
         let page: HTTPReply
         do {
             page = try await transport.send(MuseUsage.pageRequest(cookie: cookie), timeout: Self.requestLimit,
@@ -636,6 +647,7 @@ actor MuseSession: QuotaSource {
         } catch {
             return .problem(.offline)
         }
+        session = session.renewed(by: page.cookies, now: clock())
         if page.isBotChallenge { return .problem(.unavailable(status: "challenge")) }
         if MuseUsage.isSignedOut(page) { return .signedOut }
         if page.status == 429 { waitAsked = CodeRabbitSession.retryDate(page.header("Retry-After"), now: clock()) }
@@ -735,6 +747,14 @@ actor MuseSession: QuotaSource {
     }
 
     // MARK: What is kept
+
+    /// Keeps the sign-in after muse.ai renewed one of its cookies during a refresh.
+    ///
+    /// A Keychain that fails here changes nothing: the stored sign-in works for as long as muse.ai accepts it.
+    private func keep(_ session: SiteCookieSession) {
+        guard let data = try? JSONEncoder().encode(session) else { return }
+        try? secrets.save(data, account: Self.secretName, label: "MyUsage Muse session")
+    }
 
     private func store(_ reading: StoredReading) {
         if let data = try? JSONEncoder().encode(reading) { defaults.set(data, forKey: Self.readingKey) }

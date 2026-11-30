@@ -454,14 +454,15 @@ actor ClaudeConsoleAccounts: QuotaSource {
             return nil
         }
 
-        for session in sessions {
+        let agent = userAgent
+
+        // A cookie a reply renews replaces the one Chrome gave in `session`, and that is what is stored.
+        for var session in sessions {
             guard clock() < deadline else { unchecked += 1; continue }
             // A sign-in that has expired, or that the Console rejects, is passed over.
-            guard let cookie = session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) else {
-                continue
-            }
+            guard session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) != nil else { continue }
             let organizations: [ClaudeConsole.Organization]
-            switch await get(ClaudeConsole.organizationsRequest(cookie: cookie, userAgent: userAgent),
+            switch await get({ ClaudeConsole.organizationsRequest(cookie: $0, userAgent: agent) }, with: &session,
                              limit: Self.pressRequestLimit) {
             case .rejected, .forbidden:
                 continue
@@ -485,8 +486,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
             for organization in organizations where !settled.contains(organization.id) {
                 guard clock() < deadline else { sessionUnchecked = true; break }
                 let reading: ClaudeConsole.Credits
-                switch await get(ClaudeConsole.creditsRequest(organization: organization.id, cookie: cookie,
-                                                              userAgent: userAgent), limit: Self.pressRequestLimit) {
+                switch await get({ ClaudeConsole.creditsRequest(organization: organization.id, cookie: $0, userAgent: agent) },
+                                 with: &session, limit: Self.pressRequestLimit) {
                 case .forbidden:
                     // This sign-in may not read the organization's billing. It is not used, and an account
                     // whose own stored sign-in still works stays as it is.
@@ -512,7 +513,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
                 // The label is asked for once per sign-in, and only when it turned out to be of use.
                 if !askedForEmail {
                     askedForEmail = true
-                    email = await label(cookie: cookie, limit: Self.pressRequestLimit)
+                    email = await label(with: &session, limit: Self.pressRequestLimit)
                 }
                 // At the limit a new organization takes the free place before one the owner just removed.
                 if removed.contains(organization.id), !isStored(organization.id) {
@@ -648,12 +649,13 @@ actor ClaudeConsoleAccounts: QuotaSource {
         catch VaultError.locked { return .problem(.keychainLocked) }
         catch { return .problem(.unexpected(code: storeErrorCode(error))) }
         // An item that is gone, cannot be understood or holds only expired cookies is a sign-in that ended.
-        guard let stored, let session = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
-              let cookie = session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) else {
+        guard let stored, var session = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
+              session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) != nil else {
             return .problem(.signInEnded)
         }
-        switch await get(ClaudeConsole.creditsRequest(organization: account.id, cookie: cookie, userAgent: userAgent),
-                         limit: Self.requestLimit, account: account.id) {
+        let agent = userAgent
+        switch await get({ ClaudeConsole.creditsRequest(organization: account.id, cookie: $0, userAgent: agent) },
+                         with: &session, limit: Self.requestLimit, account: account.id) {
         case .rejected:
             return .problem(.signInEnded)
         case .problem(let problem):
@@ -662,7 +664,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
             // A 403 that names no ended session can mean an ended sign-in or a sign-in without billing access;
             // the list tells them apart.
             guard isStored(account.id) else { return nil }
-            switch await get(ClaudeConsole.organizationsRequest(cookie: cookie, userAgent: userAgent),
+            switch await get({ ClaudeConsole.organizationsRequest(cookie: $0, userAgent: agent) }, with: &session,
                              limit: Self.requestLimit) {
             case .body: return .problem(.accessDenied)
             case .rejected, .forbidden: return .problem(.signInEnded)
@@ -675,16 +677,17 @@ actor ClaudeConsoleAccounts: QuotaSource {
             guard isStored(account.id) else { return nil }
             retryAfter[account.id] = nil
             // The label is asked for until it is known.
-            let email = account.email == nil ? await label(cookie: cookie, limit: Self.requestLimit) : nil
+            let email = account.email == nil ? await label(with: &session, limit: Self.requestLimit) : nil
             let title = email ?? account.email ?? account.name ?? ClaudeConsole.text.name
             return .card(ClaudeConsole.card(id: account.id, title: title, credits: reading, now: clock()), email: email)
         }
     }
 
     /// Asks who the sign-in belongs to. Any failure gives no label and changes nothing else.
-    private func label(cookie: String, limit: TimeInterval) async -> String? {
-        guard case .body(let body) = await get(ClaudeConsole.bootstrapRequest(cookie: cookie, userAgent: userAgent),
-                                               limit: limit) else { return nil }
+    private func label(with session: inout SiteCookieSession, limit: TimeInterval) async -> String? {
+        let agent = userAgent
+        guard case .body(let body) = await get({ ClaudeConsole.bootstrapRequest(cookie: $0, userAgent: agent) },
+                                               with: &session, limit: limit) else { return nil }
         return ClaudeConsole.email(fromBootstrap: body)
     }
 
@@ -699,15 +702,26 @@ actor ClaudeConsoleAccounts: QuotaSource {
         case problem(QuotaProblem)
     }
 
-    /// Sends one request and sorts its reply.
+    /// Sends one request with a sign-in and sorts its reply.
     ///
     /// - Parameters:
+    ///   - request: Builds the request for the sign-in's `Cookie` header.
+    ///   - session: The sign-in sent. A cookie the reply renews replaces it in place, and in the Keychain item of
+    ///     every account that keeps this sign-in.
     ///   - limit: The longest the request may take.
     ///   - account: The account a 429 wait belongs to, when the request reads a stored account.
-    private func get(_ request: URLRequest, limit: TimeInterval, account: String? = nil) async -> Fetch {
+    private func get(_ request: (String) -> URLRequest, with session: inout SiteCookieSession, limit: TimeInterval,
+                     account: String? = nil) async -> Fetch {
+        // A sign-in whose cookie expired meanwhile is one the Console would reject.
+        guard let cookie = session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) else { return .rejected }
         let reply: HTTPReply
-        do { reply = try await transport.send(request, timeout: limit) }
+        do { reply = try await transport.send(request(cookie), timeout: limit) }
         catch { return .problem(.offline) }
+        let renewed = session.renewed(by: reply.cookies, now: clock())
+        if renewed != session {
+            keep(renewed, replacing: session)
+            session = renewed
+        }
         // A bot-challenge page says nothing about the sign-in, whatever its status.
         if reply.isBotChallenge { return .problem(.unavailable(status: "challenge")) }
         switch reply.status {
@@ -726,6 +740,22 @@ actor ClaudeConsoleAccounts: QuotaSource {
             }
             return .problem(.unavailable(status: "429"))
         default: return .problem(.unavailable(status: "\(reply.status)"))
+        }
+    }
+
+    /// Keeps a cookie the Console renewed: every listed account whose stored sign-in is `old` gets `renewed`.
+    ///
+    /// One sign-in can be stored for several organizations, and all of them follow, so that none keeps a cookie the
+    /// Console may stop accepting. An account removed meanwhile is not listed any more, so nothing is written back
+    /// for it. A Keychain that fails here changes nothing: the stored sign-in works for as long as the Console
+    /// accepts it.
+    private func keep(_ renewed: SiteCookieSession, replacing old: SiteCookieSession) {
+        guard let data = try? JSONEncoder().encode(renewed) else { return }
+        for account in list() {
+            let name = Self.secretName(account.id)
+            guard let stored = try? secrets.load(name),
+                  (try? JSONDecoder().decode(SiteCookieSession.self, from: stored)) == old else { continue }
+            try? secrets.save(data, account: name, label: "MyUsage Claude Console session")
         }
     }
 
