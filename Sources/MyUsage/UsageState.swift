@@ -26,7 +26,8 @@ enum ReadLogCode: String, CaseIterable {
 enum ReadingPresentation {
     /// With its retrieval date, as usual.
     case shown
-    /// With its retrieval date and dimmed, because it can no longer be refreshed without the owner.
+    /// With its retrieval date and dimmed, because the last read could not replace it: that read needs the owner, or
+    /// ended in an unexpected error.
     case dimmed
     /// Not at all.
     case hidden
@@ -105,9 +106,10 @@ enum UsageState: Equatable {
     /// How the last verified reading is drawn.
     var reading: ReadingPresentation {
         switch self {
-        case .ready, .unavailable, .offline, .unexpected:
+        case .ready, .unavailable, .offline:
             return .shown
-        case .signInExpired, .permissionNeeded, .chromeDataBlocked, .formatChanged:
+        case .signInExpired, .permissionNeeded, .chromeDataBlocked, .formatChanged, .unexpected:
+            // The sentence of an unexpected error says nothing of the numbers, so the dimming says they are old (#8).
             return .dimmed
         case .firstLaunch, .noSignIn, .differentAccount:
             // Expiry says nothing about whose data it is; another account does, so its reading is hidden.

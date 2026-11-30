@@ -709,7 +709,7 @@ private final class DiagnosticLog {
         XCTAssertEqual(model.state, .unexpected(code: "keychain:-1"))
         XCTAssertNil(model.state.action)
         XCTAssertTrue(model.showsReading)
-        XCTAssertFalse(model.dimsReading)
+        XCTAssertTrue(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.rateRetrieved, Self.launchDate)
         XCTAssertEqual(model.message, "MyUsage hit an unexpected error. The log has the details. Press Refresh to try again.")
@@ -1701,6 +1701,60 @@ private final class DiagnosticLog {
     }
 
     // MARK: Follow-ups of the 1.2.0 review (#8)
+
+    // Value: protects=after an unexpected error the earlier numbers are dimmed and called the last saved reading,
+    //   as in the other states that keep them; fails_when=they stay at full strength with no word that they are
+    //   old; why_new=finding of #8; seam=none; no_claim=the retrieval date, which the section always shows
+    func testAnUnexpectedErrorDimsTheEarlierNumbersAndCallsThemTheLastSavedReading() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.unexpected(code: "chrome:load_failed"))
+        await read.value
+
+        // Assert
+        XCTAssertTrue(model.dimsReading)
+        XCTAssertEqual(model.lastReadingLabel, "Last saved reading")
+        XCTAssertEqual(model.rate?.hourly, 10)
+    }
+
+    // Value: protects=a reading restored from disk is never drawn as the current one: dimmed and called the last
+    //   saved reading until a read of this run verifies the account, so a save that failed before a restart cannot
+    //   pass an older reading off as the latest; fails_when=the restored reading is drawn at full strength before
+    //   any read, or stays dimmed after a verified one; why_new=decision on #8; seam=the cache shared by two models;
+    //   no_claim=which record the cache returns after a restart (UsagePersistenceTests)
+    func testAReadingRestoredAtLaunchIsDrawnAsTheLastSavedReadingUntilAReadVerifiesIt() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let markers = testCacheDirectory(for: defaults)
+        try saveRecord(account: "github:1001", hourly: 10, retrieved: Date(timeIntervalSince1970: 1_764_200_000),
+                       previousVisitRate: nil, defaults: defaults, markers: markers)
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: defaults, markers: markers)
+        let restoredDimmed = model.dimsReading
+        let restoredLabel = model.lastReadingLabel
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(11))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertTrue(restoredDimmed)
+        XCTAssertEqual(restoredLabel, "Last saved reading")
+        XCTAssertFalse(model.dimsReading)
+        XCTAssertEqual(model.rate?.hourly, 11)
+    }
 
     // Value: protects=a state whose own button leads into Chrome shows that one route, and a reading keeps Open
     //   Personal Usage; fails_when=the link stands beside Sign In to CodeRabbit or Open CodeRabbit, or leaves a

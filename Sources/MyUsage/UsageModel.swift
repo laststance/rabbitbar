@@ -172,8 +172,16 @@ struct UsageReadDiagnostic {
     /// Whether a reading is on screen.
     var showsReading: Bool { rate != nil || noActivity || activity != nil }
 
-    /// Whether the reading on screen is drawn dimmed.
-    var dimsReading: Bool { state.reading == .dimmed }
+    /// Whether the reading on screen is drawn dimmed: its state asks for it, or the reading was restored from disk
+    /// and no read of this run has verified it yet.
+    ///
+    /// A restored reading is the last one saved. A save that failed before a restart can leave an older one there
+    /// (#8), so a restored reading is never drawn as the current one.
+    var dimsReading: Bool { state.reading == .dimmed || (state == .ready && !verifiedThisRun && showsReading) }
+
+    /// The words above a dimmed reading. A reading whose save failed is not a saved one, so the label never stands
+    /// beside the warning that it could not be saved (#8).
+    var lastReadingLabel: String { cacheFailure == nil ? "Last saved reading" : "Last reading from this session" }
 
     /// Whether the owner completed Use Chrome Sign-In. Until then Refresh has nothing it may read.
     var enrolled: Bool { sessionStatus.enrolled }
