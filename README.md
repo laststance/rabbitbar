@@ -155,7 +155,7 @@ With `format_changed` the card reads "… changed its data. MyUsage needs an upd
 | `console_currency` | Claude Console | A currency of three letters. A balance without a currency is read as US dollars. |
 | `console_exponent` | Claude Console | A number of decimal places from 0 to 4. |
 | `console_tranches` | Claude Console | A list of grants. |
-| `console_grant_amount` | Claude Console | A grant's granted and remaining amounts as whole numbers. |
+| `console_grant_amount` | Claude Console | A grant's granted and remaining amounts as whole numbers, with what is left of all grants together below 9 × 10¹⁵ minor units. |
 | `muse_action` | Muse | The id of the Settings dialog's request in muse.ai's script files, or one that muse.ai accepts. |
 | `muse_response` | Muse | A subscription with a used share in the answer. |
 

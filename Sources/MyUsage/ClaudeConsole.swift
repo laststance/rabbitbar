@@ -20,6 +20,9 @@ enum ClaudeConsole {
     static let rules = [URLSessionTransport.Rule(host: host, methods: ["GET"])]
     /// How many grant rows a card shows before the rest is summed up as "More grants".
     static let grantRows = 6
+    /// The bound every amount of a credits answer stays below, and the remaining amounts of its grants added up:
+    /// 9 × 10¹⁵ minor units. Below it the card's sums and differences cannot overflow, whatever the number of grants.
+    static let amountBound = 9_000_000_000_000_000
 
     /// The words of the Claude Console section.
     static let text = ProviderText(
@@ -184,6 +187,13 @@ enum ClaudeConsole {
                                     promotional: promotional))
             }
         }
+        // The card adds up what is left of the grants. Each term is below the bound and the total is checked after
+        // every addition, so the addition itself cannot overflow.
+        var left = 0
+        for grant in grants {
+            left += grant.remaining
+            guard left < amountBound else { throw FormatError(rule: .consoleGrantAmount) }
+        }
         return Credits(amount: amount, currency: currency, exponent: exponent, grants: grants)
     }
 
@@ -259,11 +269,11 @@ enum ClaudeConsole {
 
     // MARK: Helpers
 
-    /// A JSON number that is a whole number, as an `Int`. Booleans, fractions and text are not.
+    /// A JSON number that is a whole number below ``amountBound``, as an `Int`. Booleans, fractions and text are not.
     static func integer(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         let double = number.doubleValue
-        guard double.isFinite, double == double.rounded(), abs(double) < 9e15 else { return nil }
+        guard double.isFinite, double == double.rounded(), abs(double) < Double(amountBound) else { return nil }
         return Int(double)
     }
 
