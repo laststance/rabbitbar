@@ -253,6 +253,10 @@ actor CodeRabbitSession: UsageSession {
     private var number = 0
     /// End of a 429 wait.
     private var retryAfter: Date?
+    /// What the read that started the current 429 wait came to, when that was not the wait itself: another account
+    /// or organization it had seen before the 429. Reads during the wait report it, so the popover keeps that
+    /// state and its button instead of a bare 429 (#8).
+    private var waitOutcome: UsageOutcome?
     /// Session ids the server rejected since the current wait began. They are not requested again during it.
     private var rejected: Set<String> = []
     /// ``ChromeSessionStore/stamp()`` at the last scan that found nothing usable.
@@ -311,6 +315,8 @@ actor CodeRabbitSession: UsageSession {
     /// - Returns: The outcome and the status the model shows with it.
     func read(_ trigger: ReadTrigger) async -> SessionRead {
         let outcome = await outcome(for: trigger)
+        // A read that met a 429 after it had seen another account or organization ends as that account.
+        if retryAfter != nil, case .differentAccount = outcome { waitOutcome = outcome }
         return SessionRead(outcome: outcome,
                            status: SessionStatus(enrolled: enrolled, owner: owner, signedInUntil: expiry))
     }
@@ -351,9 +357,10 @@ actor CodeRabbitSession: UsageSession {
         // A 429 wait holds back every read the owner did not ask for. Refresh and the button end it.
         if let until = retryAfter {
             if now() < until, trigger != .refresh, !interactive {
-                return .unavailable(status: "429", retryAfter: until)
+                return waitOutcome ?? .unavailable(status: "429", retryAfter: until)
             }
             retryAfter = nil
+            waitOutcome = nil
         }
         // Outside the wait every read is a new scan, so earlier rejections no longer count.
         if trigger != .waiting { rejected.removeAll() }
@@ -481,7 +488,9 @@ actor CodeRabbitSession: UsageSession {
         if owner == nil, Set(passing.map(\.user.account)).count > 1 { return .differentAccount(.twoAccounts) }
         guard let chosen = passing.first else {
             if let mismatch { return .differentAccount(mismatch) }
-            idleStamp = stamp
+            // Only a Chrome without any session lets the wait skip its files until Chrome writes them. A session
+            // the server rejected can sit beside a profile that could not be read, so the wait looks again (#8).
+            idleStamp = candidates.isEmpty ? stamp : nil
             return nothingUsable
         }
         idleStamp = nil
