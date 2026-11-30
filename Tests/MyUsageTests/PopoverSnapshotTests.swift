@@ -10,8 +10,7 @@ import XCTest
 /// the Claude Console and Muse, and the real `PopoverView` is drawn off screen with synthetic numbers and fake
 /// identities. Nothing on the screen is captured.
 ///
-/// It is skipped unless `MYUSAGE_SNAPSHOT_DIR` names a folder (`RABBITBAR_SNAPSHOT_DIR`, the variable's earlier
-/// name, is read when the new one is unset):
+/// It is skipped unless `MYUSAGE_SNAPSHOT_DIR` names a folder:
 /// `MYUSAGE_SNAPSHOT_DIR=/tmp/myusage-shots swift test --filter PopoverSnapshotTests`
 @MainActor final class PopoverSnapshotTests: XCTestCase {
     /// The moment every snapshot is taken at, so retrieval dates are the same in each run.
@@ -152,9 +151,7 @@ import XCTest
     func testDrawsThePopoverInEveryStateForPullRequestScreenshots() async throws {
         // Arrange
         let environment = ProcessInfo.processInfo.environment
-        // The earlier name still works, so notes written for RabbitBar keep drawing the states.
-        let named = [environment["MYUSAGE_SNAPSHOT_DIR"], environment["RABBITBAR_SNAPSHOT_DIR"]]
-        guard let path = named.compactMap({ $0 }).first(where: { !$0.isEmpty }) else {
+        guard let path = environment["MYUSAGE_SNAPSHOT_DIR"], !path.isEmpty else {
             throw XCTSkip("Set MYUSAGE_SNAPSHOT_DIR to a folder to draw the popover states.")
         }
         let folder = URL(fileURLWithPath: path, isDirectory: true)

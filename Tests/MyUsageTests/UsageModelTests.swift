@@ -1443,7 +1443,7 @@ private final class DiagnosticLog {
         let markers = testCacheDirectory(for: defaults)
         let leftovers = FileManager.default.temporaryDirectory.appendingPathComponent("MyUsageTests-" + UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: leftovers) }
-        let webKitFolder = leftovers.appendingPathComponent("WebKit/io.laststance.RabbitBar")
+        let webKitFolder = leftovers.appendingPathComponent("WebKit/com.example.previous")
         try FileManager.default.createDirectory(at: webKitFolder, withIntermediateDirectories: true)
         try Data("site data".utf8).write(to: webKitFolder.appendingPathComponent("data.db"))
         let looseFile = leftovers.appendingPathComponent("leftover.plist")
@@ -1675,7 +1675,7 @@ private final class DiagnosticLog {
         let defaults = isolatedDefaults()
         let markers = testCacheDirectory(for: defaults)
         let leftovers = FileManager.default.temporaryDirectory.appendingPathComponent("MyUsageTests-" + UUID().uuidString)
-        let webKitFolder = leftovers.appendingPathComponent("io.laststance.RabbitBar")
+        let webKitFolder = leftovers.appendingPathComponent("com.example.previous")
         try FileManager.default.createDirectory(at: webKitFolder, withIntermediateDirectories: true)
         try Data("site data".utf8).write(to: webKitFolder.appendingPathComponent("data.db"))
         addTeardownBlock {

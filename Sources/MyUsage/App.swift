@@ -52,6 +52,7 @@ import SwiftUI
         let identifier = CodeRabbitSession.installedBundleIdentifier
         switch CodeRabbitSession.stores(forBundleIdentifier: Bundle.main.bundleIdentifier) {
         case .installed:
+            CarryOver.noteLaunch(in: .standard)
             // What the WebKit session of 1.1.1's App Window source left on disk.
             let legacy = [
                 home.appending(path: "Library/WebKit/\(identifier)"),
@@ -142,6 +143,12 @@ import SwiftUI
 
 @main enum MyUsageApp {
     @MainActor static func main() {
+        // The installer runs the app this way, without a menu bar item, when an earlier identifier's data moves in.
+        if let command = CarryOver.Command(arguments: CommandLine.arguments) { exit(command.run()) }
+        // While that data is being moved MyUsage stays closed, and while MyUsage is open nothing is moved. A lock that
+        // cannot be used at all keeps nobody out.
+        let isInstalled = CodeRabbitSession.stores(forBundleIdentifier: Bundle.main.bundleIdentifier) == .installed
+        if isInstalled, MoveLock().hold(LOCK_SH) == .taken { exit(1) }
         let application = NSApplication.shared
         let delegate = AppDelegate()
         application.delegate = delegate
