@@ -1,5 +1,4 @@
 import Foundation
-import LocalAuthentication
 import Security
 import SweetCookieKit
 
@@ -767,75 +766,48 @@ private struct EmptyChromeStore: ChromeSessionStore {
     func removeLeftoverCopies() {}
 }
 
-/// MyUsage's own Keychain item: a generic password in the login keychain, service `io.laststance.MyUsage`,
-/// account `cr-session`, holding the session id and its expiry.
+/// MyUsage's own Keychain item for CodeRabbit: a generic password in the login keychain, service
+/// `io.laststance.MyUsage`, account `cr-session`, labelled "MyUsage CodeRabbit session", holding the session id and
+/// its expiry as JSON.
 ///
-/// Only CodeRabbit uses it. The Claude Console and Muse keep their sign-ins through ``KeychainSecretStore``,
-/// which holds named items of opaque data. Two stores exist because this one is CodeRabbit's working path,
-/// checked against the live service, and the change that added the other providers had no live check for it,
-/// so it was left as it is. Moving CodeRabbit onto the shared store is a follow-up.
+/// It stores through ``KeychainSecretStore``, the store of the Claude Console and Muse, so that one piece of code
+/// reads and writes every sign-in. The item is the one earlier versions wrote, with the same service, account,
+/// label and attributes, so a sign-in stored before an update is found after it. The store's errors are the ones
+/// this vault always threw: ``VaultError/locked`` when macOS would have to ask, and `keychain:read:…`,
+/// `keychain:add:…` or `keychain:delete:…` otherwise. ``CodeRabbitSession/make(_:defaults:)`` creates it for the
+/// installed app.
 ///
 /// Items in the login keychain are never synchronized, and `kSecAttrAccessible` has no effect there. What protects
 /// the item is its access control list, which names the app that created it by code signature. A build with
 /// another signature is a different app to macOS, so reading the item would raise a prompt; every read here
 /// forbids that prompt and reports ``VaultError/locked`` instead.
-private struct KeychainSessionVault: SessionVault {
-    private var item: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: CodeRabbitSession.installedBundleIdentifier,
-         kSecAttrAccount as String: CodeRabbitUsage.sessionCookieName]
-    }
+struct KeychainSessionVault: SessionVault {
+    /// The item's account: the cookie's own name.
+    static let account = CodeRabbitUsage.sessionCookieName
+    /// The name Keychain Access shows for the item.
+    static let label = "MyUsage CodeRabbit session"
+    /// The shared store. Tests pass one over a keychain in memory.
+    var store = KeychainSecretStore()
 
     func load() throws -> SessionCredential? {
-        var query = item
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        query[kSecReturnData as String] = true
-        // A background read must fail instead of asking. The two string keys are `kSecUseAuthenticationUI` and
-        // `kSecUseAuthenticationUIFail`; their symbols are deprecated, while the file-based keychain still needs them.
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        query[kSecUseAuthenticationContext as String] = context
-        query["u_AuthUI"] = "u_AuthUIF"
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        switch status {
-        case errSecSuccess:
-            guard let data = result as? Data,
-                  let credential = try? JSONDecoder().decode(SessionCredential.self, from: data),
-                  !credential.value.isEmpty else {
-                // An item MyUsage cannot understand is of no use; the next import replaces it.
-                try delete()
-                return nil
-            }
-            return credential
-        case errSecItemNotFound:
+        guard let data = try store.load(Self.account) else { return nil }
+        guard let credential = try? JSONDecoder().decode(SessionCredential.self, from: data),
+              !credential.value.isEmpty else {
+            // An item MyUsage cannot understand is of no use; the next import replaces it.
+            try delete()
             return nil
-        case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
-            throw VaultError.locked
-        default:
-            throw VaultError.failed(code: "keychain:read:\(status)")
         }
+        return credential
     }
 
     func save(_ credential: SessionCredential) throws {
         let data: Data
         do { data = try JSONEncoder().encode(credential) }
         catch { throw VaultError.failed(code: "keychain:encode") }
-        // Replacing by delete and add also takes over an item that an earlier signature created.
-        try delete()
-        var attributes = item
-        attributes[kSecValueData as String] = data
-        attributes[kSecAttrLabel as String] = "MyUsage CodeRabbit session"
-        let status = SecItemAdd(attributes as CFDictionary, nil)
-        guard status == errSecSuccess else { throw VaultError.failed(code: "keychain:add:\(status)") }
+        try store.save(data, account: Self.account, label: Self.label)
     }
 
-    func delete() throws {
-        let status = SecItemDelete(item as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw VaultError.failed(code: "keychain:delete:\(status)")
-        }
-    }
+    func delete() throws { try store.delete(Self.account) }
 }
 
 /// What listing Chrome's data folders says about MyUsage's access to them.

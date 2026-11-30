@@ -195,11 +195,11 @@ struct ChromeSiteCookieStore: SiteCookieStore {
 
 // MARK: - Where sign-ins are kept
 
-/// The place the new providers keep their sign-ins: named items that hold opaque data.
+/// The place the providers keep their sign-ins: named items that hold opaque data.
 ///
 /// The installed app uses the login keychain through ``KeychainSecretStore``; every other run and every test
-/// uses ``MemorySecretStore``. CodeRabbit keeps its own ``SessionVault`` for now, for the reason given at
-/// ``SiteCookieStore``.
+/// uses ``MemorySecretStore``. CodeRabbit keeps its ``SessionVault``, whose Keychain item ``KeychainSessionVault``
+/// stores through the same ``KeychainSecretStore``.
 protocol SecretStore: Sendable {
     /// - Returns: The item's data, or `nil` when there is no such item.
     /// - Throws: ``VaultError/locked`` when macOS would have to ask, ``VaultError/failed(code:)`` otherwise.
@@ -219,15 +219,50 @@ final class MemorySecretStore: SecretStore, @unchecked Sendable {
     func delete(_ account: String) throws { lock.withLock { items[account] = nil } }
 }
 
+/// The four calls into the login keychain that ``KeychainSecretStore`` makes.
+///
+/// It exists so that the store's tests can stand a keychain in memory in for the real one: each test sees every
+/// query, including whether it let macOS ask, and scripts every status, and no test reads or writes the login
+/// keychain. The installed app uses ``SystemKeychain``.
+protocol KeychainCalls: Sendable {
+    /// `SecItemCopyMatching` for one item's data.
+    func copyData(_ query: [String: Any]) -> (status: OSStatus, data: Data?)
+    /// `SecItemAdd`.
+    func add(_ attributes: [String: Any]) -> OSStatus
+    /// `SecItemUpdate`: changes the item the query finds.
+    func update(_ query: [String: Any], _ changes: [String: Any]) -> OSStatus
+    /// `SecItemDelete`.
+    func delete(_ query: [String: Any]) -> OSStatus
+}
+
+/// The login keychain itself, through the Security framework.
+struct SystemKeychain: KeychainCalls {
+    func copyData(_ query: [String: Any]) -> (status: OSStatus, data: Data?) {
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return (status, result as? Data)
+    }
+
+    func add(_ attributes: [String: Any]) -> OSStatus { SecItemAdd(attributes as CFDictionary, nil) }
+
+    func update(_ query: [String: Any], _ changes: [String: Any]) -> OSStatus {
+        SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus { SecItemDelete(query as CFDictionary) }
+}
+
 /// Generic-password items in the login keychain, service `io.laststance.MyUsage`, one per stored sign-in.
 ///
-/// It follows ``CodeRabbitSession``'s own Keychain item: reads never prompt and report ``VaultError/locked``
-/// instead, and a save deletes and then adds, so the item always belongs to the build that wrote it. That
-/// matters after an ad hoc build, whose items the next build may not read. A sign-in is saved only inside a
-/// press, after it was seen to work, so a failed add loses nothing that still worked.
+/// All three providers keep their sign-ins here: the Claude Console and Muse directly, CodeRabbit through
+/// ``KeychainSessionVault``. Reads never prompt and report ``VaultError/locked`` instead, and a save deletes and
+/// then adds, so the item always belongs to the build that wrote it. That matters after an ad hoc build, whose
+/// items the next build may not read.
 struct KeychainSecretStore: SecretStore {
     /// The app's own service. Only ``CarryOver`` names another one.
     var service = CodeRabbitSession.installedBundleIdentifier
+    /// The calls into the login keychain. Tests pass a keychain in memory.
+    var keychain: KeychainCalls = SystemKeychain()
 
     private func item(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -235,21 +270,27 @@ struct KeychainSecretStore: SecretStore {
          kSecAttrAccount as String: account]
     }
 
-    func load(_ account: String) throws -> Data? {
+    /// The item's query with macOS's prompt forbidden: a call that would need it fails instead of asking.
+    private func silent(_ account: String) -> [String: Any] {
         var query = item(account)
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        query[kSecReturnData as String] = true
-        // A background read must fail instead of asking. The two string keys are `kSecUseAuthenticationUI` and
-        // `kSecUseAuthenticationUIFail`; their symbols are deprecated, while the file-based keychain needs them.
+        // The two string keys are `kSecUseAuthenticationUI` and `kSecUseAuthenticationUIFail`; their symbols are
+        // deprecated, while the file-based keychain needs them.
         let context = LAContext()
         context.interactionNotAllowed = true
         query[kSecUseAuthenticationContext as String] = context
         query["u_AuthUI"] = "u_AuthUIF"
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return query
+    }
+
+    func load(_ account: String) throws -> Data? {
+        // A background read must fail instead of asking.
+        var query = silent(account)
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecReturnData as String] = true
+        let (status, data) = keychain.copyData(query)
         switch status {
         case errSecSuccess:
-            return result as? Data
+            return data
         case errSecItemNotFound:
             return nil
         case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
@@ -262,15 +303,19 @@ struct KeychainSecretStore: SecretStore {
     func save(_ data: Data, account: String, label: String) throws {
         // Replacing by delete and add also takes over an item that an earlier signature created.
         try delete(account)
+        try add(data, account: account, label: label)
+    }
+
+    private func add(_ data: Data, account: String, label: String) throws {
         var attributes = item(account)
         attributes[kSecValueData as String] = data
         attributes[kSecAttrLabel as String] = label
-        let status = SecItemAdd(attributes as CFDictionary, nil)
+        let status = keychain.add(attributes)
         guard status == errSecSuccess else { throw VaultError.failed(code: "keychain:add:\(status)") }
     }
 
     func delete(_ account: String) throws {
-        let status = SecItemDelete(item(account) as CFDictionary)
+        let status = keychain.delete(item(account))
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw VaultError.failed(code: "keychain:delete:\(status)")
         }
