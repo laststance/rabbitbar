@@ -75,7 +75,7 @@ CodeRabbit ends a web session 72 hours after you signed in, and MyUsage cannot s
 
 When the session has ended, the section shows your last reading dimmed, with its date, and **Sign In to CodeRabbit ↗**. The button opens the sign-in page in Google Chrome. After you signed in, MyUsage finds the new session by itself: it looks every 3 seconds for two minutes, and after that whenever you open the popover and at each background refresh.
 
-To restart the 72 hours at a moment that suits you, sign out of CodeRabbit in Chrome and sign in again. MyUsage picks up the new sign-in the same way. A **Renew Sign-In…** menu item that does this for you is planned ([issue #5](https://github.com/laststance/rabbitbar/issues/5)).
+To restart the 72 hours at a moment that suits you, sign out of CodeRabbit in Chrome and sign in again. MyUsage picks up the new sign-in the same way. A **Renew Sign-In…** menu item that does this for you is planned ([issue #5](https://github.com/ryota-murakami/rabbitbar/issues/5)).
 
 The Console and Muse work differently: when one of their sign-ins has ended, the card says so, and MyUsage waits for you. Sign in in Chrome, then press **Add Account** or **Connect Muse**.
 
@@ -217,7 +217,7 @@ After the upgrade open the **…** menu and look at **Launch at Login**. If it w
 ### Names that did not change
 
 - The identifier is still `io.laststance.RabbitBar`. So are the things macOS names after it: the Keychain service, the `defaults` domain, the log's subsystem, the folder in `~/Library/Application Support`, and the entry under **Privacy & Security**. A new identifier would make MyUsage a new app to macOS, which would ask for both permissions again and would not find the stored sign-in.
-- The repository is still `laststance/rabbitbar`.
+- The repository is still named `rabbitbar`. It moved from `laststance` to `ryota-murakami` on November 30, 2026, and the old address redirects.
 - The installer still reads `RABBITBAR_INSTALL_DIR` and `RABBITBAR_SIGN_IDENTITY`, and the snapshot test still reads `RABBITBAR_SNAPSHOT_DIR`.
 
 ### Going back to RabbitBar 1.2.1
