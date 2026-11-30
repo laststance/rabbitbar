@@ -1,4 +1,4 @@
-name: Verify RabbitBar
+name: Verify MyUsage
 
 on:
   pull_request:
@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 15
     env:
       # CI signs ad hoc on purpose and never passes --open.
-      RABBITBAR_SIGN_IDENTITY: "-"
+      MYUSAGE_SIGN_IDENTITY: "-"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -23,15 +23,15 @@ jobs:
         run: swift test
       - name: Verify the installable Apple Silicon bundle
         env:
-          RABBITBAR_INSTALL_DIR: ${{ runner.temp }}/rabbitbar-install
+          MYUSAGE_INSTALL_DIR: ${{ runner.temp }}/myusage-install
         run: |
           ./Scripts/install.sh &
           first_install=$!
           ./Scripts/install.sh
           wait "$first_install"
-          app="$RABBITBAR_INSTALL_DIR/RabbitBar.app"
-          test ! -e "$app/RabbitBar.app"
+          app="$MYUSAGE_INSTALL_DIR/MyUsage.app"
+          test ! -e "$app/MyUsage.app"
           codesign --verify --strict "$app"
-          lipo "$app/Contents/MacOS/RabbitBar" -verify_arch arm64
+          lipo "$app/Contents/MacOS/MyUsage" -verify_arch arm64
       - name: Check the installer's contract (flags, stdout, error codes and exit statuses)
         run: ./.github/scripts/installer-contract.sh

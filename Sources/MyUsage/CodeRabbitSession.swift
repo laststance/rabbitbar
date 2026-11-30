@@ -19,7 +19,7 @@ enum ReadTrigger: String, Sendable {
     case refresh
     /// The owner pressed Use Chrome Sign-In. The only trigger that may show a Keychain prompt.
     case signIn = "sign_in"
-    /// A check while RabbitBar waits for a sign-in in Chrome (session rule 5).
+    /// A check while MyUsage waits for a sign-in in Chrome (session rule 5).
     case waiting
 }
 
@@ -36,7 +36,7 @@ enum UsageOutcome: Equatable, Sendable {
     case signInExpired
     /// A Keychain prompt was denied, or a silent read would have needed one.
     case permissionNeeded
-    /// macOS refused the read of Chrome's data folder, so RabbitBar cannot tell whether Chrome holds a sign-in.
+    /// macOS refused the read of Chrome's data folder, so MyUsage cannot tell whether Chrome holds a sign-in.
     case chromeDataBlocked
     /// A valid session belongs to another account, or has another organization selected.
     case differentAccount
@@ -46,7 +46,7 @@ enum UsageOutcome: Equatable, Sendable {
     case unavailable(status: String, retryAfter: Date?)
     /// A request did not reach the server, or the read took longer than its limits.
     case offline
-    /// Chrome's store or RabbitBar's Keychain item could not be read or written.
+    /// Chrome's store or MyUsage's Keychain item could not be read or written.
     case unexpected(code: String)
     /// The stored session changed while this read was running, so it wrote nothing (session rule 12).
     case superseded
@@ -83,7 +83,7 @@ protocol UsageSession: AnyObject, Sendable {
 
 /// A CodeRabbit web session: the value of the `cr-session` cookie and when it ends.
 ///
-/// Its value is a credential. It lives in memory and in RabbitBar's Keychain item, and never reaches a log.
+/// Its value is a credential. It lives in memory and in MyUsage's Keychain item, and never reaches a log.
 struct SessionCredential: Equatable, Codable, Sendable {
     let value: String
     let expires: Date?
@@ -94,13 +94,13 @@ enum ChromeStoreError: Error, Equatable {
     /// macOS denied the Chrome Safe Storage key, or would have had to ask during a silent read.
     case permissionNeeded
     /// macOS refused the read of Chrome's data folder. macOS 27 does that without asking, until the owner turns on
-    /// RabbitBar's Google Chrome switch under Files & Folders in System Settings.
+    /// MyUsage's Google Chrome switch under Files & Folders in System Settings.
     case dataBlocked
     /// The store could not be listed, copied or parsed. `code` names the failure without any path.
     case unreadable(code: String)
 }
 
-/// Chrome's cookie store, as far as RabbitBar reads it. Tests replace it with a scripted store.
+/// Chrome's cookie store, as far as MyUsage reads it. Tests replace it with a scripted store.
 protocol ChromeSessionStore: Sendable {
     /// Returns every `cr-session` row for the CodeRabbit host that has not passed its expiry, newest first.
     ///
@@ -115,7 +115,7 @@ protocol ChromeSessionStore: Sendable {
     func removeLeftoverCopies()
 }
 
-/// Why RabbitBar's own stored session could not be used.
+/// Why MyUsage's own stored session could not be used.
 enum VaultError: Error, Equatable {
     /// macOS would have to ask before releasing the item, which a background read never allows.
     case locked
@@ -124,7 +124,7 @@ enum VaultError: Error, Equatable {
     case failed(code: String)
 }
 
-/// The place RabbitBar keeps the imported session. The installed app uses the login keychain; every other run and
+/// The place MyUsage keeps the imported session. The installed app uses the login keychain; every other run and
 /// every test uses memory.
 protocol SessionVault: Sendable {
     func load() throws -> SessionCredential?
@@ -159,21 +159,43 @@ struct HTTPReply: Sendable {
     }
 }
 
-/// Sends one request to CodeRabbit. Tests replace it with scripted replies.
+/// Sends one request to a provider's host. Tests replace it with scripted replies.
 protocol HTTPTransport: Sendable {
     /// - Parameters:
-    ///   - request: One of the three requests built by ``CodeRabbitUsage``.
+    ///   - request: A request built by the provider, such as one of the three of ``CodeRabbitUsage``.
     ///   - timeout: The longest this request may take in total.
-    /// - Throws: Any error when no reply arrived in time; the session reports it as offline.
+    /// - Throws: Any error when no reply arrived in time; the provider reports it as offline.
     func send(_ request: URLRequest, timeout: TimeInterval) async throws -> HTTPReply
+    /// Sends one request and stops reading its body once it is longer than `maxBytes`.
+    ///
+    /// Muse's discovery downloads script files of unknown size, several at a time; the limit keeps one large
+    /// file from being held in memory whole.
+    ///
+    /// - Parameters:
+    ///   - maxBytes: The longest body to accept, or `nil` for no limit.
+    /// - Throws: ``TransportError/tooLarge`` when the body passes the limit; otherwise as ``send(_:timeout:)``.
+    func send(_ request: URLRequest, timeout: TimeInterval, maxBytes: Int?) async throws -> HTTPReply
+}
+
+extension HTTPTransport {
+    /// A transport that knows no limit sends the request as it is. The scripted transports of the tests use this.
+    func send(_ request: URLRequest, timeout: TimeInterval, maxBytes: Int?) async throws -> HTTPReply {
+        try await send(request, timeout: timeout)
+    }
+}
+
+/// What a transport refuses on its own account, as opposed to a failure of the network.
+enum TransportError: Error, Equatable {
+    /// The body was longer than the caller's limit; the rest was not read.
+    case tooLarge
 }
 
 // MARK: - The session
 
-/// Owns RabbitBar's CodeRabbit session: where it comes from, where it is kept, whose it may be and when it ends.
+/// Owns MyUsage's CodeRabbit session: where it comes from, where it is kept, whose it may be and when it ends.
 ///
 /// It exists so that every rule about the credential sits behind one call. `UsageModel` asks for a read and gets
-/// an outcome; it never sees a cookie. The actor imports `cr-session` from Chrome, keeps it in RabbitBar's Keychain
+/// an outcome; it never sees a cookie. The actor imports `cr-session` from Chrome, keeps it in MyUsage's Keychain
 /// item, applies the account rules and writes the owner binding, replaces the cookie when the server sends a new
 /// one, looks in Chrome again after a 401 and holds the wait after a 429.
 ///
@@ -187,7 +209,7 @@ actor CodeRabbitSession: UsageSession {
     static let ownerKey = "confirmed-chrome-personal-owner"
     /// Preference key of the enrollment mark (session rule 11).
     static let enrollmentKey = "chrome-sign-in-enrolled-v1"
-    /// The only organization whose usage RabbitBar shows, compared without case.
+    /// The only organization whose usage MyUsage shows, compared without case.
     static let organization = "laststance"
     /// The longest one request may take.
     static let requestLimit: TimeInterval = 20
@@ -222,7 +244,7 @@ actor CodeRabbitSession: UsageSession {
     /// Creates the session and performs the launch duties, which need no waiting.
     ///
     /// The duties are: remove temporary copies an interrupted import left behind, and apply the reset rule. Without
-    /// a bound owner RabbitBar keeps nothing, so the stored session and the enrollment mark are deleted and the app
+    /// a bound owner MyUsage keeps nothing, so the stored session and the enrollment mark are deleted and the app
     /// starts at first launch. The caller discards the saved reading when ``launchStatus`` has no owner.
     ///
     /// - Parameters:
@@ -232,7 +254,7 @@ actor CodeRabbitSession: UsageSession {
     ///   - transport: The connection to CodeRabbit.
     ///   - now: The clock; tests pin it.
     ///   - timeZoneID: The Mac's time zone identifier, sent with the usage query.
-    ///   - userAgent: RabbitBar's own `User-Agent`.
+    ///   - userAgent: MyUsage's own `User-Agent`.
     ///   - locale: Locale for the texts ``CodeRabbitUsage`` formats.
     init(defaults: UserDefaults, vault: SessionVault, chrome: ChromeSessionStore, transport: HTTPTransport,
          now: @escaping @Sendable () -> Date = { Date() },
@@ -252,7 +274,7 @@ actor CodeRabbitSession: UsageSession {
         var mark = defaults.bool(forKey: Self.enrollmentKey)
         var storedExpiry: Date?
         if storedOwner == nil {
-            // The reset rule: nothing RabbitBar kept can bind the previous account again.
+            // The reset rule: nothing MyUsage kept can bind the previous account again.
             try? vault.delete()
             defaults.removeObject(forKey: Self.enrollmentKey)
             mark = false
@@ -344,7 +366,7 @@ actor CodeRabbitSession: UsageSession {
         return await scan(interactive: interactive, waiting: trigger == .waiting, pass: &pass)
     }
 
-    /// Runs the three requests for the session RabbitBar has stored, or has just stored.
+    /// Runs the three requests for the session MyUsage has stored, or has just stored.
     private func usage(with stored: SessionCredential, pass: inout Pass) async -> Attempt {
         var credential = stored
         let identity = await identify(&credential, deadline: pass.deadline)
@@ -552,7 +574,7 @@ actor CodeRabbitSession: UsageSession {
 
     // MARK: Writes
 
-    /// Makes `credential` RabbitBar's stored session, if this read is still the current one.
+    /// Makes `credential` MyUsage's stored session, if this read is still the current one.
     ///
     /// - Returns: The outcome that ends the read when nothing was written, otherwise `nil`.
     private func store(_ credential: SessionCredential, pass: inout Pass) -> UsageOutcome? {
@@ -593,10 +615,10 @@ actor CodeRabbitSession: UsageSession {
 
     // MARK: Helpers
 
-    /// RabbitBar's own `User-Agent`: the app name and its version, nothing else.
+    /// MyUsage's own `User-Agent`: the app name and its version, nothing else.
     static var defaultUserAgent: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        return "RabbitBar/\(version ?? "dev")"
+        return "MyUsage/\(version ?? "dev")"
     }
 
     /// The name of the validation rule behind a decoding failure.
@@ -655,6 +677,11 @@ extension CodeRabbitSession {
     }
 
     /// The bundle identifier of the installed app, the only process that reads Chrome and the Keychain.
+    ///
+    /// It keeps the app's first name, RabbitBar, on purpose. macOS ties the Files & Folders switch, the Keychain
+    /// permissions and the login item to the identifier and the signature, and the preferences domain, the
+    /// Keychain service and the log subsystem are derived from it. Renaming it would make MyUsage a new app to
+    /// macOS and lose all of them.
     static let installedBundleIdentifier = "io.laststance.RabbitBar"
 
     /// Decides which stores a process gets.
@@ -703,8 +730,13 @@ private struct EmptyChromeStore: ChromeSessionStore {
     func removeLeftoverCopies() {}
 }
 
-/// RabbitBar's own Keychain item: a generic password in the login keychain, service `io.laststance.RabbitBar`,
+/// MyUsage's own Keychain item: a generic password in the login keychain, service `io.laststance.RabbitBar`,
 /// account `cr-session`, holding the session id and its expiry.
+///
+/// Only CodeRabbit uses it. The Claude Console and Muse keep their sign-ins through ``KeychainSecretStore``,
+/// which holds named items of opaque data. Two stores exist because this one is CodeRabbit's working path,
+/// checked against the live service, and the change that added the other providers had no live check for it,
+/// so it was left as it is. Moving CodeRabbit onto the shared store is a follow-up.
 ///
 /// Items in the login keychain are never synchronized, and `kSecAttrAccessible` has no effect there. What protects
 /// the item is its access control list, which names the app that created it by code signature. A build with
@@ -734,7 +766,7 @@ private struct KeychainSessionVault: SessionVault {
             guard let data = result as? Data,
                   let credential = try? JSONDecoder().decode(SessionCredential.self, from: data),
                   !credential.value.isEmpty else {
-                // An item RabbitBar cannot understand is of no use; the next import replaces it.
+                // An item MyUsage cannot understand is of no use; the next import replaces it.
                 try delete()
                 return nil
             }
@@ -756,7 +788,7 @@ private struct KeychainSessionVault: SessionVault {
         try delete()
         var attributes = item
         attributes[kSecValueData as String] = data
-        attributes[kSecAttrLabel as String] = "RabbitBar CodeRabbit session"
+        attributes[kSecAttrLabel as String] = "MyUsage CodeRabbit session"
         let status = SecItemAdd(attributes as CFDictionary, nil)
         guard status == errSecSuccess else { throw VaultError.failed(code: "keychain:add:\(status)") }
     }
@@ -769,9 +801,9 @@ private struct KeychainSessionVault: SessionVault {
     }
 }
 
-/// What listing Chrome's data folders says about RabbitBar's access to them.
+/// What listing Chrome's data folders says about MyUsage's access to them.
 ///
-/// The cookie library reports no profile for a Chrome that never ran, for a folder macOS keeps from RabbitBar and
+/// The cookie library reports no profile for a Chrome that never ran, for a folder macOS keeps from MyUsage and
 /// for a folder it could not list at all. ``ChromeCookieStore/sessions(interactive:now:)`` asks for this when the
 /// library found no profile, to tell the three apart.
 enum ChromeDataAccess: Equatable, Sendable {
@@ -784,7 +816,13 @@ enum ChromeDataAccess: Equatable, Sendable {
     case failed
 }
 
-/// Reads `cr-session` from Chrome's cookie store through SweetCookieKit. The only code that imports the library.
+/// Reads `cr-session` from Chrome's cookie store through SweetCookieKit, for CodeRabbit.
+///
+/// ``ChromeSiteCookieStore`` reads the other providers' cookies and reuses this type's profile discovery, its
+/// blocked-folder check and its key request. The two readers are the only code that imports the library.
+/// Two readers exist because this one is CodeRabbit's working path, checked against the live service: it was
+/// left as it is when the other providers were added, which had no live check for it. Folding the two into
+/// one is a follow-up.
 ///
 /// The library's error text and its optional logger carry profile paths with the user name, so neither is used:
 /// failures are reduced to ``ChromeStoreError`` (session rule 8).
@@ -800,7 +838,7 @@ struct ChromeCookieStore: ChromeSessionStore {
     /// Finds Chrome's profiles that have a cookie database. The default asks the cookie library; tests pass their
     /// own.
     var discover: @Sendable () -> [BrowserCookieStore] = { BrowserCookieClient().stores(for: .chrome) }
-    /// Says whether RabbitBar can list Chrome's data folders. ``sessions(interactive:now:)`` asks only when
+    /// Says whether MyUsage can list Chrome's data folders. ``sessions(interactive:now:)`` asks only when
     /// ``discover`` found no profile. Tests pass their own.
     var access: @Sendable () -> ChromeDataAccess = { ChromeCookieStore.chromeDataAccess() }
     /// Asks macOS for the Chrome Safe Storage key with its prompt allowed. Tests pass their own, so that no test
@@ -957,7 +995,7 @@ struct ChromeCookieStore: ChromeSessionStore {
 
     /// Asks macOS for the Chrome Safe Storage key with its prompt allowed, and discards the value at once.
     ///
-    /// Requesting the key is what makes macOS record Always Allow for RabbitBar. A missing item means Chrome never
+    /// Requesting the key is what makes macOS record Always Allow for MyUsage. A missing item means Chrome never
     /// ran on this Mac, which the read of the store then reports as nothing found.
     private static func requestSafeStorageKey() throws {
         let query: [String: Any] = [
@@ -974,17 +1012,33 @@ struct ChromeCookieStore: ChromeSessionStore {
     }
 }
 
-/// The connection to CodeRabbit: one ephemeral `URLSession` that stores nothing and follows no redirect.
+/// The connection to one provider: one ephemeral `URLSession` that stores nothing and follows no redirect.
 ///
 /// A default session would write response bodies to its disk cache and cookies to the shared cookie store, and
-/// would follow redirects with the request's headers. This one has no cookie storage and no cache, so the session
+/// would follow redirects with the request's headers. This one has no cookie storage and no cache, so a session
 /// id in the clear exists only in memory and in the Keychain (session rule 9).
+///
+/// Each provider owns one transport with its own allow-list, so a request to any other host, or with a method the
+/// provider never uses, is refused before it leaves the app.
 struct URLSessionTransport: HTTPTransport {
-    private let session: URLSession
+    /// One host a transport may reach, with the HTTP methods allowed there.
+    struct Rule: Equatable, Sendable {
+        let host: String
+        let methods: Set<String>
+    }
 
-    /// - Parameter protocolClasses: URL protocols placed ahead of the system's. The app passes none; the tests
-    ///   pass one that answers every request itself, so no test ever reaches the network.
-    init(protocolClasses: [AnyClass]? = nil) {
+    /// What CodeRabbit's transport may do: read-only requests to its web app (session rule 7).
+    static let codeRabbitRules = [Rule(host: CodeRabbitUsage.host, methods: ["GET"])]
+
+    private let session: URLSession
+    private let rules: [Rule]
+
+    /// - Parameters:
+    ///   - protocolClasses: URL protocols placed ahead of the system's. The app passes none; the tests pass one
+    ///     that answers every request itself, so no test ever reaches the network.
+    ///   - rules: The hosts and methods this transport may use. The default is CodeRabbit's.
+    init(protocolClasses: [AnyClass]? = nil, allowing rules: [Rule] = URLSessionTransport.codeRabbitRules) {
+        self.rules = rules
         let configuration = URLSessionConfiguration.ephemeral
         if let protocolClasses { configuration.protocolClasses = protocolClasses }
         configuration.httpCookieStorage = nil
@@ -999,9 +1053,16 @@ struct URLSessionTransport: HTTPTransport {
     }
 
     func send(_ request: URLRequest, timeout: TimeInterval) async throws -> HTTPReply {
-        // Session rule 7: only GET requests to the CodeRabbit host over HTTPS ever leave RabbitBar.
-        guard let url = request.url, url.scheme == "https", url.host == CodeRabbitUsage.host,
-              request.httpMethod == "GET" else { throw URLError(.badURL) }
+        try await send(request, timeout: timeout, maxBytes: nil)
+    }
+
+    func send(_ request: URLRequest, timeout: TimeInterval, maxBytes: Int?) async throws -> HTTPReply {
+        // Session rule 7: only HTTPS requests to a listed host, with a method listed for it, ever leave the app.
+        let method = request.httpMethod ?? "GET"
+        guard let url = request.url, url.scheme == "https", let host = url.host,
+              rules.contains(where: { $0.host == host && $0.methods.contains(method) }) else {
+            throw URLError(.badURL)
+        }
         var request = request
         request.timeoutInterval = timeout
         request.httpShouldHandleCookies = false
@@ -1010,8 +1071,22 @@ struct URLSessionTransport: HTTPTransport {
         // URLSession's own timeout counts idle time only, so a second task ends a response that trickles in.
         return try await withThrowingTaskGroup(of: HTTPReply.self) { group in
             group.addTask { [session] in
-                let (body, response) = try await session.data(for: outgoing)
+                guard let maxBytes else {
+                    let (body, response) = try await session.data(for: outgoing)
+                    guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                    return Self.reply(from: http, body: body)
+                }
+                // With a limit the body is read as it arrives, so an oversized one is never held whole.
+                let (bytes, response) = try await session.bytes(for: outgoing)
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                var body = Data()
+                for try await byte in bytes {
+                    body.append(byte)
+                    if body.count > maxBytes {
+                        bytes.task.cancel()
+                        throw TransportError.tooLarge
+                    }
+                }
                 return Self.reply(from: http, body: body)
             }
             group.addTask {

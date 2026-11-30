@@ -1,5 +1,5 @@
 import XCTest
-@testable import RabbitBar
+@testable import MyUsage
 
 // MARK: - Procedure names
 
@@ -294,7 +294,7 @@ final class CodeRabbitSessionTests: XCTestCase {
     private func makeSession(defaults: UserDefaults, vault: SessionVault, chrome: ChromeSessionStore,
                              transport: HTTPTransport, clock: TestClock) -> CodeRabbitSession {
         CodeRabbitSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport,
-                          now: { clock.now }, timeZoneID: { "Asia/Tokyo" }, userAgent: "RabbitBar/test",
+                          now: { clock.now }, timeZoneID: { "Asia/Tokyo" }, userAgent: "MyUsage/test",
                           locale: Locale(identifier: "en_US"))
     }
 
@@ -1369,7 +1369,7 @@ final class CodeRabbitSessionTests: XCTestCase {
     func testOnlyLeftoverCopyFoldersOlderThanAMinuteAreRemoved() throws {
         // Arrange
         let manager = FileManager.default
-        let directory = manager.temporaryDirectory.appendingPathComponent("RabbitBarTests-" + UUID().uuidString)
+        let directory = manager.temporaryDirectory.appendingPathComponent("MyUsageTests-" + UUID().uuidString)
         try manager.createDirectory(at: directory, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let now = Date()

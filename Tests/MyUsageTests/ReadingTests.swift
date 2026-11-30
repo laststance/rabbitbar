@@ -1,5 +1,5 @@
 import XCTest
-@testable import RabbitBar
+@testable import MyUsage
 
 final class ReadingTests: XCTestCase {
     // MARK: Refill forms

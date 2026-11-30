@@ -33,7 +33,7 @@ struct UsageCache {
         var grantKey: String { cacheKey + "-offline-grant-v1" }
         var bootKey: String { cacheKey + "-boot-session-v1" }
 
-        /// The record RabbitBar reads and writes. 1.1.1 wrote it for its Google Chrome source.
+        /// The record MyUsage reads and writes. 1.1.1 wrote it for its Google Chrome source.
         static let current = Names(stem: "chrome", cacheKey: "verified-chrome-personal-usage-v1")
         /// The record of 1.1.1's App Window source, which this version only removes.
         static let appWindow = Names(stem: "app", cacheKey: "verified-personal-usage-v1")

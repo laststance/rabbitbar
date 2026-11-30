@@ -1,26 +1,28 @@
 import AppKit
 import SwiftUI
 
-/// Owns the rabbit status item and the real popover lifecycle used to measure a visit.
+/// Owns the status item and the real popover lifecycle used to measure a visit.
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var item: NSStatusItem!
     private let popover = NSPopover()
     private lazy var model = AppDelegate.makeModel()
+    private lazy var hub = AppDelegate.makeHub()
     private var terminationSignal: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         guard let button = item.button else { return }
-        let rabbit = NSImage(systemSymbolName: "hare.fill", accessibilityDescription: nil)
-        rabbit?.isTemplate = true
-        button.image = rabbit
-        if rabbit == nil { button.title = "🐇" }
-        button.toolTip = "CodeRabbit usage"
-        button.setAccessibilityLabel("CodeRabbit usage")
+        // A gauge, because the app shows several allowances, not CodeRabbit alone.
+        let gauge = NSImage(systemSymbolName: "gauge.with.needle", accessibilityDescription: nil)
+        gauge?.isTemplate = true
+        button.image = gauge
+        if gauge == nil { button.title = "%" }
+        button.toolTip = "MyUsage"
+        button.setAccessibilityLabel("MyUsage")
         button.action = #selector(togglePopover)
         button.target = self
-        let content = NSHostingController(rootView: PopoverView(model: model))
+        let content = NSHostingController(rootView: PopoverView(model: model, hub: hub))
         content.sizingOptions = [.preferredContentSize]
         popover.contentViewController = content
         popover.behavior = .transient
@@ -29,8 +31,10 @@ import SwiftUI
         // The macOS Keychain prompt takes focus and closes the transient popover. The model asks for it back
         // when the read that Use Chrome Sign-In started has finished.
         model.onShowRequested = { [weak self] in self?.showPopover() }
+        hub.onShowRequested = { [weak self] in self?.showPopover() }
         quitOnTerminationSignal()
         model.activate()
+        hub.activate()
 
         // Only an explicit interactive launch brings the popover forward. Login launches remain quiet.
         if ProcessInfo.processInfo.arguments.contains("--show") { showPopover() }
@@ -59,7 +63,7 @@ import SwiftUI
                               cacheFailureDirectory: support.appending(path: "\(identifier)/FailedCacheWrites"),
                               legacyFiles: legacy)
         case .development:
-            let message = "DEV_STORES: this is not the installed RabbitBar.app, so Chrome's cookie store and the "
+            let message = "DEV_STORES: this is not the installed MyUsage.app, so Chrome's cookie store and the "
                 + "Keychain are not read. The session is kept in memory and preferences are separate.\n"
             FileHandle.standardError.write(Data(message.utf8))
             // A separate instance, never `.standard`, also keeps the cache's grant apart from the installed app's.
@@ -67,6 +71,28 @@ import SwiftUI
             return UsageModel(session: CodeRabbitSession.make(.development, defaults: defaults), defaults: defaults,
                               cacheFailureDirectory: support.appending(path: "\(identifier).dev/FailedCacheWrites"))
         }
+    }
+
+    /// Builds the further providers for the stores this process may use.
+    ///
+    /// The same rule as for CodeRabbit decides: only the installed bundle gets Chrome's cookie store and the
+    /// login keychain. Any other run gets a store that holds no sign-in and keeps secrets in memory.
+    private static func makeHub() -> ProviderHub {
+        let identifier = CodeRabbitSession.installedBundleIdentifier
+        let installed = CodeRabbitSession.stores(forBundleIdentifier: Bundle.main.bundleIdentifier) == .installed
+        // A separate preferences suite keeps a development run's accounts apart from the installed app's.
+        let defaults = installed ? UserDefaults.standard : (UserDefaults(suiteName: "\(identifier).dev") ?? UserDefaults())
+        let secrets: SecretStore = installed ? KeychainSecretStore() : MemorySecretStore()
+        let cookies: SiteCookieStore = installed ? ChromeSiteCookieStore() : EmptySiteCookieStore()
+        let console = ProviderModel(
+            source: ClaudeConsoleAccounts(defaults: defaults, secrets: secrets, cookies: cookies,
+                                          transport: URLSessionTransport(allowing: ClaudeConsole.rules)),
+            text: ClaudeConsole.text)
+        let muse = ProviderModel(
+            source: MuseSession(defaults: defaults, secrets: secrets, cookies: cookies,
+                                transport: URLSessionTransport(allowing: MuseUsage.rules)),
+            text: MuseUsage.text)
+        return ProviderHub(models: [console, muse])
     }
 
     /// Quits the normal way on SIGTERM, which the installer sends before it replaces the app.
@@ -94,7 +120,10 @@ import SwiftUI
 
     private func showPopover() {
         guard let button = item?.button, !popover.isShown else { return }
+        // The sections scroll once the popover would not fit on the screen it opens on.
+        hub.visibleHeight = (button.window?.screen ?? NSScreen.main)?.visibleFrame.height
         model.willOpen()
+        hub.willOpen()
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
@@ -111,7 +140,7 @@ import SwiftUI
     func popoverDidClose(_ notification: Notification) { model.didClose() }
 }
 
-@main enum RabbitBarApp {
+@main enum MyUsageApp {
     @MainActor static func main() {
         let application = NSApplication.shared
         let delegate = AppDelegate()

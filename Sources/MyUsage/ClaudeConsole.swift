@@ -1,0 +1,687 @@
+import Foundation
+
+/// Builds the Claude Console requests MyUsage sends and turns their responses into a card.
+///
+/// It exists so that the wire format (paths, field names, the page's balance arithmetic) stays in one file. It
+/// holds no state: ``ClaudeConsoleAccounts`` calls the request builders, sends the requests itself and passes
+/// each body to the matching decoder. Every decoder either returns a validated value or throws
+/// ``FormatError`` naming the broken rule.
+///
+/// The endpoints are the ones the Console's own billing page calls. They are not documented and can change;
+/// the field names follow the Console's public script bundle and CodexBar's open-source provider.
+enum ClaudeConsole {
+    /// Host of the Claude Console.
+    static let host = "platform.claude.com"
+    /// Name of the cookie that carries the Console sign-in, the only cookie MyUsage sends there.
+    static let sessionCookieName = "sessionKey"
+    /// The billing page, where the same numbers are shown and where the owner signs in.
+    static let billingURL = URL(string: "https://platform.claude.com/settings/billing")!
+    /// What the Console's transport may do: read-only requests to the Console.
+    static let rules = [URLSessionTransport.Rule(host: host, methods: ["GET"])]
+    /// How many grant rows a card shows before the rest is summed up as "More grants".
+    static let grantRows = 6
+
+    /// The words of the Claude Console section.
+    static let text = ProviderText(
+        name: "Claude Console", logName: "claude_console", subtitle: "API credit", button: "Add Account",
+        invitation: "MyUsage can show the API credit of your Claude Console organizations. It reads your Console sign-in from Google Chrome when you press Add Account.",
+        addHint: "To add another account, sign in to it in Chrome, then press Add Account.",
+        signInTitle: "Sign In to Claude Console", signInURL: billingURL,
+        removeTitle: { "Remove \($0.title)" })
+
+    // MARK: Results
+
+    /// One organization whose credits may be read: the list's entries that have the `api` capability.
+    struct Organization: Equatable, Sendable {
+        /// The organization's `uuid`, which the credits path takes.
+        let id: String
+        let name: String?
+    }
+
+    /// One grant of credit that has not ended.
+    struct Grant: Equatable, Sendable {
+        let name: String
+        /// Granted and remaining amounts in minor units; `remaining` lies between 0 and `granted`.
+        let granted: Int
+        let remaining: Int
+        /// When the grant ends; `nil` when the response names no end that parses.
+        let ends: Date?
+        /// Whether the grant was given (for example with a subscription) and not bought.
+        let promotional: Bool
+    }
+
+    /// A validated reading of `prepaid/credits`.
+    struct Credits: Equatable, Sendable {
+        /// The response's `amount` in minor units; it can be negative.
+        let amount: Int
+        /// The ISO 4217 code, upper-cased.
+        let currency: String
+        /// How many decimal places the minor unit has.
+        let exponent: Int
+        /// Promotional and purchased grants that have not ended, in the response's order.
+        let grants: [Grant]
+    }
+
+    /// The single failure every decoder throws when a response does not match what MyUsage expects.
+    ///
+    /// It carries the rule only, never text from the response.
+    struct FormatError: Error, Equatable {
+        let rule: ProviderRule
+    }
+
+    // MARK: Requests
+
+    /// Builds the request for the list of organizations, the first request of a press.
+    ///
+    /// - Parameters:
+    ///   - cookie: The `Cookie` header value, `sessionKey=…`.
+    ///   - userAgent: MyUsage's own `User-Agent`.
+    static func organizationsRequest(cookie: String, userAgent: String) -> URLRequest {
+        request(path: "/api/organizations", cookie: cookie, userAgent: userAgent)
+    }
+
+    /// Builds the request for one organization's balance and grants.
+    ///
+    /// - Parameter organization: The organization's `uuid`, already checked by ``organizations(from:)``.
+    static func creditsRequest(organization: String, cookie: String, userAgent: String) -> URLRequest {
+        request(path: "/api/organizations/\(organization)/prepaid/credits", cookie: cookie, userAgent: userAgent)
+    }
+
+    /// Builds the request whose answer names the signed-in account. Its only use is the account's label.
+    static func bootstrapRequest(cookie: String, userAgent: String) -> URLRequest {
+        request(path: "/api/bootstrap", cookie: cookie, userAgent: userAgent)
+    }
+
+    private static func request(path: String, cookie: String, userAgent: String) -> URLRequest {
+        var request = URLRequest(url: URL(string: "https://\(host)\(path)")!)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        return request
+    }
+
+    // MARK: Decoders
+
+    /// Reads the organization list and keeps the organizations that have the `api` capability.
+    ///
+    /// Chat organizations of claude.ai share the list; only API organizations own Console billing.
+    ///
+    /// - Throws: ``FormatError`` with `console_organizations` when the body is not an array of objects, or
+    ///   `console_organization_id` when an API organization's `uuid` is missing or has an unexpected form.
+    static func organizations(from body: Data) throws -> [Organization] {
+        guard let list = try? JSONSerialization.jsonObject(with: body) as? [Any] else {
+            throw FormatError(rule: .consoleOrganizations)
+        }
+        var result: [Organization] = []
+        for entry in list {
+            guard let organization = entry as? [String: Any] else { throw FormatError(rule: .consoleOrganizations) }
+            let capabilities = organization["capabilities"] as? [Any] ?? []
+            guard capabilities.contains(where: { $0 as? String == "api" }) else { continue }
+            // The id goes into a path, so only a plain identifier is accepted.
+            guard let id = organization["uuid"] as? String,
+                  id.range(of: #"^[A-Za-z0-9-]{1,64}$"#, options: .regularExpression) != nil else {
+                throw FormatError(rule: .consoleOrganizationID)
+            }
+            result.append(Organization(id: id, name: text(organization["name"])))
+        }
+        return result
+    }
+
+    /// Reads one organization's balance and its grants that have not ended.
+    ///
+    /// - Parameters:
+    ///   - body: The body of the `prepaid/credits` response.
+    ///   - now: The moment a grant's end is judged against.
+    /// - Throws: ``FormatError`` naming the rule a field broke.
+    static func credits(from body: Data, now: Date) throws -> Credits {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+            throw FormatError(rule: .consoleCredits)
+        }
+        guard let amount = integer(object["amount"]) else { throw FormatError(rule: .consoleAmount) }
+        let currency = (text(object["currency"]) ?? "USD").uppercased()
+        guard currency.range(of: #"^[A-Z]{3}$"#, options: .regularExpression) != nil else {
+            throw FormatError(rule: .consoleCurrency)
+        }
+        var exponent = 2
+        if let balance = object["balance"], !(balance is NSNull) {
+            guard let balance = balance as? [String: Any] else { throw FormatError(rule: .consoleExponent) }
+            if let credits = balance["credits"], !(credits is NSNull) {
+                guard let credits = credits as? [String: Any] else { throw FormatError(rule: .consoleExponent) }
+                if let reported = credits["exponent"], !(reported is NSNull) {
+                    guard let value = integer(reported), (0...4).contains(value) else {
+                        throw FormatError(rule: .consoleExponent)
+                    }
+                    exponent = value
+                }
+            }
+        }
+        var grants: [Grant] = []
+        for (field, promotional) in [("promo_tranches", true), ("tranches", false)] {
+            guard let value = object[field], !(value is NSNull) else { continue }
+            guard let list = value as? [Any] else { throw FormatError(rule: .consoleTranches) }
+            for entry in list {
+                guard let tranche = entry as? [String: Any] else { throw FormatError(rule: .consoleTranches) }
+                guard let granted = integer(tranche["granted_amount_minor_units"]),
+                      let remaining = integer(tranche["remaining_amount_minor_units"]) else {
+                    throw FormatError(rule: .consoleGrantAmount)
+                }
+                // A grant in another currency cannot be added to this balance.
+                if let own = text(tranche["currency"]), own.uppercased() != currency { continue }
+                // The page shows `shown_expires_at` when there is one; an unparseable end is an unknown end.
+                let ends = [tranche["shown_expires_at"], tranche["expires_at"]]
+                    .compactMap { text($0) }.compactMap { Quota.timestamp($0) }.first
+                if granted <= 0 { continue }
+                if let ends, ends <= now { continue }
+                grants.append(Grant(name: text(tranche["name"]) ?? (promotional ? "API credit" : "Purchased credit"),
+                                    granted: granted, remaining: min(max(0, remaining), granted), ends: ends,
+                                    promotional: promotional))
+            }
+        }
+        return Credits(amount: amount, currency: currency, exponent: exponent, grants: grants)
+    }
+
+    /// Reads the signed-in account's e-mail from the bootstrap response.
+    ///
+    /// - Returns: The address, or `nil` when the answer names no account (it answers 200 with `"account": null`
+    ///   for a sign-in it does not accept) or has another shape. A missing label is never an error.
+    static func email(fromBootstrap body: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let account = object["account"] as? [String: Any],
+              let email = text(account["email_address"]), email.contains("@"), email.count <= 254 else { return nil }
+        return email
+    }
+
+    // MARK: Card
+
+    /// The balance as the Console's own billing page shows it, in minor units.
+    ///
+    /// `amount` can include promotional credit. The page takes that part out: with promotional credit `c` and
+    /// purchased credit `d` left over `n` grants, an amount within `n` of `d + c` shows `min(d, amount)`, and a
+    /// larger one shows `amount − c`, never below zero. Without promotional credit, or with an amount that is
+    /// not positive, the amount is shown as it is. A negative figure is what the page calls the unpaid balance.
+    static func balanceFigure(_ credits: Credits) -> Int {
+        let amount = credits.amount
+        let promotional = credits.grants.filter(\.promotional).reduce(0) { $0 + $1.remaining }
+        guard amount > 0, promotional > 0 else { return amount }
+        let purchased = credits.grants.filter { !$0.promotional }.reduce(0) { $0 + $1.remaining }
+        if amount - purchased - promotional <= credits.grants.count { return min(purchased, amount) }
+        return max(0, amount - promotional)
+    }
+
+    /// Builds one organization's card: its grants with what is left and their countdowns, then the balance.
+    ///
+    /// Grants with credit left come first, promotional ones before purchased ones and each group soonest end
+    /// first; used-up promotional grants follow. At most ``grantRows`` grant rows are shown.
+    ///
+    /// - Parameters:
+    ///   - id: The organization's uuid.
+    ///   - title: The account label.
+    ///   - credits: The validated reading.
+    ///   - now: When the reading was taken.
+    static func card(id: String, title: String, credits: Credits, now: Date) -> QuotaCard {
+        func soonestFirst(_ lhs: Grant, _ rhs: Grant) -> Bool {
+            (lhs.ends ?? .distantFuture) < (rhs.ends ?? .distantFuture)
+        }
+        let spendablePromotional = credits.grants.filter { $0.promotional && $0.remaining > 0 }.sorted(by: soonestFirst)
+        let spendablePurchased = credits.grants.filter { !$0.promotional && $0.remaining > 0 }.sorted(by: soonestFirst)
+        let usedUp = credits.grants.filter { $0.promotional && $0.remaining == 0 }.sorted(by: soonestFirst)
+        let ordered = spendablePromotional + spendablePurchased + usedUp
+        func money(_ minor: Int) -> String {
+            Quota.money(minor: minor, exponent: credits.exponent, currency: credits.currency)
+        }
+        var lines: [QuotaLine] = ordered.prefix(grantRows).map { grant in
+            .meter(label: grant.name, usedPercent: Double(grant.granted - grant.remaining) / Double(grant.granted) * 100,
+                   value: "\(money(grant.remaining)) left", ends: grant.ends, kind: .credit)
+        }
+        if ordered.count > grantRows {
+            lines.append(.amount(label: "More grants", value: "+\(ordered.count - grantRows)"))
+        }
+        let figure = balanceFigure(credits)
+        lines.append(figure < 0 ? .amount(label: "Unpaid balance", value: money(-figure))
+                                : .amount(label: "Balance", value: money(figure)))
+        return QuotaCard(id: id, title: title, badge: plan(of: ordered.first(where: \.promotional)), lines: lines,
+                         retrieved: now)
+    }
+
+    /// The plan a subscription grant names in brackets, such as `Ultra` in `API credit (Ultra)`.
+    private static func plan(of grant: Grant?) -> String? {
+        guard let name = grant?.name, name.hasSuffix(")"), let open = name.lastIndex(of: "(") else { return nil }
+        let plan = name[name.index(after: open)..<name.index(before: name.endIndex)]
+        return plan.isEmpty ? nil : String(plan)
+    }
+
+    // MARK: Helpers
+
+    /// A JSON number that is a whole number, as an `Int`. Booleans, fractions and text are not.
+    static func integer(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let double = number.doubleValue
+        guard double.isFinite, double == double.rounded(), abs(double) < 9e15 else { return nil }
+        return Int(double)
+    }
+
+    /// A JSON string with something in it, trimmed.
+    static func text(_ value: Any?) -> String? {
+        guard let string = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !string.isEmpty else {
+            return nil
+        }
+        return string
+    }
+
+    /// Whether the body of a 403 is the Console's own refusal: a JSON object, which it sends for a sign-in it
+    /// no longer accepts and for billing a sign-in may not read.
+    ///
+    /// A 403 with any other body, such as a block page of the network in front of the Console, says nothing
+    /// about the sign-in. ``ClaudeConsoleAccounts`` then reports the status and keeps the sign-in.
+    static func isRefusal(_ body: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: body)) is [String: Any]
+    }
+}
+
+// MARK: - Accounts
+
+/// Owns the Claude Console accounts: which there are, the sign-in of each, and their last cards.
+///
+/// It exists so that every rule about these sign-ins sits behind ``QuotaSource``. A press of Add Account is
+/// the only moment it looks in Chrome; it then keeps one sign-in per organization in the Keychain and reads
+/// with those. One account's failure never changes another account's card.
+///
+/// The list of accounts with their cards lives in preferences and holds nothing of a sign-in.
+actor ClaudeConsoleAccounts: QuotaSource {
+    /// Preference key of the account list.
+    static let listKey = "claude-console-accounts-v1"
+    /// The longest one request of a refresh may take.
+    static let requestLimit: TimeInterval = 20
+    /// The longest one request of a press may take, so that two slow sign-ins do not use up the press.
+    static let pressRequestLimit: TimeInterval = 10
+    /// The longest the requests of one press may take together.
+    static let pressLimit: TimeInterval = 45
+
+    /// One account as preferences keep it. It has no field for a sign-in, on purpose.
+    struct StoredAccount: Codable, Equatable {
+        /// The organization's uuid.
+        let id: String
+        var name: String?
+        var email: String?
+        var card: QuotaCard?
+        var problem: QuotaProblem?
+    }
+
+    private let defaults: UserDefaults
+    private let secrets: SecretStore
+    private let cookies: SiteCookieStore
+    private let transport: HTTPTransport
+    private let userAgent: String
+    private let clock: @Sendable () -> Date
+    /// End of a 429 wait, by account. Reads the owner did not ask for skip the account until then.
+    private var retryAfter: [String: Date] = [:]
+
+    /// - Parameters:
+    ///   - defaults: Preferences holding the account list.
+    ///   - secrets: Where the sign-ins are kept.
+    ///   - cookies: Chrome's cookie store, read only inside a press.
+    ///   - transport: The connection to the Console.
+    ///   - userAgent: MyUsage's own `User-Agent`.
+    ///   - clock: The current time, for the limit of a press and for waits; tests pin it.
+    init(defaults: UserDefaults, secrets: SecretStore, cookies: SiteCookieStore, transport: HTTPTransport,
+         userAgent: String = CodeRabbitSession.defaultUserAgent, clock: @escaping @Sendable () -> Date = { Date() }) {
+        self.defaults = defaults
+        self.secrets = secrets
+        self.cookies = cookies
+        self.transport = transport
+        self.userAgent = userAgent
+        self.clock = clock
+    }
+
+    /// The Keychain item of one account.
+    static func secretName(_ id: String) -> String { "claude-console:\(id)" }
+
+    // MARK: QuotaSource
+
+    func snapshot() async -> ProviderSnapshot { current() }
+
+    func connect(now: Date) async -> ProviderOutcome {
+        let sessions: [SiteCookieSession]
+        do {
+            sessions = try cookies.sessions(host: ClaudeConsole.host, required: ClaudeConsole.sessionCookieName,
+                                            only: [ClaudeConsole.sessionCookieName], interactive: true, now: now)
+        } catch ChromeStoreError.permissionNeeded {
+            return ended(.permissionNeeded)
+        } catch ChromeStoreError.dataBlocked {
+            return ended(.chromeDataBlocked)
+        } catch {
+            return ended(.unexpected(code: storeErrorCode(error)))
+        }
+        guard !sessions.isEmpty else { return ended(.noSignIn) }
+
+        // The limit covers the requests only: the time the owner spent at the macOS prompt is over by now.
+        let deadline = clock().addingTimeInterval(Self.pressLimit)
+        var added = 0, renewed = 0, overLimit = 0, unchecked = 0, worked = 0
+        // Whether the Console rejected a sign-in only when its credits were asked for.
+        var rejectedLate = false
+        var firstProblem: QuotaProblem?
+        var settled: Set<String> = []
+        var events: [ProviderEvent] = []
+
+        for session in sessions {
+            guard clock() < deadline else { unchecked += 1; continue }
+            // A sign-in that has expired, or that the Console rejects, is passed over.
+            guard let cookie = session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) else {
+                continue
+            }
+            let organizations: [ClaudeConsole.Organization]
+            switch await get(ClaudeConsole.organizationsRequest(cookie: cookie, userAgent: userAgent),
+                             limit: Self.pressRequestLimit) {
+            case .rejected, .forbidden:
+                continue
+            case .problem(let problem):
+                unchecked += 1
+                firstProblem = firstProblem ?? problem
+                continue
+            case .body(let body):
+                do { organizations = try ClaudeConsole.organizations(from: body) }
+                catch {
+                    unchecked += 1
+                    firstProblem = firstProblem ?? .formatChanged(rule: Self.rule(of: error))
+                    continue
+                }
+            }
+            worked += 1
+            var email: String?
+            var askedForEmail = false
+            var sessionUnchecked = false
+            // An organization that one sign-in could read is settled: a later sign-in does not touch it.
+            for organization in organizations where !settled.contains(organization.id) {
+                guard clock() < deadline else { sessionUnchecked = true; break }
+                let reading: ClaudeConsole.Credits
+                switch await get(ClaudeConsole.creditsRequest(organization: organization.id, cookie: cookie,
+                                                              userAgent: userAgent), limit: Self.pressRequestLimit) {
+                case .forbidden:
+                    // This sign-in may not read the organization's billing. It is not used, and an account
+                    // whose own stored sign-in still works stays as it is.
+                    continue
+                case .rejected:
+                    // The Console listed the organizations and then rejected the same sign-in: it has ended.
+                    // That is not a sign-in that could not be checked, and not a network problem.
+                    rejectedLate = true
+                    continue
+                case .problem(let problem):
+                    sessionUnchecked = true
+                    firstProblem = firstProblem ?? problem
+                    continue
+                case .body(let body):
+                    do { reading = try ClaudeConsole.credits(from: body, now: clock()) }
+                    catch {
+                        sessionUnchecked = true
+                        firstProblem = firstProblem ?? .formatChanged(rule: Self.rule(of: error))
+                        continue
+                    }
+                }
+                settled.insert(organization.id)
+                // The label is asked for once per sign-in, and only when it turned out to be of use.
+                if !askedForEmail {
+                    askedForEmail = true
+                    email = await label(cookie: cookie, limit: Self.pressRequestLimit)
+                }
+                let known = list().first { $0.id == organization.id }
+                let existing = known != nil
+                if !existing, list().count >= ProviderLimits.accounts {
+                    overLimit += 1
+                    continue
+                }
+                // The record is written first and the sign-in second: a record without a sign-in can be seen and
+                // removed, a sign-in without a record could not. An account keeps the address it is known by
+                // when the label could not be asked for this time.
+                let title = email ?? known?.email ?? organization.name ?? ClaudeConsole.text.name
+                let card = ClaudeConsole.card(id: organization.id, title: title, credits: reading, now: clock())
+                update { accounts in
+                    if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
+                        accounts[index].name = organization.name
+                        accounts[index].email = email ?? accounts[index].email
+                        accounts[index].card = card
+                        accounts[index].problem = nil
+                    } else {
+                        accounts.append(StoredAccount(id: organization.id, name: organization.name, email: email,
+                                                      card: card, problem: nil))
+                    }
+                }
+                do {
+                    try secrets.save(try JSONEncoder().encode(session), account: Self.secretName(organization.id),
+                                     label: "MyUsage Claude Console session")
+                } catch {
+                    // Without its sign-in a new account is of no use; an existing one shows that it ended.
+                    update { accounts in
+                        if existing {
+                            if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
+                                accounts[index].problem = .signInEnded
+                            }
+                        } else {
+                            accounts.removeAll { $0.id == organization.id }
+                        }
+                    }
+                    return ended(.unexpected(code: storeErrorCode(error)))
+                }
+                retryAfter[organization.id] = nil
+                if existing { renewed += 1 } else { added += 1 }
+                if let position = list().firstIndex(where: { $0.id == organization.id }) {
+                    events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
+                }
+            }
+            if sessionUnchecked { unchecked += 1 }
+        }
+
+        // The press ends in exactly one result: the first of this list that applies.
+        let result: ConnectResult
+        if added > 0 {
+            result = .added(count: added, overLimit: overLimit, unchecked: unchecked)
+        } else if overLimit > 0 {
+            result = .overLimit(count: overLimit)
+        } else if renewed > 0 {
+            result = .renewed(count: renewed, unchecked: unchecked)
+        } else if let firstProblem {
+            result = .problem(firstProblem)
+        } else if unchecked > 0 {
+            result = .problem(.offline)
+        } else if rejectedLate {
+            result = .signInEnded
+        } else if worked > 0 {
+            result = .noReadableOrganization
+        } else {
+            // Chrome held sign-ins, and every one was rejected.
+            result = .signInEnded
+        }
+        if events.isEmpty {
+            events = [result.event]
+        } else if let firstProblem {
+            // A press that settled accounts still says why another sign-in could not be checked.
+            events.append(ProviderEvent(account: nil, code: firstProblem.logCode, detail: firstProblem.logDetail))
+        }
+        return ProviderOutcome(snapshot: current(), events: events, result: result)
+    }
+
+    func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome {
+        var events: [ProviderEvent] = []
+        for account in list() {
+            // A 429 holds back every read the owner did not ask for.
+            if let until = retryAfter[account.id], clock() < until, trigger != .refresh {
+                if let position = list().firstIndex(where: { $0.id == account.id }) {
+                    events.append(ProviderEvent(account: position + 1, code: .unavailable, detail: "status=429"))
+                }
+                continue
+            }
+            let outcome = await read(account)
+            // The account may have been removed while its request was on the way; then its result is dropped.
+            guard let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
+            update { accounts in
+                guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+                switch outcome {
+                case .card(let card, let email):
+                    accounts[index].card = card
+                    accounts[index].email = email ?? accounts[index].email
+                    accounts[index].problem = nil
+                case .problem(let problem):
+                    accounts[index].problem = problem
+                }
+            }
+            switch outcome {
+            case .card:
+                events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
+            case .problem(let problem):
+                events.append(ProviderEvent(account: position + 1, code: problem.logCode, detail: problem.logDetail))
+            }
+        }
+        return ProviderOutcome(snapshot: current(), events: events)
+    }
+
+    func remove(_ id: String) async -> ProviderSnapshot {
+        // The record goes first, so a request that is still on the way finds no account to write to.
+        update { $0.removeAll { $0.id == id } }
+        try? secrets.delete(Self.secretName(id))
+        retryAfter[id] = nil
+        return current()
+    }
+
+    // MARK: One account
+
+    private enum Reading {
+        case card(QuotaCard, email: String?)
+        case problem(QuotaProblem)
+    }
+
+    /// Reads one stored account with its stored sign-in.
+    private func read(_ account: StoredAccount) async -> Reading {
+        let stored: Data?
+        do { stored = try secrets.load(Self.secretName(account.id)) }
+        // Only Add Account stores the sign-in anew; Refresh cannot get past a Keychain that would have to ask.
+        catch VaultError.locked { return .problem(.keychainLocked) }
+        catch { return .problem(.unexpected(code: storeErrorCode(error))) }
+        // An item that is gone, cannot be understood or holds only expired cookies is a sign-in that ended.
+        guard let stored, let session = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
+              let cookie = session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) else {
+            return .problem(.signInEnded)
+        }
+        switch await get(ClaudeConsole.creditsRequest(organization: account.id, cookie: cookie, userAgent: userAgent),
+                         limit: Self.requestLimit, account: account.id) {
+        case .rejected:
+            return .problem(.signInEnded)
+        case .problem(let problem):
+            return .problem(problem)
+        case .forbidden:
+            // A 403 can mean an ended sign-in or a sign-in without billing access; the list tells them apart.
+            switch await get(ClaudeConsole.organizationsRequest(cookie: cookie, userAgent: userAgent),
+                             limit: Self.requestLimit) {
+            case .body: return .problem(.accessDenied)
+            case .rejected, .forbidden: return .problem(.signInEnded)
+            case .problem(let problem): return .problem(problem)
+            }
+        case .body(let body):
+            let reading: ClaudeConsole.Credits
+            do { reading = try ClaudeConsole.credits(from: body, now: clock()) }
+            catch { return .problem(.formatChanged(rule: Self.rule(of: error))) }
+            retryAfter[account.id] = nil
+            // The label is asked for until it is known.
+            let email = account.email == nil ? await label(cookie: cookie, limit: Self.requestLimit) : nil
+            let title = email ?? account.email ?? account.name ?? ClaudeConsole.text.name
+            return .card(ClaudeConsole.card(id: account.id, title: title, credits: reading, now: clock()), email: email)
+        }
+    }
+
+    /// Asks who the sign-in belongs to. Any failure gives no label and changes nothing else.
+    private func label(cookie: String, limit: TimeInterval) async -> String? {
+        guard case .body(let body) = await get(ClaudeConsole.bootstrapRequest(cookie: cookie, userAgent: userAgent),
+                                               limit: limit) else { return nil }
+        return ClaudeConsole.email(fromBootstrap: body)
+    }
+
+    // MARK: Requests
+
+    private enum Fetch {
+        case body(Data)
+        /// 401: the sign-in was rejected.
+        case rejected
+        /// 403: rejected for the list, possibly "no billing access" for credits.
+        case forbidden
+        case problem(QuotaProblem)
+    }
+
+    /// Sends one request and sorts its reply.
+    ///
+    /// - Parameters:
+    ///   - limit: The longest the request may take.
+    ///   - account: The account a 429 wait belongs to, when the request reads a stored account.
+    private func get(_ request: URLRequest, limit: TimeInterval, account: String? = nil) async -> Fetch {
+        let reply: HTTPReply
+        do { reply = try await transport.send(request, timeout: limit) }
+        catch { return .problem(.offline) }
+        // A bot-challenge page says nothing about the sign-in, whatever its status.
+        if reply.isBotChallenge { return .problem(.unavailable(status: "challenge")) }
+        switch reply.status {
+        case 200: return .body(reply.body)
+        case 401: return .rejected
+        case 403:
+            // The Console words its own refusal as JSON. Any other 403 comes from the network in front of it
+            // and says nothing about the sign-in.
+            return ClaudeConsole.isRefusal(reply.body) ? .forbidden : .problem(.unavailable(status: "403"))
+        case 429:
+            if let account {
+                retryAfter[account] = CodeRabbitSession.retryDate(reply.header("Retry-After"), now: clock())
+            }
+            return .problem(.unavailable(status: "429"))
+        default: return .problem(.unavailable(status: "\(reply.status)"))
+        }
+    }
+
+    // MARK: The stored list
+
+    private func list() -> [StoredAccount] {
+        guard let data = defaults.data(forKey: Self.listKey),
+              let accounts = try? JSONDecoder().decode([StoredAccount].self, from: data) else { return [] }
+        return accounts
+    }
+
+    /// Changes the stored list in one step, so that nothing can run between its read and its write.
+    private func update(_ change: (inout [StoredAccount]) -> Void) {
+        var accounts = list()
+        change(&accounts)
+        if accounts.isEmpty {
+            defaults.removeObject(forKey: Self.listKey)
+        } else if let data = try? JSONEncoder().encode(accounts) {
+            defaults.set(data, forKey: Self.listKey)
+        }
+    }
+
+    /// The cards and problems as the section shows them.
+    ///
+    /// Two cards with one title are told apart by the names of their organizations, and by a part of their ids
+    /// when the names do not tell them apart either.
+    private func current() -> ProviderSnapshot {
+        let accounts = list()
+        var cards = accounts.compactMap(\.card)
+        let names = Dictionary(accounts.map { ($0.id, $0.name ?? "") }, uniquingKeysWith: { first, _ in first })
+        for (title, group) in Dictionary(grouping: cards.indices, by: { cards[$0].title }) where group.count > 1 {
+            let groupNames = group.map { names[cards[$0].id] ?? "" }
+            // A name helps only when every card of the group has one, no two share it and none repeats the title.
+            let namesTellApart = Set(groupNames).count == group.count && !groupNames.contains("")
+                && !groupNames.contains(title)
+            for (position, index) in group.enumerated() {
+                cards[index].title += " · " + (namesTellApart ? groupNames[position] : String(cards[index].id.prefix(4)))
+            }
+        }
+        var problems: [String: QuotaProblem] = [:]
+        for account in accounts { problems[account.id] = account.problem }
+        return ProviderSnapshot(cards: cards, problems: problems, connected: !accounts.isEmpty)
+    }
+
+    // MARK: Results
+
+    /// A press that ended before any account was settled.
+    private func ended(_ result: ConnectResult) -> ProviderOutcome {
+        ProviderOutcome(snapshot: current(), events: [result.event], result: result)
+    }
+
+    /// The name of the validation rule behind a decoding failure.
+    private static func rule(of error: Error) -> String {
+        ((error as? ClaudeConsole.FormatError)?.rule ?? .consoleCredits).rawValue
+    }
+}

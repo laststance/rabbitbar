@@ -40,7 +40,7 @@ enum UsageAction {
     case signIn
     /// Opens CodeRabbit in Google Chrome so the owner can switch account or organization.
     case openCodeRabbit
-    /// Opens the Files & Folders pane of System Settings, where the owner lets RabbitBar into Chrome's data.
+    /// Opens the Files & Folders pane of System Settings, where the owner lets MyUsage into Chrome's data.
     case openSystemSettings
 }
 
@@ -60,7 +60,7 @@ enum UsageState: Equatable {
     /// macOS did not release the Chrome Safe Storage key, or would have had to ask.
     case permissionNeeded
     /// macOS refused the read of Chrome's data folder. It does so without asking (macOS 27), until the owner turns on
-    /// RabbitBar's Google Chrome switch under Files & Folders in System Settings.
+    /// MyUsage's Google Chrome switch under Files & Folders in System Settings.
     case chromeDataBlocked
     /// A valid session belongs to another account, or has another organization selected.
     case differentAccount
@@ -70,7 +70,7 @@ enum UsageState: Equatable {
     case unavailable(status: String)
     /// The request did not reach the server in time.
     case offline
-    /// Chrome's store or RabbitBar's Keychain item could not be read or written.
+    /// Chrome's store or MyUsage's Keychain item could not be read or written.
     case unexpected(code: String)
 
     /// The log code of a read that ended in this state. First launch is never the end of a read.
@@ -117,7 +117,7 @@ enum UsageState: Equatable {
     var action: UsageAction? {
         switch self {
         case .firstLaunch, .permissionNeeded: return .useChromeSignIn
-        // No press in RabbitBar gets past macOS: the way on is the switch in System Settings.
+        // No press in MyUsage gets past macOS: the way on is the switch in System Settings.
         case .chromeDataBlocked: return .openSystemSettings
         case .noSignIn, .signInExpired: return .signIn
         case .differentAccount: return .openCodeRabbit
@@ -125,33 +125,33 @@ enum UsageState: Equatable {
         }
     }
 
-    /// Whether RabbitBar keeps looking in Chrome for a new sign-in while in this state (session rule 5).
+    /// Whether MyUsage keeps looking in Chrome for a new sign-in while in this state (session rule 5).
     var awaitsSignIn: Bool { self == .noSignIn || self == .signInExpired }
 
     /// The sentence the popover shows for this state.
     ///
     /// - Parameters:
     ///   - showsReading: Whether a saved reading is on screen below the sentence.
-    ///   - savedThisSession: Whether that reading could not be written to disk, so it lasts only until RabbitBar quits.
+    ///   - savedThisSession: Whether that reading could not be written to disk, so it lasts only until MyUsage quits.
     /// - Returns: The text, or an empty string when the state needs none.
     func message(showsReading: Bool, savedThisSession: Bool = false) -> String {
         switch self {
         case .ready:
             return ""
         case .firstLaunch:
-            return "RabbitBar reads your CodeRabbit sign-in from Google Chrome, so your usage appears here even when Chrome is closed."
+            return "MyUsage reads your CodeRabbit sign-in from Google Chrome, so your usage appears here even when Chrome is closed."
         case .noSignIn:
             return "No CodeRabbit sign-in was found in Chrome."
         case .signInExpired:
             return "Your CodeRabbit sign-in has ended. Sign in again in Chrome."
         case .permissionNeeded:
-            return "RabbitBar needs your permission to read the CodeRabbit sign-in from Chrome."
+            return "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome."
         case .chromeDataBlocked:
-            return "macOS blocked RabbitBar from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under RabbitBar."
+            return "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage."
         case .differentAccount:
             return "CodeRabbit is signed in to a different account or organization. Switch to laststance in CodeRabbit, then press Refresh."
         case .formatChanged:
-            return "CodeRabbit changed its usage data. RabbitBar needs an update before it can read it."
+            return "CodeRabbit changed its usage data. MyUsage needs an update before it can read it."
         case .unavailable:
             guard showsReading else { return "Couldn’t read Personal Usage. Refresh to try again." }
             // A reading that could not be written to disk is not a saved one.
@@ -164,12 +164,12 @@ enum UsageState: Equatable {
                 ? "Offline · Showing the last reading from this session. Refresh to retry."
                 : "Offline · Showing the last saved reading. Refresh to retry."
         case .unexpected:
-            return "RabbitBar hit an unexpected error. The log has the details. Press Refresh to try again."
+            return "MyUsage hit an unexpected error. The log has the details. Press Refresh to try again."
         }
     }
 
     /// Shown under Use Chrome Sign-In, so the macOS prompt is expected and answered in the way that lasts.
     static let keychainHint = "macOS will ask for your Mac login password to use “Chrome Safe Storage”. Choose Always Allow."
-    /// Shown instead of a state's sentence while RabbitBar looks for a new sign-in every few seconds.
+    /// Shown instead of a state's sentence while MyUsage looks for a new sign-in every few seconds.
     static let waitingText = "Waiting for your sign-in in Chrome…"
 }

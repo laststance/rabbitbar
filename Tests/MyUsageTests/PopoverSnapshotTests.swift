@@ -1,16 +1,18 @@
 import AppKit
 import SwiftUI
 import XCTest
-@testable import RabbitBar
+@testable import MyUsage
 
 /// Draws the popover in every state to PNG files, for pull request screenshots.
 ///
-/// It exists because the real app can only reach most states with a real CodeRabbit sign-in, Keychain prompt or
-/// network failure. Here a scripted session puts the model into each state and the real `PopoverView` is drawn off
-/// screen with synthetic numbers. Nothing on the screen is captured.
+/// It exists because the real app can only reach most states with a real sign-in, Keychain prompt or network
+/// failure. Here a scripted session puts the CodeRabbit model into each state, scripted sources do the same for
+/// the Claude Console and Muse, and the real `PopoverView` is drawn off screen with synthetic numbers and fake
+/// identities. Nothing on the screen is captured.
 ///
-/// It is skipped unless `RABBITBAR_SNAPSHOT_DIR` names a folder:
-/// `RABBITBAR_SNAPSHOT_DIR=/tmp/rabbitbar-shots swift test --filter PopoverSnapshotTests`
+/// It is skipped unless `MYUSAGE_SNAPSHOT_DIR` names a folder (`RABBITBAR_SNAPSHOT_DIR`, the variable's earlier
+/// name, is read when the new one is unset):
+/// `MYUSAGE_SNAPSHOT_DIR=/tmp/myusage-shots swift test --filter PopoverSnapshotTests`
 @MainActor final class PopoverSnapshotTests: XCTestCase {
     /// The moment every snapshot is taken at, so retrieval dates are the same in each run.
     private let moment = Date(timeIntervalSince1970: 1_795_859_520)
@@ -65,10 +67,65 @@ import XCTest
                      with: .ready(reading: reading, account: "github:1001", organization: "laststance"), status: enrolled)
     }
 
-    /// Draws the popover for a model into `<folder>/<name>.png`.
-    private func snapshot(_ model: UsageModel, named name: String, in folder: URL, dark: Bool = false) throws {
+    /// Two Claude Console accounts with fake identities: one that owes 44 cents and has an untouched
+    /// subscription grant, and one with bought credit and a grant in its last three days.
+    private var consoleCards: [QuotaCard] {
+        let untouched = ClaudeConsole.Credits(amount: -44, currency: "USD", exponent: 2, grants: [
+            ClaudeConsole.Grant(name: "API credit (Ultra)", granted: 20_000, remaining: 20_000,
+                                ends: Date(timeIntervalSince1970: 1_797_379_200), promotional: true)])
+        let partlyUsed = ClaudeConsole.Credits(amount: 18_725, currency: "USD", exponent: 2, grants: [
+            ClaudeConsole.Grant(name: "API credit (Max 20x)", granted: 20_000, remaining: 12_475,
+                                ends: Date(timeIntervalSince1970: 1_796_040_000), promotional: true),
+            ClaudeConsole.Grant(name: "Purchased credit", granted: 10_000, remaining: 6_250,
+                                ends: Date(timeIntervalSince1970: 1_809_129_600), promotional: false)])
+        return [ClaudeConsole.card(id: "fake-org-1", title: "fake-owner@example.invalid", credits: untouched, now: moment),
+                ClaudeConsole.card(id: "fake-org-2", title: "fake-second@example.invalid", credits: partlyUsed, now: moment)]
+    }
+
+    /// A Muse card of a free plan: 9 % of the week used, reset in three days.
+    private var museCard: QuotaCard {
+        MuseUsage.card(MuseUsage.Subscription(percentUsed: 9, resetsAt: Date(timeIntervalSince1970: 1_796_126_400),
+                                              plan: "Free", tokensLeft: nil), now: moment)
+    }
+
+    /// A model of a further provider on a scripted source, showing what that source has on record.
+    private func makeProvider(_ text: ProviderText, _ source: ControlledSource) async -> ProviderModel {
+        let now = moment
+        let model = ProviderModel(source: source, text: text, now: { now }, openInChrome: { _ in .opened },
+                                  openSettings: { _ in true }, version: "1.3.0", recordDiagnostic: { _ in })
+        await model.restore().value
+        return model
+    }
+
+    /// The two further providers with these cards and problems on record, on a screen of the given height.
+    private func makeHub(console: [QuotaCard] = [], consoleProblems: [String: QuotaProblem] = [:],
+                         muse: QuotaCard? = nil, museProblem: QuotaProblem? = nil,
+                         visibleHeight: CGFloat = 1_116) async -> (ProviderHub, ControlledSource, ControlledSource) {
+        let consoleSource = ControlledSource(ProviderSnapshot(cards: console, problems: consoleProblems,
+                                                              connected: !console.isEmpty))
+        let museSource = ControlledSource(ProviderSnapshot(
+            cards: muse.map { [$0] } ?? [], problems: museProblem.map { ["muse": $0] } ?? [:], connected: muse != nil))
+        let hub = ProviderHub(models: [await makeProvider(ClaudeConsole.text, consoleSource),
+                                       await makeProvider(MuseUsage.text, museSource)])
+        hub.visibleHeight = visibleHeight
+        return (hub, consoleSource, museSource)
+    }
+
+    /// Presses a provider's button and lets the press end in the given result.
+    private func pressButton(of model: ProviderModel, source: ControlledSource, showing snapshot: ProviderSnapshot,
+                             result: ConnectResult) async {
+        let pressed = model.connect()
+        // The press reaches the source on a later turn of the main actor.
+        while source.pendingConnects == 0 { await Task.yield() }
+        source.finishConnect(ProviderOutcome(snapshot: snapshot, events: [], result: result))
+        await pressed.value
+    }
+
+    /// Draws the popover for a model, and for the further providers of `hub`, into `<folder>/<name>.png`.
+    private func snapshot(_ model: UsageModel, hub: ProviderHub? = nil, named name: String, in folder: URL,
+                          dark: Bool = false) throws {
         _ = NSApplication.shared
-        let view = PopoverView(model: model)
+        let view = PopoverView(model: model, hub: hub ?? ProviderHub())
             .background(Color(nsColor: .windowBackgroundColor))
         let hosting = NSHostingView(rootView: view)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 350, height: 400),
@@ -87,10 +144,18 @@ import XCTest
         try png.write(to: folder.appendingPathComponent(name + ".png"))
     }
 
+    // Value: protects=every state of the popover, the Claude Console and Muse sections included, can be
+    //   reached through the models and drawn to an image for review; fails_when=a state can no longer be
+    //   reached, or drawing it traps; why_new=seven images for the new sections; seam=none;
+    //   no_claim=what the images show (the test counts them and a person reads them), and nothing at all when
+    //   MYUSAGE_SNAPSHOT_DIR is unset, where the test is skipped
     func testDrawsThePopoverInEveryStateForPullRequestScreenshots() async throws {
         // Arrange
-        guard let path = ProcessInfo.processInfo.environment["RABBITBAR_SNAPSHOT_DIR"], !path.isEmpty else {
-            throw XCTSkip("Set RABBITBAR_SNAPSHOT_DIR to a folder to draw the popover states.")
+        let environment = ProcessInfo.processInfo.environment
+        // The earlier name still works, so notes written for RabbitBar keep drawing the states.
+        let named = [environment["MYUSAGE_SNAPSHOT_DIR"], environment["RABBITBAR_SNAPSHOT_DIR"]]
+        guard let path = named.compactMap({ $0 }).first(where: { !$0.isEmpty }) else {
+            throw XCTSkip("Set MYUSAGE_SNAPSHOT_DIR to a folder to draw the popover states.")
         }
         let folder = URL(fileURLWithPath: path, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -157,8 +222,45 @@ import XCTest
         await finish(blocked.useChromeSignIn(), of: blockedSession, with: .chromeDataBlocked, status: notEnrolled)
         try snapshot(blocked, named: "17-chrome-data-blocked-first-press", in: folder)
 
+        // Act: the Claude Console and Muse under a CodeRabbit reading, before their first press and with numbers.
+        let (untouched, _, _) = await makeHub()
+        try snapshot(ready, hub: untouched, named: "18-providers-before-first-press", in: folder)
+        let (connected, _, _) = await makeHub(console: consoleCards, muse: museCard)
+        try snapshot(ready, hub: connected, named: "19-providers-ready", in: folder)
+        try snapshot(ready, hub: connected, named: "20-providers-ready-dark", in: folder, dark: true)
+
+        // Act: one account whose sign-in ended beside one that still reads, and a Muse that changed its data.
+        let (stale, _, _) = await makeHub(console: consoleCards, consoleProblems: ["fake-org-2": .signInEnded],
+                                          muse: museCard, museProblem: .formatChanged(rule: "muse_action"))
+        try snapshot(ready, hub: stale, named: "21-providers-need-attention", in: folder)
+
+        // Act: what a press comes to: two accounts added with one sign-in unchecked, and no Muse sign-in found.
+        let (pressed, consoleSource, museSource) = await makeHub()
+        await pressButton(of: pressed.models[0], source: consoleSource,
+                          showing: ProviderSnapshot(cards: consoleCards, problems: [:], connected: true),
+                          result: .added(count: 2, overLimit: 0, unchecked: 1))
+        await pressButton(of: pressed.models[1], source: museSource, showing: ProviderSnapshot(), result: .noSignIn)
+        try snapshot(ready, hub: pressed, named: "22-providers-after-a-press", in: folder)
+
+        // Act: eight accounts on a screen 700 pt high, where the sections scroll under the title.
+        let many = (1...8).map { index -> QuotaCard in
+            var card = consoleCards[index % 2]
+            card = QuotaCard(id: "fake-org-\(index)", title: "fake-account-\(index)@example.invalid", badge: card.badge,
+                             lines: card.lines, retrieved: card.retrieved)
+            return card
+        }
+        let (crowded, _, _) = await makeHub(console: many, muse: museCard, visibleHeight: 700)
+        try snapshot(ready, hub: crowded, named: "23-providers-eight-accounts-scroll", in: folder)
+
+        // Act: a new installation, where each of the three sections waits for its first press.
+        let newSession = ControlledSession(launchStatus: notEnrolled)
+        let new = makeModel(newSession)
+        new.willOpen()
+        let (waiting, _, _) = await makeHub()
+        try snapshot(new, hub: waiting, named: "24-new-installation-all-sections", in: folder)
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 17)
+        XCTAssertEqual(written.count, 24)
     }
 }

@@ -1,5 +1,5 @@
 import XCTest
-@testable import RabbitBar
+@testable import MyUsage
 
 final class CodeRabbitUsageTests: XCTestCase {
     /// Loads one synthetic response body from `Fixtures/`.
@@ -25,13 +25,13 @@ final class CodeRabbitUsageTests: XCTestCase {
         let cookie = "sess_fake_1"
 
         // Act
-        let request = CodeRabbitUsage.sessionRequest(cookie: cookie, userAgent: "RabbitBar/2.0")
+        let request = CodeRabbitUsage.sessionRequest(cookie: cookie, userAgent: "MyUsage/2.0")
 
         // Assert
         XCTAssertEqual(request.httpMethod, "GET")
         XCTAssertEqual(request.url?.absoluteString, "https://app.coderabbit.ai/trpc/session.getSession")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "cr-session=sess_fake_1")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "RabbitBar/2.0")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "MyUsage/2.0")
         XCTAssertNil(request.value(forHTTPHeaderField: "x-coderabbitai-organization"))
     }
 
@@ -40,7 +40,7 @@ final class CodeRabbitUsageTests: XCTestCase {
         let organization = "org_test_1"
 
         // Act
-        let request = CodeRabbitUsage.userRequest(cookie: "sess_fake_1", userAgent: "RabbitBar/2.0",
+        let request = CodeRabbitUsage.userRequest(cookie: "sess_fake_1", userAgent: "MyUsage/2.0",
                                                   currentOrgID: organization)
 
         // Assert
@@ -48,7 +48,7 @@ final class CodeRabbitUsageTests: XCTestCase {
         XCTAssertEqual(request.url?.absoluteString,
                        "https://app.coderabbit.ai/trpc/session.getUser?input=%7B%22currentOrgId%22%3A%22org_test_1%22%7D")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "cr-session=sess_fake_1")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "RabbitBar/2.0")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "MyUsage/2.0")
         XCTAssertNil(request.value(forHTTPHeaderField: "x-coderabbitai-organization"))
     }
 
@@ -57,7 +57,7 @@ final class CodeRabbitUsageTests: XCTestCase {
         let zone = "Asia/Tokyo"
 
         // Act
-        let request = CodeRabbitUsage.historyRequest(cookie: "sess_fake_1", userAgent: "RabbitBar/2.0",
+        let request = CodeRabbitUsage.historyRequest(cookie: "sess_fake_1", userAgent: "MyUsage/2.0",
                                                      userName: "octo-user", organizationID: "org_test_1",
                                                      timeZoneID: zone)
 
@@ -69,7 +69,7 @@ final class CodeRabbitUsageTests: XCTestCase {
                        + "%2C%22username%22%3A%22octo-user%22%2C%22windowDays%22%3A7%7D")
         XCTAssertEqual(request.value(forHTTPHeaderField: "x-coderabbitai-organization"), "org_test_1")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "cr-session=sess_fake_1")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "RabbitBar/2.0")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "MyUsage/2.0")
     }
 
     // MARK: Session and user

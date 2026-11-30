@@ -48,13 +48,19 @@ struct UsageReadDiagnostic {
     let durationMilliseconds: UInt64
     let requestID: UUID
     let version: String
+    /// Which provider was read: `coderabbit`, `claude_console` or `muse`.
+    var provider = "coderabbit"
+    /// The account's position in its section, counted from 1, for a provider with several accounts.
+    var account: Int?
 
     private static let logger = Logger(subsystem: "io.laststance.RabbitBar", category: "UsageRead")
 
     /// The whole log line, for example
-    /// `trigger=refresh outcome=format_changed rule=band_label duration_ms=412 request_id=… version=1.2.0`.
+    /// `provider=coderabbit trigger=refresh outcome=format_changed rule=band_label duration_ms=412 request_id=… version=1.3.0`.
     var line: String {
-        var fields = ["trigger=\(trigger.rawValue)", "outcome=\(outcome.rawValue)"]
+        var fields = ["provider=\(provider)"]
+        if let account { fields.append("account=\(account)") }
+        fields += ["trigger=\(trigger.rawValue)", "outcome=\(outcome.rawValue)"]
         if let detail { fields.append(detail) }
         fields += ["duration_ms=\(durationMilliseconds)", "request_id=\(requestID.uuidString)", "version=\(version)"]
         return fields.joined(separator: " ")
@@ -71,13 +77,13 @@ struct UsageReadDiagnostic {
 ///
 /// It reaches the session through one call, ``UsageSession/read(_:)``, and never sees a cookie. Reads start when
 /// the popover opens, when the owner presses Refresh or a sign-in button, on the 30-minute schedule, after the Mac
-/// wakes, and every 3 seconds while RabbitBar waits for a sign-in in Chrome. Only one read runs at a time.
+/// wakes, and every 3 seconds while MyUsage waits for a sign-in in Chrome. Only one read runs at a time.
 @MainActor final class UsageModel: ObservableObject {
     /// The page CodeRabbit shows the same numbers on.
     static let dashboardURL = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!
     /// CodeRabbit's sign-in page.
     static let loginURL = URL(string: "https://app.coderabbit.ai/login")!
-    /// System Settings, Privacy & Security, Files & Folders: the pane that lists RabbitBar with its Google Chrome
+    /// System Settings, Privacy & Security, Files & Folders: the pane that lists MyUsage with its Google Chrome
     /// switch. Opened by ``openChromeDataSettings()``.
     static let filesAndFoldersSettingsURL = URL(
         string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders")!
@@ -97,7 +103,7 @@ struct UsageReadDiagnostic {
     @Published private(set) var busy = false
     /// True while the read that Use Chrome Sign-In started is running.
     @Published private(set) var readingSignIn = false
-    /// True while RabbitBar looks into Chrome every few seconds for a new sign-in.
+    /// True while MyUsage looks into Chrome every few seconds for a new sign-in.
     @Published private(set) var waitingForSignIn = false
     @Published private(set) var rate: RateReading?
     /// True when the reading on screen found no review activity in the window.
@@ -157,7 +163,7 @@ struct UsageReadDiagnostic {
     private var scheduler: NSBackgroundActivityScheduler?
     private var wakeObserver: NSObjectProtocol?
 
-    /// The sentence for the current state, or the waiting line while RabbitBar looks for a new sign-in.
+    /// The sentence for the current state, or the waiting line while MyUsage looks for a new sign-in.
     var message: String {
         if waitingForSignIn, state.awaitsSignIn { return UsageState.waitingText }
         return state.message(showsReading: showsReading, savedThisSession: cacheFailure != nil)
@@ -177,7 +183,7 @@ struct UsageReadDiagnostic {
     /// or not: its button opens System Settings, and ``offersChromeSignInRetry`` keeps Use Chrome Sign-In under it
     /// for an owner who is not enrolled.
     var action: UsageAction? {
-        // macOS has to let RabbitBar into the folder first, so the way on starts in System Settings.
+        // macOS has to let MyUsage into the folder first, so the way on starts in System Settings.
         if state == .chromeDataBlocked { return state.action }
         return sessionStatus.enrolled ? state.action : .useChromeSignIn
     }
@@ -186,7 +192,7 @@ struct UsageReadDiagnostic {
     ///
     /// An owner who is blocked at the first press has no other control that reads again: Refresh works only
     /// after a first read got through, and nothing reads by itself in this state. Without this button such an
-    /// owner would have to quit RabbitBar to try again. ``PopoverView`` draws it under Open System Settings. An
+    /// owner would have to quit MyUsage to try again. ``PopoverView`` draws it under Open System Settings. An
     /// owner who completed a read tries again with Refresh.
     var offersChromeSignInRetry: Bool { state == .chromeDataBlocked && !sessionStatus.enrolled }
 
@@ -194,14 +200,14 @@ struct UsageReadDiagnostic {
     var cacheWarning: String? {
         guard let cacheFailure, account != nil else { return nil }
         return cacheFailure == .markerUnavailable
-            ? "Couldn’t save this reading. Check that RabbitBar can write to its Application Support folder."
+            ? "Couldn’t save this reading. Check that MyUsage can write to its Application Support folder."
             : "Couldn’t save this reading for the next visit."
     }
 
     /// Creates the model and settles what is on screen before the first read.
     ///
     /// Three things happen here, in this order. The leftovers of the 1.1.1 sources are removed once. Without a
-    /// bound owner the saved reading is discarded, because RabbitBar keeps nothing without one. With an owner and
+    /// bound owner the saved reading is discarded, because MyUsage keeps nothing without one. With an owner and
     /// the enrollment mark, the saved reading of that owner is shown with its date, after a restart too.
     ///
     /// - Parameters:
@@ -249,7 +255,7 @@ struct UsageReadDiagnostic {
 
         removeLegacyState(files: legacyFiles)
         if launch.owner == nil {
-            // The reset rule: without a bound owner RabbitBar keeps no reading and no memory of another account.
+            // The reset rule: without a bound owner MyUsage keeps no reading and no memory of another account.
             cache.discard()
             defaults.removeObject(forKey: Self.otherAccountKey)
         } else if var saved = cache.snapshot(), saved.account == launch.owner,
@@ -577,13 +583,13 @@ struct UsageReadDiagnostic {
         Task { [weak self] in _ = await self?.open(Self.dashboardURL) }
     }
 
-    /// Opens the Files & Folders pane of System Settings, where the owner turns on Google Chrome under RabbitBar.
+    /// Opens the Files & Folders pane of System Settings, where the owner turns on Google Chrome under MyUsage.
     /// Called by Open System Settings, the button of the state in which macOS blocks Chrome's data.
     func openChromeDataSettings() {
         notice = openSettings(Self.filesAndFoldersSettingsURL) ? "" : "Couldn’t open System Settings."
     }
 
-    /// Opens a page in Google Chrome, the only browser whose store RabbitBar reads. A failure keeps what is on
+    /// Opens a page in Google Chrome, the only browser whose store MyUsage reads. A failure keeps what is on
     /// screen and says why.
     private func open(_ url: URL) async -> Bool {
         switch await openInChrome(url) {

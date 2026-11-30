@@ -1,6 +1,6 @@
 import ServiceManagement
 import XCTest
-@testable import RabbitBar
+@testable import MyUsage
 
 /// Preferences whose commit to disk fails on demand, the way a full disk or a broken preference file fails.
 ///
@@ -100,7 +100,7 @@ private struct UnregisteredLoginItem: LoginItemService {
 
     /// Creates preferences that can be made to fail their commit, removed at teardown.
     private func unwritablePreferences() throws -> UnwritablePreferences {
-        let suite = "RabbitBarTests." + UUID().uuidString
+        let suite = "MyUsageTests." + UUID().uuidString
         let store = try XCTUnwrap(UnwritablePreferences(suiteName: suite))
         addTeardownBlock { store.removePersistentDomain(forName: suite) }
         return store
@@ -382,7 +382,7 @@ private struct UnregisteredLoginItem: LoginItemService {
     func testRecordWithoutAGrantShowsNoPanelsUntilALiveSaveAndAnUnwritableMarkerFolderWithholdsIt() throws {
         // Arrange a record saved before grants existed, under a marker folder whose parent refuses writes.
         let files = FileManager.default
-        let root = files.temporaryDirectory.appendingPathComponent("RabbitBarLegacy-" + UUID().uuidString)
+        let root = files.temporaryDirectory.appendingPathComponent("MyUsageLegacy-" + UUID().uuidString)
         let parent = root.appendingPathComponent("support")
         let markers = parent.appendingPathComponent("markers")
         try files.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -419,7 +419,7 @@ private struct UnregisteredLoginItem: LoginItemService {
     func testFailedPreferencesAndReadOnlyMarkersKeepTheOlderRecordHiddenBeforeAndAfterPermissionsRecover() async throws {
         // Arrange a saved record with a known comparison.
         let files = FileManager.default
-        let root = files.temporaryDirectory.appendingPathComponent("RabbitBarDoubleFault-" + UUID().uuidString)
+        let root = files.temporaryDirectory.appendingPathComponent("MyUsageDoubleFault-" + UUID().uuidString)
         let markers = root.appendingPathComponent("markers")
         try files.createDirectory(at: markers, withIntermediateDirectories: true)
         addTeardownBlock { try? files.removeItem(at: root) }
@@ -441,7 +441,7 @@ private struct UnregisteredLoginItem: LoginItemService {
         // Assert the live reading stays and the unusable marker folder is named.
         XCTAssertEqual(model.rate?.hourly, 7)
         XCTAssertNil(model.previousRate)
-        XCTAssertEqual(model.cacheWarning, "Couldn’t save this reading. Check that RabbitBar can write to its Application Support folder.")
+        XCTAssertEqual(model.cacheWarning, "Couldn’t save this reading. Check that MyUsage can write to its Application Support folder.")
         XCTAssertEqual(events.map(\.outcome), [.cacheMarkerUnavailable])
         XCTAssertFalse(files.fileExists(atPath: markers.appendingPathComponent("chrome").path))
 
@@ -489,7 +489,7 @@ private struct UnregisteredLoginItem: LoginItemService {
     private func assertUnwrittenDiscardWithholdsTheRecord(priorBoot: UUID?) async throws {
         // Arrange a committed record, then make preferences and both marker locations refuse writes.
         let files = FileManager.default
-        let root = files.temporaryDirectory.appendingPathComponent("RabbitBarRevocation-" + UUID().uuidString)
+        let root = files.temporaryDirectory.appendingPathComponent("MyUsageRevocation-" + UUID().uuidString)
         let support = root.appendingPathComponent("support")
         let markers = support.appendingPathComponent("markers")
         try files.createDirectory(at: markers, withIntermediateDirectories: true)
@@ -553,7 +553,7 @@ private struct UnregisteredLoginItem: LoginItemService {
     /// - Returns: The preferences as a process reads them after the restart, and the marker folder.
     private func preferencesAfterARestartFollowingAnUnwrittenDiscard() throws -> (UserDefaults, URL) {
         let files = FileManager.default
-        let root = files.temporaryDirectory.appendingPathComponent("RabbitBarRestart-" + UUID().uuidString)
+        let root = files.temporaryDirectory.appendingPathComponent("MyUsageRestart-" + UUID().uuidString)
         let support = root.appendingPathComponent("support")
         let markers = support.appendingPathComponent("markers")
         try files.createDirectory(at: markers, withIntermediateDirectories: true)
@@ -622,7 +622,7 @@ private struct UnregisteredLoginItem: LoginItemService {
 
     func testOfflineReadingRestoresThroughAnEquivalentCustomCacheDirectoryPath() throws {
         // Arrange
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("RabbitBarAlias-" + UUID().uuidString)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("MyUsageAlias-" + UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let store = isolatedDefaults()
         let markers = testCacheDirectory(for: store, at: root.appendingPathComponent("markers"))
@@ -841,7 +841,7 @@ private struct UnregisteredLoginItem: LoginItemService {
         XCTAssertEqual(events.map(\.detail), [nil, nil, "status=503"])
         XCTAssertTrue(events.allSatisfy { $0.durationMilliseconds >= 15 })
         XCTAssertEqual(Set(events.map(\.requestID)).count, 3)
-        let pattern = #"^trigger=refresh outcome=[a-z_]+( status=503)? duration_ms=\d+ request_id=[0-9A-F-]{36} version=1\.2\.0$"#
+        let pattern = #"^provider=coderabbit trigger=refresh outcome=[a-z_]+( status=503)? duration_ms=\d+ request_id=[0-9A-F-]{36} version=1\.2\.0$"#
         for event in events {
             XCTAssertNotNil(event.line.range(of: pattern, options: .regularExpression), event.line)
         }

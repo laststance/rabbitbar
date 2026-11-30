@@ -29,58 +29,131 @@ private struct DisclosureEscape: NSViewRepresentable {
     }
 }
 
-/// Presents the current `UsageState` when the owner opens the menu bar rabbit: the sentence and button of the
-/// state, and the last verified reading shown, dimmed or hidden as that state asks.
+/// The popover behind the menu bar item: the CodeRabbit section, then one section per further provider.
+///
+/// The CodeRabbit section presents the current `UsageState`: the sentence and button of the state, and the last
+/// verified reading shown, dimmed or hidden as that state asks. The sections of ``ProviderHub``'s providers
+/// follow it. The header and the footer stay in place; the sections between them scroll once they would not fit
+/// on the screen.
 struct PopoverView: View {
     @ObservedObject var model: UsageModel
+    @ObservedObject var hub: ProviderHub
     @State private var detail: UsageDetail?
+    /// The height the sections need, measured where they are drawn, so the scroll area can hug them.
+    @State private var sectionsHeight: CGFloat = 0
     @FocusState private var helpFocused: Bool
     @AccessibilityFocusState private var helpAccessibilityFocused: Bool
 
+    /// - Parameters:
+    ///   - model: The CodeRabbit model.
+    ///   - hub: The further providers.
+    @MainActor init(model: UsageModel, hub: ProviderHub) {
+        self.model = model
+        self.hub = hub
+    }
+
+    /// The popover with CodeRabbit alone, as the snapshot test of its states draws it.
+    @MainActor init(model: UsageModel) {
+        self.init(model: model, hub: ProviderHub())
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("CodeRabbit").font(.system(size: 17, weight: .bold))
-                    Text(model.organization.map { "\($0) · Personal Usage" } ?? "Personal Usage")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Menu {
-                    if let until = model.signedInUntil, until > Date() {
-                        // Information only: the sign-in ends at the cookie's expiry. A time already past would
-                        // read as the same weekday next week, so it is not shown.
-                        Text("Signed in until \(Self.signedInUntilText(until))")
-                        Divider()
-                    }
-                    Toggle("Launch at Login", isOn: Binding(
-                        get: { model.loginEnabled },
-                        set: { model.toggleLogin($0) }
-                    ))
-                    Divider()
-                    Button("Quit CodeRabbit Usage") { model.quit() }
-                        .keyboardShortcut("q")
-                } label: {
-                    Image(systemName: "ellipsis").font(.system(size: 14, weight: .bold))
-                        .frame(width: 25, height: 23)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel("Settings")
-                .help("Settings")
-            }
-            .padding(.horizontal, 17).padding(.top, 13).padding(.bottom, 10)
+            header
             Divider()
-
             if !model.loginMessage.isEmpty {
                 Text(model.loginMessage).font(.caption).padding(.horizontal, 17).padding(.top, 8)
             }
+            scrollingSections
+            Divider()
+            footer
+        }
+        .frame(width: 350, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: model.visitID) { detail = nil }
+        .onChange(of: model.account) { detail = nil }
+    }
+
+    /// The app's name and the settings menu.
+    private var header: some View {
+        HStack(alignment: .center) {
+            Text("MyUsage").font(.system(size: 17, weight: .bold))
+            Spacer()
+            Menu {
+                if let until = model.signedInUntil, until > Date() {
+                    // Information only: the sign-in ends at the cookie's expiry. A time already past would
+                    // read as the same weekday next week, so it is not shown.
+                    Text("CodeRabbit: signed in until \(Self.signedInUntilText(until))")
+                    Divider()
+                }
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { model.loginEnabled },
+                    set: { model.toggleLogin($0) }
+                ))
+                // One item per stored account of the further providers, to forget it.
+                let removable = hub.models.flatMap { provider in provider.cards.map { (provider, $0) } }
+                if !removable.isEmpty {
+                    Divider()
+                    ForEach(removable, id: \.1.id) { provider, card in
+                        Button(provider.text.removeTitle(card)) { provider.remove(card.id) }
+                    }
+                }
+                Divider()
+                Button("Quit MyUsage") { model.quit() }
+                    .keyboardShortcut("q")
+            } label: {
+                Image(systemName: "ellipsis").font(.system(size: 14, weight: .bold))
+                    .frame(width: 25, height: 23)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("Settings")
+            .help("Settings")
+        }
+        .padding(.horizontal, 17).padding(.top, 11).padding(.bottom, 9)
+    }
+
+    /// The sections, scrolling once they are taller than the room the screen leaves them.
+    @ViewBuilder private var scrollingSections: some View {
+        if let cap = hub.sectionsCap {
+            ScrollView(.vertical) {
+                sections.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sectionsHeight = $0 }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            // The scroll area hugs its content up to the cap; before the first measurement it takes the cap.
+            .frame(height: sectionsHeight > 0 ? min(sectionsHeight, cap) : cap)
+        } else {
+            sections
+        }
+    }
+
+    /// CodeRabbit first, then each further provider under a divider.
+    private var sections: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            codeRabbitSection
+            ForEach(hub.models) { provider in
+                Divider()
+                ProviderSection(model: provider)
+            }
+        }
+    }
+
+    /// The CodeRabbit section: its title, the state's sentence and button, the panels and its own links.
+    private var codeRabbitSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("CodeRabbit").font(.headline)
+                Text(model.organization.map { "\($0) · Personal Usage" } ?? "Personal Usage")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 17).padding(.top, 10)
             statePanel
 
             if model.state == .firstLaunch {
-                // First launch offers its one button and nothing to refresh.
+                // First launch offers its one button and nothing else.
                 EmptyView()
             } else {
                 // A sentence or button above the panels is set apart from them.
@@ -91,7 +164,7 @@ struct PopoverView: View {
                         Label("Last saved reading", systemImage: "clock")
                             .font(.caption).foregroundStyle(.secondary)
                             .padding(.horizontal, 17).padding(.top, 8)
-                            .accessibilityIdentifier("RabbitBar.lastReading")
+                            .accessibilityIdentifier("MyUsage.lastReading")
                     }
                     VStack(alignment: .leading, spacing: 0) {
                         ratePanel
@@ -117,13 +190,9 @@ struct PopoverView: View {
                     .font(.callout).padding(.horizontal, 17).padding(.vertical, 12)
                 }
                 Divider()
-                footer
+                codeRabbitLinks
             }
         }
-        .frame(width: 350, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
-        .onChange(of: model.visitID) { detail = nil }
-        .onChange(of: model.account) { detail = nil }
     }
 
     /// Whether anything is drawn above the panels: a sentence, a notice, a save warning or a button.
@@ -141,7 +210,7 @@ struct PopoverView: View {
                     // The rule's name lets the owner report exactly what changed.
                     if case .formatChanged(let rule) = model.state {
                         Text("Rule: \(rule)").font(.caption).monospaced()
-                            .accessibilityIdentifier("RabbitBar.rule")
+                            .accessibilityIdentifier("MyUsage.rule")
                     }
                 }
                 .multilineTextAlignment(.leading)
@@ -151,7 +220,7 @@ struct PopoverView: View {
             }
             .font(.callout).foregroundStyle(.secondary)
             .padding(.horizontal, 17).padding(.top, 10)
-            .accessibilityIdentifier("RabbitBar.message")
+            .accessibilityIdentifier("MyUsage.message")
         }
         if !model.notice.isEmpty {
             Label(model.notice, systemImage: "exclamationmark.triangle")
@@ -231,7 +300,7 @@ struct PopoverView: View {
                     }
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("\(number(rate.hourly)) reviews/hour")
-                    .accessibilityIdentifier("RabbitBar.hourly")
+                    .accessibilityIdentifier("MyUsage.hourly")
                     Spacer(minLength: 2)
                     if let previous = model.previousRate, previous != rate.hourly {
                         Text("\(previous < rate.hourly ? "↑" : "↓") from \(number(previous)) last visit")
@@ -241,7 +310,7 @@ struct PopoverView: View {
                 }
                 HStack(spacing: 4) {
                     Text(rate.usedText)
-                        .accessibilityIdentifier("RabbitBar.count")
+                        .accessibilityIdentifier("MyUsage.count")
                     // Only a band with an upper bound has a threshold to explain.
                     if rate.threshold != nil {
                         Button {
@@ -259,7 +328,7 @@ struct PopoverView: View {
                     Spacer()
                     if let percent = rate.percent {
                         Text("\(number(percent))% used").fontWeight(.semibold)
-                            .accessibilityIdentifier("RabbitBar.percent")
+                            .accessibilityIdentifier("MyUsage.percent")
                     }
                 }
                 .font(.system(size: 11.5))
@@ -288,7 +357,7 @@ struct PopoverView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Refill rate").font(.headline)
                 Text(RateReading.noActivityText).font(.callout).foregroundStyle(.secondary)
-                    .accessibilityIdentifier("RabbitBar.noActivity")
+                    .accessibilityIdentifier("MyUsage.noActivity")
             }
             .padding(.horizontal, 17).padding(.vertical, 10)
         } else {
@@ -302,31 +371,18 @@ struct PopoverView: View {
             .padding(.horizontal, 17).padding(.vertical, 12)
     }
 
-    private var footer: some View {
+    /// The link to the official page and the retrieval times of the CodeRabbit reading.
+    private var codeRabbitLinks: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                // A state that offers its own button into Chrome shows one route there, not two.
-                if model.action != .openCodeRabbit, model.action != .signIn {
-                    Button {
-                        model.openDashboard()
-                    } label: {
-                        HStack(spacing: 3) { Text("Open Personal Usage"); Image(systemName: "arrow.up.right") }
-                    }
-                }
-                Spacer()
-                // One indicator per read: the footer's only when no progress line is on screen above.
-                if model.busy, model.showsReading, !model.readingSignIn {
-                    ProgressView().controlSize(.mini).accessibilityLabel("Refreshing")
-                }
+            // A state that offers its own button into Chrome shows one route there, not two.
+            if model.action != .openCodeRabbit, model.action != .signIn {
                 Button {
-                    model.refresh()
+                    model.openDashboard()
                 } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                    HStack(spacing: 3) { Text("Open Personal Usage"); Image(systemName: "arrow.up.right") }
                 }
-                // Before the owner pressed Use Chrome Sign-In there is nothing a refresh may read.
-                .disabled(model.busy || !model.enrolled)
+                .buttonStyle(.link).font(.system(size: 12))
             }
-            .buttonStyle(.link).font(.system(size: 12))
             VStack(alignment: .leading, spacing: 2) {
                 let hasRefill = model.rate != nil || model.noActivity
                 if let rateTime = model.rateRetrieved, let chartTime = model.activityRetrieved,
@@ -344,6 +400,41 @@ struct PopoverView: View {
             .font(.caption).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 17).padding(.vertical, 9)
+    }
+
+    /// Refresh for every provider. It is always drawn, so an owner who uses only a further provider has it too.
+    private var footer: some View {
+        HStack {
+            Spacer()
+            // One indicator per read: the footer's only when no progress line is on screen above.
+            if (model.busy && model.showsReading && !model.readingSignIn) || hub.busy {
+                ProgressView().controlSize(.mini).accessibilityLabel("Refreshing")
+            }
+            Button {
+                model.refresh()
+                hub.refresh()
+            } label: {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+            .disabled(!Self.refreshEnabled(codeRabbit: (model.enrolled, model.busy),
+                                           providers: hub.models.map { ($0.connected, $0.busy) }))
+        }
+        .buttonStyle(.link).font(.system(size: 12))
+        .padding(.horizontal, 17).padding(.vertical, 9)
+    }
+
+    /// Whether Refresh may be pressed: a provider that holds a sign-in is not reading at the moment.
+    ///
+    /// Before any provider holds a sign-in there is nothing a refresh may read. A provider that is reading is
+    /// not read twice, so Refresh is off while every provider it could read is busy and stays on while one of
+    /// them is idle: a slow service does not keep the owner from refreshing the others.
+    ///
+    /// - Parameters:
+    ///   - codeRabbit: Whether the owner completed Use Chrome Sign-In for CodeRabbit, and whether it is reading.
+    ///   - providers: For each further provider, whether it holds a stored sign-in and whether it is reading.
+    static func refreshEnabled(codeRabbit: (enrolled: Bool, busy: Bool),
+                               providers: [(connected: Bool, busy: Bool)]) -> Bool {
+        (codeRabbit.enrolled && !codeRabbit.busy) || providers.contains { $0.connected && !$0.busy }
     }
 
     private func number(_ value: Double) -> String {
@@ -429,7 +520,7 @@ struct DailyActivityView: View {
                 .padding(.vertical, 5).padding(.horizontal, 8)
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
                 .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("RabbitBar.selectedDay")
+                .accessibilityIdentifier("MyUsage.selectedDay")
             }
         }
     }
@@ -538,7 +629,7 @@ struct DailyActivityView: View {
         .onTapGesture { selectedDate = day.date; graphFocused = true }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(dateName(day.date, includeYear: true)), \(eventLabel), \(day.within) within limit, \(day.limited) rate limited, \(day.credits) continued with credits")
-        .accessibilityIdentifier("RabbitBar.day." + day.date)
+        .accessibilityIdentifier("MyUsage.day." + day.date)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { selectedDate = day.date }
     }

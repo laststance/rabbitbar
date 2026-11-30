@@ -1,0 +1,10 @@
+{
+  "amount": -44,
+  "currency": "USD",
+  "tranches": [],
+  "promo_tranches": [
+    {"id": "fake-promo", "name": "API credit (Ultra)", "remaining_amount_minor_units": 20000, "currency": "USD",
+     "shown_expires_at": "2026-12-16T00:00:00.000Z", "expires_at": "2026-12-17T00:00:00Z",
+     "granted_amount_minor_units": 20000, "granted_at": "2026-11-13T00:00:00Z"}
+  ]
+}

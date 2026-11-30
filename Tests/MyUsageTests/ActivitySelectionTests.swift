@@ -1,5 +1,5 @@
 import XCTest
-@testable import RabbitBar
+@testable import MyUsage
 
 final class ActivitySelectionTests: XCTestCase {
     @MainActor func testDateRangeNamesBothYearsAcrossNewYearAndOnlyOneYearWithinTheSameYear() {
