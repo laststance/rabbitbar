@@ -169,6 +169,9 @@ struct ProviderRemoval: Equatable {
     /// What ``ProviderModel/remove(_:)`` is called with: the card's id.
     let id: String
     let title: String
+    /// Whether the item can be chosen now. It is off while a press of the provider's button runs, which could
+    /// store the account again.
+    var enabled = true
 }
 
 /// The button a section offers besides the provider's own, after a press that could not read a sign-in.
@@ -265,14 +268,16 @@ enum ProviderOffer: Equatable {
 
     /// The … menu's items that forget an account: one per card, and for a single-account provider that holds a
     /// sign-in without a card, one that forgets that sign-in, so that nothing stays stored that the popover
-    /// cannot reach. A single-account provider forgets its one account whatever id it is given.
+    /// cannot reach. A single-account provider forgets its one account whatever id it is given. While a press runs
+    /// the items are off: a removal chosen then would wait for the press and show nothing until it ended.
     var removals: [ProviderRemoval] {
         if connected, cards.isEmpty, text.addHint == nil {
-            return [ProviderRemoval(id: id, title: text.removeTitle(text.name))]
+            return [ProviderRemoval(id: id, title: text.removeTitle(text.name), enabled: !pressing)]
         }
         // A menu item has one line, so the line that tells two cards apart follows the title there.
         return cards.map { card in
-            ProviderRemoval(id: card.id, title: text.removeTitle(card.subtitle.map { "\(card.title) · \($0)" } ?? card.title))
+            ProviderRemoval(id: card.id, title: text.removeTitle(card.subtitle.map { "\(card.title) · \($0)" } ?? card.title),
+                            enabled: !pressing)
         }
     }
 

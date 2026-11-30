@@ -114,6 +114,7 @@ struct PopoverView: View {
                     Divider()
                     ForEach(removable, id: \.1.id) { provider, removal in
                         Button(removal.title) { provider.remove(removal.id) }
+                            .disabled(!removal.enabled)
                     }
                 }
                 Divider()

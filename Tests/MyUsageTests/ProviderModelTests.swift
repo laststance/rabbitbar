@@ -257,6 +257,27 @@ private final class DiagnosticSink {
         XCTAssertFalse(model.connected)
     }
 
+    // Value: protects=the … menu's Remove items are off while a press runs and on again once it has ended;
+    //   fails_when=a Remove chosen during a press waits unseen, and the card and the item look unchanged until the
+    //   press ends; why_new=issue #16, from the outside design review of #15; seam=none; no_claim=the drawn menu
+    func testTheRemoveItemsAreOffWhileAPressRuns() async {
+        // Arrange
+        let source = ControlledSource(connected(["a", "b"]))
+        let model = makeModel(source)
+        await model.restore().value
+
+        // Act
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+        let whileThePressRuns = model.removals.map(\.enabled)
+        source.finishConnect(ProviderOutcome(snapshot: connected(["a", "b"]), result: .renewed(count: 2, unchecked: 0)))
+        await press.value
+
+        // Assert
+        XCTAssertEqual(whileThePressRuns, [false, false])
+        XCTAssertEqual(model.removals.map(\.enabled), [true, true])
+    }
+
     // Value: protects=a press shows in the section from the click on, also while it waits for a refresh that
     //   is still running; fails_when=the click looks as if nothing happened and the macOS prompt appears much
     //   later; why_new=found by the pre-landing review: the press showed only once the refresh had ended;
