@@ -35,7 +35,11 @@ enum MuseUsage {
     /// The longest script file a discovery accepts. A longer one is cut off while it arrives and skipped, so
     /// eight files fetched together hold 16 MB at most.
     static let chunkByteLimit = 2 * 1024 * 1024
-    /// The most script text one discovery collects before it gives up, checked after every batch.
+    /// The longest signed-in page a discovery accepts. A longer one is cut off while it arrives, and the search
+    /// ends as `muse_action`: no build's page is that long.
+    static let pageByteLimit = 2 * 1024 * 1024
+    /// The most script text one discovery reads before it gives up, the settings module's files included. It is
+    /// checked after each batch of the page's files and before each batch of the settings module's.
     static let discoveryByteLimit = 8 * 1024 * 1024
 
     /// The words of the Muse section.
@@ -131,11 +135,23 @@ enum MuseUsage {
 
     /// The script files a text names, once each and in the order they appear.
     ///
+    /// - Parameters:
+    ///   - text: A page or a script file.
+    ///   - limit: How many paths to collect at most. The scan of the text stops at the last one.
     /// - Returns: Paths below `/_next/`, such as `static/immutable/chunks/0_r6bk9hmz9bl.js`.
-    static func chunkPaths(in text: String) -> [String] {
+    static func chunkPaths(in text: String, limit: Int = .max) -> [String] {
+        guard limit > 0, let expression = try? NSRegularExpression(pattern: #"static/(?:immutable/)?chunks/[\w~.-]+\.js"#) else {
+            return []
+        }
         var seen: Set<String> = []
-        return matches(of: #"static/(?:immutable/)?chunks/[\w~.-]+\.js"#, in: text, group: 0)
-            .filter { seen.insert($0).inserted }
+        var paths: [String] = []
+        expression.enumerateMatches(in: text, options: [], range: NSRange(text.startIndex..., in: text)) { match, _, stop in
+            guard let match, let range = Range(match.range, in: text) else { return }
+            let path = String(text[range])
+            if seen.insert(path).inserted { paths.append(path) }
+            if paths.count >= limit { stop.pointee = true }
+        }
+        return paths
     }
 
     /// The number of the module whose import preloads the settings dialog's data.
@@ -360,6 +376,8 @@ actor MuseSession: QuotaSource {
         guard generation == started else { return ProviderOutcome(snapshot: current()) }
         switch outcome {
         case .subscription(let subscription):
+            // muse.ai answered, so a wait that an earlier 429 asked for is over.
+            retryAfter = nil
             store(StoredReading(card: MuseUsage.card(subscription, now: clock()), problem: nil))
             return ProviderOutcome(snapshot: current(), events: [ProviderEvent(account: nil, code: .ready, detail: nil)])
         case .signedOut:
@@ -477,6 +495,15 @@ actor MuseSession: QuotaSource {
         return clock() >= until
     }
 
+    /// Holds back the reads the owner did not ask for until the wait a 429 asked for has passed.
+    ///
+    /// Of two waits the later end holds. A read that gets a subscription ends the wait, in
+    /// ``refresh(_:now:)`` and ``connect(now:)``.
+    private func holdReads(until end: Date?) {
+        guard let end else { return }
+        retryAfter = max(retryAfter ?? end, end)
+    }
+
     private enum Asked {
         /// The action id belongs to an earlier deploy.
         case stale
@@ -500,7 +527,7 @@ actor MuseSession: QuotaSource {
             do { return .settled(.subscription(try MuseUsage.subscription(fromFlight: reply.body, now: clock()))) }
             catch { return .settled(.problem(.formatChanged(rule: ProviderRule.museResponse.rawValue))) }
         case 429:
-            retryAfter = CodeRabbitSession.retryDate(reply.header("Retry-After"), now: clock())
+            holdReads(until: CodeRabbitSession.retryDate(reply.header("Retry-After"), now: clock()))
             return .settled(.problem(.unavailable(status: "429")))
         default:
             return .settled(.problem(.unavailable(status: "\(reply.status)")))
@@ -525,35 +552,48 @@ actor MuseSession: QuotaSource {
     ///        ──▶ that entry's script files ──▶ the id beside "fetchSubscriptionAction"
     /// ```
     ///
-    /// A search that read every file and found no action ends as `muse_action`. A search that the network kept
+    /// A search that read every file and found no action ends as `muse_action`, and so does one that met a page
+    /// longer than 2 MB or read more than 8 MB of script text. A search that the network kept
     /// a file from ends as that network problem: it says nothing about muse.ai's build. Either way
     /// ``read(cookie:mayDiscover:since:)`` holds the next search back for a while. A Disconnect during the search
     /// stops it before its next batch of script files.
     private func discover(cookie: String, since started: Int) async -> Discovery {
         let failed = Discovery.problem(.formatChanged(rule: ProviderRule.museAction.rawValue))
         let deadline = clock().addingTimeInterval(Self.discoveryLimit)
+        // The latest end of a wait that a 429 on the page or on a script file asked for. It holds back the reads
+        // the owner did not ask for, as one on the action does, whatever the search ends with.
+        var waitAsked: Date?
+        defer { holdReads(until: waitAsked) }
         let page: HTTPReply
-        do { page = try await transport.send(MuseUsage.pageRequest(cookie: cookie), timeout: Self.requestLimit) }
-        catch { return .problem(.offline) }
+        do {
+            page = try await transport.send(MuseUsage.pageRequest(cookie: cookie), timeout: Self.requestLimit,
+                                            maxBytes: MuseUsage.pageByteLimit)
+        } catch TransportError.tooLarge {
+            return failed
+        } catch {
+            return .problem(.offline)
+        }
         if page.isBotChallenge { return .problem(.unavailable(status: "challenge")) }
         if MuseUsage.isSignedOut(page) { return .signedOut }
+        if page.status == 429 { waitAsked = CodeRabbitSession.retryDate(page.header("Retry-After"), now: clock()) }
         guard page.status == 200 else { return .problem(.unavailable(status: "\(page.status)")) }
 
-        let paths = Array(MuseUsage.chunkPaths(in: String(decoding: page.body, as: UTF8.self)).prefix(MuseUsage.pageChunkLimit))
+        let paths = MuseUsage.chunkPaths(in: String(decoding: page.body, as: UTF8.self), limit: MuseUsage.pageChunkLimit)
         var text = ""
+        // What the search has read of script files, the settings module's included.
+        var bytesRead = 0
         // The first script file the network kept back. With one, a search that finds nothing proves nothing.
         var keptBack: QuotaProblem?
-        // The longest wait a 429 on a script file asked for.
-        var waitAsked: Date?
         for start in stride(from: 0, to: paths.count, by: MuseUsage.batchSize) {
             guard clock() < deadline else { return .problem(.offline) }
             guard generation == started else { return .stopped }
             let batch = await chunks(Array(paths[start..<min(start + MuseUsage.batchSize, paths.count)]))
             keptBack = keptBack ?? batch.keptBack
             waitAsked = [waitAsked, batch.retryAfter].compactMap { $0 }.max()
+            bytesRead += batch.bodies.reduce(0) { $0 + $1.utf8.count }
+            // More text than any build's scripts hold means the search has gone wrong.
+            guard bytesRead <= MuseUsage.discoveryByteLimit else { return failed }
             text += "\n" + batch.bodies.joined(separator: "\n")
-            // More text than any build's page scripts hold means the search has gone wrong.
-            guard text.utf8.count <= MuseUsage.discoveryByteLimit else { return failed }
             // The loader entry may arrive in a later batch than the module's number.
             guard let module = MuseUsage.settingsModule(in: text),
                   let loader = MuseUsage.loaderPaths(for: module, in: text) else { continue }
@@ -561,9 +601,11 @@ actor MuseSession: QuotaSource {
             for begin in stride(from: 0, to: settings.count, by: MuseUsage.batchSize) {
                 guard clock() < deadline else { return .problem(.offline) }
                 guard generation == started else { return .stopped }
+                guard bytesRead <= MuseUsage.discoveryByteLimit else { return failed }
                 let found = await chunks(Array(settings[begin..<min(begin + MuseUsage.batchSize, settings.count)]))
                 keptBack = keptBack ?? found.keptBack
                 waitAsked = [waitAsked, found.retryAfter].compactMap { $0 }.max()
+                bytesRead += found.bodies.reduce(0) { $0 + $1.utf8.count }
                 for body in found.bodies {
                     if let action = MuseUsage.actionID(in: body) { return .action(action) }
                 }
@@ -572,8 +614,6 @@ actor MuseSession: QuotaSource {
         }
         // Nothing was found. With every file read, the site changed; with a file kept back, that is not known.
         guard let keptBack else { return failed }
-        // A 429 on a script file holds back the reads the owner did not ask for, as one on the action does.
-        if let waitAsked { retryAfter = waitAsked }
         return .problem(keptBack)
     }
 

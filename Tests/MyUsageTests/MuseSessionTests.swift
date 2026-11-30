@@ -19,6 +19,9 @@ private final class FakeMuse: @unchecked Sendable {
     private var namesNoSubscriptionAction = false
     private var lostScriptFiles: Set<String> = []
     private var scriptFileReplies: [String: HTTPReply] = [:]
+    private var pageReply: HTTPReply?
+    private var pageIsOversized = false
+    private var settingsPadding = (files: 0, bytesEach: 0)
 
     /// The used share and the reset time the subscription answers with.
     var percentUsed = 9
@@ -58,6 +61,18 @@ private final class FakeMuse: @unchecked Sendable {
     }
     /// Runs when the page is fetched, for a test that lets time pass during a search.
     func whenThePageIsFetched(_ work: @escaping @Sendable () -> Void) { lock.withLock { onPage = work } }
+    /// The signed-in page is answered with this status and these headers, and without a body.
+    func answerThePage(withStatus status: Int, headers: [String: String] = [:]) {
+        lock.withLock { pageReply = HTTPReply(status: status, headers: headers) }
+    }
+    /// The page is answered as the deploy has it again.
+    func deliverThePage() { lock.withLock { pageReply = nil } }
+    /// The signed-in page grows past 2 MB after the script files it names.
+    func makeThePageLongerThanTheSearchAccepts() { lock.withLock { pageIsOversized = true } }
+    /// The settings module lists this many files of this size first, none of which names the action.
+    func padTheSettingsModule(files: Int, bytesEach: Int) {
+        lock.withLock { settingsPadding = (files: files, bytesEach: bytesEach) }
+    }
 
     var transport: ScriptedSiteTransport {
         ScriptedSiteTransport { [self] request in try answer(request) }
@@ -79,21 +94,24 @@ private final class FakeMuse: @unchecked Sendable {
             return HTTPReply(status: 200, body: Data(body.utf8))
         }
         if path == "/" {
-            let (known, work, oversized) = lock.withLock { () -> (Bool, (@Sendable () -> Void)?, Bool) in
+            let (known, work, oversized, scripted, long) = lock.withLock { () -> (Bool, (@Sendable () -> Void)?, Bool, HTTPReply?, Bool) in
                 pages += 1
-                return (signedIn.contains(cookie ?? ""), onPage, namesOversizedChunk)
+                return (signedIn.contains(cookie ?? ""), onPage, namesOversizedChunk, pageReply, pageIsOversized)
             }
             work?()
+            if let scripted { return scripted }
             // A visitor muse.ai does not know gets its public page, with status 200 and without the app's scripts.
             guard known else {
                 return HTTPReply(status: 200, body: Data(#"<script src="/_next/static/chunks/public.js"></script>"#.utf8))
             }
             let first = oversized ? #"<script src="/_next/static/chunks/oversized.js"></script>"# : ""
-            return HTTPReply(status: 200, body: Data((first + #"<script src="/_next/static/chunks/app.js"></script><script src="/_next/static/chunks/loader.js"></script>"#).utf8))
+            // One byte more than 2 MB of markup follows the scripts of an oversized page.
+            let rest = long ? String(repeating: " ", count: 2 * 1024 * 1024 + 1) : ""
+            return HTTPReply(status: 200, body: Data((first + #"<script src="/_next/static/chunks/app.js"></script><script src="/_next/static/chunks/loader.js"></script>"# + rest).utf8))
         }
-        let (valid, lost, scripted) = lock.withLock { () -> (String, Bool, HTTPReply?) in
+        let (valid, lost, scripted, padding) = lock.withLock { () -> (String, Bool, HTTPReply?, (files: Int, bytesEach: Int)) in
             chunkCookies.append(cookie)
-            return (action, lostScriptFiles.contains(path), scriptFileReplies[path])
+            return (action, lostScriptFiles.contains(path), scriptFileReplies[path], settingsPadding)
         }
         // The network kept the file back: no reply at all, or a status without a body.
         if lost { throw URLError(.timedOut) }
@@ -102,7 +120,8 @@ private final class FakeMuse: @unchecked Sendable {
         case "/_next/static/chunks/app.js":
             return HTTPReply(status: 200, body: Data(#"e.A(434304).then(({preloadHatchSettingsData:e})=>e({}))"#.utf8))
         case "/_next/static/chunks/loader.js":
-            return HTTPReply(status: 200, body: Data(#"},56115,s=>{s.v(t=>Promise.all(["static/chunks/other.js"]))},434304,s=>{s.v(t=>Promise.all(["static/chunks/settings.js"].map(t=>s.l(t))))}"#.utf8))
+            let pads = (0..<padding.files).map { #""static/chunks/pad\#($0).js","# }.joined()
+            return HTTPReply(status: 200, body: Data(#"},56115,s=>{s.v(t=>Promise.all(["static/chunks/other.js"]))},434304,s=>{s.v(t=>Promise.all([\#(pads)"static/chunks/settings.js"].map(t=>s.l(t))))}"#.utf8))
         case "/_next/static/chunks/settings.js":
             // After a rename the file still creates a server reference, under a name the search does not look for.
             let name = lock.withLock { namesNoSubscriptionAction } ? "fetchPlanAction" : "fetchSubscriptionAction"
@@ -113,6 +132,8 @@ private final class FakeMuse: @unchecked Sendable {
             // One byte more than 2 MB.
             let decoy = #"e.A(999999).then(({preloadHatchSettingsData:e})=>e({}))"#
             return HTTPReply(status: 200, body: Data((decoy + String(repeating: " ", count: 2 * 1024 * 1024 + 1 - decoy.utf8.count)).utf8))
+        case let pad where pad.hasPrefix("/_next/static/chunks/pad"):
+            return HTTPReply(status: 200, body: Data(String(repeating: " ", count: padding.bytesEach).utf8))
         default:
             return HTTPReply(status: 404)
         }
@@ -676,6 +697,94 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(requestsWhileWaiting - requestsAfterTheSearch, 0)
         XCTAssertEqual(afterwards.snapshot.problems, [:])
         XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), secondAction)
+    }
+
+    // Value: protects=a 429 on the signed-in page holds back the reads the owner did not ask for as long as
+    //   muse.ai asked, also past the half hour after which a failed search may run again; fails_when=the
+    //   schedule loads the page again before muse.ai's wait is over; why_new=issue #21, found by the review of
+    //   #15; seam=none; no_claim=muse.ai's real limits (scripted)
+    func testARateLimitOnThePageHoldsTheUnaskedReadsBackAsLongAsMuseAsked() async {
+        // Arrange: muse.ai deploys and answers its page with 429 for 50 minutes.
+        let fakes = await connected()
+        fakes.site.deploy(secondAction)
+        fakes.site.answerThePage(withStatus: 429, headers: ["Retry-After": "3000"])
+
+        // Act
+        let limited = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        fakes.site.deliverThePage()
+        let requestsAfterTheSearch = fakes.site.pageRequests + fakes.site.postedActions.count
+        fakes.clock.advance(31 * 60)
+        let waiting = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        let requestsWhileWaiting = fakes.site.pageRequests + fakes.site.postedActions.count
+        fakes.clock.advance(3000 - 31 * 60)
+        let afterwards = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(limited.snapshot.problems, ["muse": .unavailable(status: "429")])
+        XCTAssertEqual(waiting.snapshot.problems, ["muse": .unavailable(status: "429")])
+        XCTAssertEqual(requestsWhileWaiting - requestsAfterTheSearch, 0)
+        XCTAssertEqual(afterwards.snapshot.problems, [:])
+        XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), secondAction)
+    }
+
+    // Value: protects=a signed-in page longer than 2 MB ends the search as muse_action before any script file
+    //   is fetched; fails_when=the page is read whatever its size and every path it names is collected;
+    //   why_new=issue #21, found by the review of #15; seam=none; no_claim=real downloads (the scripted
+    //   transport refuses the body as the real one does)
+    func testAPageLongerThanTwoMegabytesEndsTheSearchAsAChangedSite() async {
+        // Arrange
+        let fakes = await connected()
+        fakes.site.deploy(secondAction)
+        fakes.site.makeThePageLongerThanTheSearchAccepts()
+        let filesBefore = fakes.site.cookiesSentWithChunks.count
+
+        // Act
+        let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+        XCTAssertEqual(fakes.site.cookiesSentWithChunks.count - filesBefore, 0)
+    }
+
+    // Value: protects=the settings module's script files count toward the 8 MB a search reads at most; past
+    //   it the search stops before its next batch and ends as muse_action; fails_when=a settings module of many
+    //   large files is downloaded past that limit; why_new=found by Devin Review on #15; seam=none;
+    //   no_claim=muse.ai's real script files (scripted)
+    func testTheSettingsModulesScriptFilesCountTowardTheEightMegabytesASearchReads() async {
+        // Arrange: muse.ai deploys, and its settings module lists eight files of 1.1 MB before the one that names
+        // the action.
+        let fakes = await connected()
+        fakes.site.deploy(secondAction)
+        fakes.site.padTheSettingsModule(files: 8, bytesEach: 1_100_000)
+
+        // Act
+        let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+        XCTAssertNil(fakes.defaults.string(forKey: MuseSession.actionKey))
+    }
+
+    // Value: protects=a Refresh that reads during a 429 wait ends the wait, so the next scheduled read asks
+    //   muse.ai again; fails_when=the old wait marks the card that was just read as unavailable without asking;
+    //   why_new=found by Devin Review on #15; seam=none; no_claim=muse.ai's real limits (scripted)
+    func testARefreshThatReadsDuringARateLimitWaitEndsTheWait() async {
+        // Arrange: muse.ai answers with 429 and asks for ten minutes, then answers again.
+        let fakes = await connected()
+        fakes.site.answerPosts(with: HTTPReply(status: 429, headers: ["Retry-After": "600"]))
+        _ = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        fakes.site.answerPosts(with: nil)
+
+        // Act
+        let refreshed = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+        fakes.clock.advance(60)
+        let postsBefore = fakes.site.postedActions.count
+        let scheduled = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(refreshed.snapshot.problems, [:])
+        XCTAssertEqual(scheduled.snapshot.problems, [:])
+        XCTAssertEqual(fakes.site.postedActions.count - postsBefore, 1)
     }
 
     // Value: protects=Disconnect deletes the sign-in and the reading; fails_when=the Keychain item or the
