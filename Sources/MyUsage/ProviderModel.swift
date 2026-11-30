@@ -106,8 +106,20 @@ protocol QuotaSource: Sendable {
     func connect(now: Date) async -> ProviderOutcome
     /// Reads every stored account again with its stored sign-in.
     func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome
+    /// Reads every stored account again, and hands `progress` the state to show each time one account's read has
+    /// ended, so that a slow account does not hold back the cards of the others. ``ProviderModel`` calls it.
+    func refresh(_ trigger: ReadTrigger, now: Date,
+                 progress: @escaping @MainActor @Sendable (ProviderSnapshot) -> Void) async -> ProviderOutcome
     /// Forgets one account: its sign-in and its card, or neither when the Keychain keeps the sign-in.
     func remove(_ id: String) async -> RemovalOutcome
+}
+
+extension QuotaSource {
+    /// A source with one account has nothing to show before its read ends, so it reads as ``refresh(_:now:)``.
+    func refresh(_ trigger: ReadTrigger, now: Date,
+                 progress: @escaping @MainActor @Sendable (ProviderSnapshot) -> Void) async -> ProviderOutcome {
+        await refresh(trigger, now: now)
+    }
 }
 
 /// The words and the address of one provider's section.
@@ -343,7 +355,10 @@ enum ProviderOffer: Equatable {
         let started = Task { [weak self, source] in
             guard let self else { return }
             let begun = DispatchTime.now().uptimeNanoseconds
-            let outcome = await source.refresh(trigger, now: self.now())
+            let outcome = await source.refresh(trigger, now: self.now()) { [weak self] snapshot in
+                // Each account's card changes as soon as its own read has ended.
+                self?.show(snapshot)
+            }
             self.show(outcome.snapshot)
             self.log(outcome.events, trigger: trigger, since: begun)
             self.lastReadEnded = self.now()

@@ -562,37 +562,53 @@ actor ClaudeConsoleAccounts: QuotaSource {
     }
 
     func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome {
+        await refresh(trigger, now: now, progress: { _ in })
+    }
+
+    /// Reads every stored account at the same time, each with its own sign-in and its own request limits.
+    ///
+    /// Each account's result is written as soon as its read ends and handed to `progress`, so one slow account does
+    /// not hold back the other cards. The cards keep the order of the stored list, and so do the events.
+    func refresh(_ trigger: ReadTrigger, now: Date,
+                 progress: @escaping @MainActor @Sendable (ProviderSnapshot) -> Void) async -> ProviderOutcome {
         var events: [ProviderEvent] = []
-        for account in list() {
-            // A 429 holds back every read the owner did not ask for.
-            if let until = retryAfter[account.id], clock() < until, trigger != .refresh {
-                if let position = list().firstIndex(where: { $0.id == account.id }) {
-                    events.append(ProviderEvent(account: position + 1, code: .unavailable, detail: "status=429"))
+        await withTaskGroup(of: (StoredAccount, Reading?).self) { group in
+            for account in list() {
+                // A 429 holds back every read the owner did not ask for.
+                if let until = retryAfter[account.id], clock() < until, trigger != .refresh {
+                    if let position = list().firstIndex(where: { $0.id == account.id }) {
+                        events.append(ProviderEvent(account: position + 1, code: .unavailable, detail: "status=429"))
+                    }
+                    continue
                 }
-                continue
+                group.addTask { (account, await self.read(account)) }
             }
-            // The account may have been removed while a request was on its way; then the read stopped and its
-            // result is dropped.
-            guard let outcome = await read(account),
-                  let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
-            update { accounts in
-                guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+            for await (account, outcome) in group {
+                // The account may have been removed while a request was on its way; then the read stopped and its
+                // result is dropped.
+                guard let outcome, let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
+                update { accounts in
+                    guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+                    switch outcome {
+                    case .card(let card, let email):
+                        accounts[index].card = card
+                        accounts[index].email = email ?? accounts[index].email
+                        accounts[index].problem = nil
+                    case .problem(let problem):
+                        accounts[index].problem = problem
+                    }
+                }
                 switch outcome {
-                case .card(let card, let email):
-                    accounts[index].card = card
-                    accounts[index].email = email ?? accounts[index].email
-                    accounts[index].problem = nil
+                case .card:
+                    events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
                 case .problem(let problem):
-                    accounts[index].problem = problem
+                    events.append(ProviderEvent(account: position + 1, code: problem.logCode, detail: problem.logDetail))
                 }
-            }
-            switch outcome {
-            case .card:
-                events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
-            case .problem(let problem):
-                events.append(ProviderEvent(account: position + 1, code: problem.logCode, detail: problem.logDetail))
+                await progress(current())
             }
         }
+        // The reads end in any order; the log names the accounts in the order of their cards.
+        events.sort { ($0.account ?? 0) < ($1.account ?? 0) }
         return ProviderOutcome(snapshot: current(), events: events)
     }
 

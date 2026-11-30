@@ -569,6 +569,79 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         }
     }
 
+    /// Adds accounts a and b with $200.00 left each. At a refresh a's credits wait at the returned gate until the
+    /// test opens it, and b's answer at once with $50.00 left.
+    private func accountsWithASlowFirstAccount() async -> (ClaudeConsoleAccounts, Gate, ManualClock) {
+        let all = routes(cookieA, orgA).merging(routes(cookieB, orgB)) { $1 }
+        let scripted = transport(all)
+        let hooked = HookedSiteTransport(scripted)
+        let clock = ManualClock()
+        let accounts = ClaudeConsoleAccounts(defaults: isolatedDefaults(), secrets: CountingSecretStore(),
+                                             cookies: ScriptedSiteCookieStore([session("a"), session("b")]),
+                                             transport: hooked, userAgent: "MyUsage/9.9.9", clock: { clock.now })
+        _ = await accounts.connect(now: clock.now)
+        scripted.answer(routeHandler(all.merging(
+            ["\(cookieB) /api/organizations/\(orgB)/prepaid/credits": credits(left: 5_000)]) { $1 }))
+        let gate = Gate()
+        let slowPath = "/api/organizations/\(orgA)/prepaid/credits"
+        hooked.beforeAnswering { request in
+            if request.url?.path == slowPath { await gate.wait() }
+        }
+        return (accounts, gate, clock)
+    }
+
+    /// What is left on the first row of each card, in the order of the cards.
+    private func leftOnEachCard(_ cards: [QuotaCard]) -> [String] {
+        cards.map { card in
+            guard case .meter(_, _, let value, _, _) = card.lines.first else { return "" }
+            return value
+        }
+    }
+
+    // Value: protects=one slow account does not hold back the other cards: each card changes as soon as its own
+    //   read has ended, in its own place; fails_when=the accounts are read one after the other, or the section
+    //   shows nothing until the last read ends; why_new=issue #16; seam=none; no_claim=real network timing
+    //   (account a's request waits at a gate that the test opens)
+    @MainActor func testASlowAccountDoesNotHoldBackTheOtherAccountsCard() async throws {
+        // Arrange
+        let (accounts, gate, clock) = await accountsWithASlowFirstAccount()
+        let model = ProviderModel(source: accounts, text: ClaudeConsole.text, now: { clock.now },
+                                  openInChrome: { _ in .opened }, openSettings: { _ in true }, version: "9.9.9",
+                                  recordDiagnostic: { _ in })
+        await model.restore().value
+
+        // Act
+        let read = try XCTUnwrap(model.refresh())
+        await settle { self.leftOnEachCard(model.cards) == ["$200.00 left", "$50.00 left"] }
+        let whileAWaits = leftOnEachCard(model.cards)
+        gate.open()
+        await read.value
+
+        // Assert
+        XCTAssertEqual(whileAWaits, ["$200.00 left", "$50.00 left"])
+        XCTAssertEqual(model.cards.map(\.id), [orgA, orgB])
+    }
+
+    // Value: protects=the log lines of a refresh name the accounts in the order of their cards, also when a later
+    //   account's read ends first; fails_when=the lines follow the order in which the reads ended;
+    //   why_new=issue #16: the reads now run at the same time; seam=none; no_claim=the unified log itself
+    @MainActor func testTheLogOfARefreshKeepsTheOrderOfTheCardsWhenALaterAccountEndsFirst() async {
+        // Arrange
+        let (accounts, gate, clock) = await accountsWithASlowFirstAccount()
+        var shown: [ProviderSnapshot] = []
+
+        // Act: b's read ends and is shown before a's request is let through.
+        let refresh = Task { await accounts.refresh(.refresh, now: clock.now) { shown.append($0) } }
+        await settle { !shown.isEmpty }
+        gate.open()
+        let outcome = await refresh.value
+
+        // Assert
+        XCTAssertEqual(leftOnEachCard(shown.first?.cards ?? []), ["$200.00 left", "$50.00 left"])
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .ready, detail: nil),
+                                        ProviderEvent(account: 2, code: .ready, detail: nil)])
+    }
+
     // Value: protects=an ended sign-in dims that account only and keeps its last reading; fails_when=the
     //   other account's card changes or the reading disappears; why_new=new provider; seam=none; no_claim=the Console's real status codes
     func testAnEndedSignInMarksThatAccountOnlyAndKeepsItsLastReading() async {
@@ -862,5 +935,36 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         // Assert
         XCTAssertEqual(readsAfterThePress, 1)
         XCTAssertEqual(fakes.cookies.readCount, 1)
+    }
+}
+
+/// A gate that scripted requests wait at until the test opens it, so that a test can hold one account's read on
+/// its way while another's ends.
+private final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    /// Returns once ``open()`` was called, at once when it already was.
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let passes = lock.withLock { () -> Bool in
+                if isOpen { return true }
+                waiting.append(continuation)
+                return false
+            }
+            if passes { continuation.resume() }
+        }
+    }
+
+    /// Lets every waiting request through, and every later one.
+    func open() {
+        let released = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            isOpen = true
+            let released = waiting
+            waiting = []
+            return released
+        }
+        released.forEach { $0.resume() }
     }
 }
