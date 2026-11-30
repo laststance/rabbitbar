@@ -105,6 +105,7 @@ final class CountingSecretStore: SecretStore, @unchecked Sendable {
     private var counted = 0
     private var saveError: VaultError?
     private var loadError: VaultError?
+    private var deleteError: VaultError?
 
     /// The number of loads, saves and deletes so far.
     var callCount: Int { lock.withLock { counted } }
@@ -117,6 +118,8 @@ final class CountingSecretStore: SecretStore, @unchecked Sendable {
 
     func failSaves(with error: VaultError?) { lock.withLock { saveError = error } }
     func failLoads(with error: VaultError?) { lock.withLock { loadError = error } }
+    /// Makes every delete fail and keep the item, as macOS does when the owner denies the change.
+    func failDeletes(with error: VaultError?) { lock.withLock { deleteError = error } }
     func drop(_ account: String) { lock.withLock { items[account] = nil } }
 
     func load(_ account: String) throws -> Data? {
@@ -136,8 +139,9 @@ final class CountingSecretStore: SecretStore, @unchecked Sendable {
     }
 
     func delete(_ account: String) throws {
-        lock.withLock {
+        try lock.withLock {
             counted += 1
+            if let deleteError { throw deleteError }
             items[account] = nil
         }
     }
@@ -165,6 +169,7 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
     private var refreshWaiters: [CheckedContinuation<ProviderOutcome, Never>] = []
     private var connectWaiters: [CheckedContinuation<ProviderOutcome, Never>] = []
     private var log: [String] = []
+    private var keptSignIn: ProviderEvent?
 
     init(_ stored: ProviderSnapshot = ProviderSnapshot()) { self.stored = stored }
 
@@ -198,13 +203,18 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
         }
     }
 
-    func remove(_ id: String) async -> ProviderSnapshot {
+    /// Makes every removal that follows keep the account, as one whose sign-in the Keychain keeps, and report
+    /// this event.
+    func keepSignIns(reporting event: ProviderEvent?) { lock.withLock { keptSignIn = event } }
+
+    func remove(_ id: String) async -> RemovalOutcome {
         lock.withLock {
             log.append("remove:\(id)")
+            if let keptSignIn { return RemovalOutcome(snapshot: stored, kept: keptSignIn) }
             stored.cards.removeAll { $0.id == id }
             stored.problems[id] = nil
             stored.connected = !stored.cards.isEmpty
-            return stored
+            return RemovalOutcome(snapshot: stored)
         }
     }
 

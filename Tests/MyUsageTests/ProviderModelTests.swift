@@ -14,7 +14,8 @@ private final class DiagnosticSink {
         name: "Fake Provider", logName: "fake_provider", subtitle: "Credit", button: "Add Account",
         invitation: "Fake Provider can be shown here.", addHint: "To add another account, sign in to it in Chrome.",
         signInTitle: "Sign In to Fake Provider", signInURL: URL(string: "https://example.invalid/sign-in")!,
-        removeTitle: { "Remove \($0.title)" })
+        removeTitle: { "Remove \($0.title)" },
+        removalFailed: "The Keychain kept this fake sign-in, so the account stays.")
 
     /// A card of an obviously fake account.
     private func card(_ id: String, title: String = "fake-account@example.invalid") -> QuotaCard {
@@ -487,6 +488,30 @@ private final class DiagnosticSink {
         XCTAssertEqual(source.calls, ["snapshot", "remove:b"])
     }
 
+    // Value: protects=a Remove whose sign-in the Keychain keeps leaves the card, says what stayed and how to
+    //   try again, and writes one line with trigger=remove and the Keychain's status; fails_when=the card goes
+    //   while its sign-in stays in the Keychain with nothing on screen to remove it; why_new=issue #17, found
+    //   by the review of #15; seam=none; no_claim=the real Keychain (scripted source)
+    func testARemovalTheKeychainRefusesKeepsTheCardSaysWhatToDoAndWritesOneLine() async {
+        // Arrange
+        let log = DiagnosticSink()
+        let source = ControlledSource(connected(["a", "b"]))
+        let model = makeModel(source, log: log)
+        await model.restore().value
+        source.keepSignIns(reporting: ProviderEvent(account: 2, code: .unexpected, detail: "error=keychain:delete:-25244"))
+
+        // Act
+        await model.remove("b").value
+
+        // Assert
+        XCTAssertEqual(model.cards.map(\.id), ["a", "b"])
+        XCTAssertEqual(model.notice, "The Keychain kept this fake sign-in, so the account stays.")
+        XCTAssertEqual(log.entries.map(\.trigger), [.remove])
+        XCTAssertEqual(log.entries.map(\.outcome), [.unexpected])
+        XCTAssertEqual(log.entries.map(\.detail), ["error=keychain:delete:-25244"])
+        XCTAssertEqual(log.entries.map(\.account), [2])
+    }
+
     // Value: protects=each account's read writes one line that starts with provider= and names nothing that
     //   identifies the owner; fails_when=a title, an id or a cookie reaches the log; why_new=new log fields;
     //   seam=none; no_claim=the unified log itself
@@ -574,7 +599,8 @@ private final class DiagnosticSink {
         let single = ProviderText(
             name: "Fake Single", logName: "fake_single", subtitle: "Usage", button: "Connect Fake Single",
             invitation: "Fake Single can be shown here.", addHint: nil, signInTitle: "Sign In to Fake Single",
-            signInURL: URL(string: "https://example.invalid/sign-in")!, removeTitle: { _ in "Disconnect Fake Single" })
+            signInURL: URL(string: "https://example.invalid/sign-in")!, removeTitle: { _ in "Disconnect Fake Single" },
+            removalFailed: "The Keychain kept the fake single sign-in.")
         func model(_ text: ProviderText, _ snapshot: ProviderSnapshot) async -> ProviderModel {
             let model = ProviderModel(source: ControlledSource(snapshot), text: text, openInChrome: { _ in .opened },
                                       openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in })

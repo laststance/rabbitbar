@@ -43,7 +43,8 @@ enum MuseUsage {
         name: "Muse", logName: "muse", subtitle: "Weekly usage", button: "Connect Muse",
         invitation: "MyUsage can show your weekly Muse usage. It reads your muse.ai sign-in from Google Chrome when you press Connect Muse.",
         addHint: nil, signInTitle: "Sign In to Muse", signInURL: URL(string: "https://muse.ai")!,
-        removeTitle: { _ in "Disconnect Muse" })
+        removeTitle: { _ in "Disconnect Muse" },
+        removalFailed: "MyUsage couldn’t delete the Muse sign-in from the Keychain, so Muse stays connected. Choose Disconnect Muse again, and allow it if macOS asks.")
 
     // MARK: Results
 
@@ -319,7 +320,9 @@ actor MuseSession: QuotaSource {
                     try secrets.save(try JSONEncoder().encode(session), account: Self.secretName,
                                      label: "MyUsage Muse session")
                 } catch {
-                    forget()
+                    // The reading goes with the sign-in that could not be kept. A Keychain that also keeps the
+                    // previous item leaves Muse connected with that one.
+                    try? forget()
                     return ended(.unexpected(code: storeErrorCode(error)))
                 }
                 retryAfter = nil
@@ -358,9 +361,14 @@ actor MuseSession: QuotaSource {
         }
     }
 
-    func remove(_ id: String) async -> ProviderSnapshot {
-        forget()
-        return current()
+    func remove(_ id: String) async -> RemovalOutcome {
+        do {
+            try forget()
+        } catch {
+            return RemovalOutcome(snapshot: current(),
+                                  kept: ProviderEvent(account: nil, code: .unexpected, detail: "error=\(storeErrorCode(error))"))
+        }
+        return RemovalOutcome(snapshot: current())
     }
 
     // MARK: One read
@@ -609,8 +617,11 @@ actor MuseSession: QuotaSource {
     }
 
     /// Forgets the sign-in and the reading. The action id stays: it is a fact about muse.ai, not about the owner.
-    private func forget() {
-        try? secrets.delete(Self.secretName)
+    ///
+    /// - Throws: The Keychain's failure when it would not delete the sign-in. Then nothing is forgotten, so Muse
+    ///   stays connected and Disconnect Muse is still offered.
+    private func forget() throws {
+        try secrets.delete(Self.secretName)
         defaults.removeObject(forKey: Self.readingKey)
         defaults.removeObject(forKey: Self.connectedKey)
         retryAfter = nil

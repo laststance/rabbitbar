@@ -685,14 +685,33 @@ final class MuseSessionTests: XCTestCase {
         let fakes = await connected()
 
         // Act
-        let snapshot = await fakes.muse.remove("muse")
+        let removal = await fakes.muse.remove("muse")
         let afterRefresh = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(snapshot, ProviderSnapshot())
+        XCTAssertEqual(removal.snapshot, ProviderSnapshot())
+        XCTAssertNil(removal.kept)
         XCTAssertEqual(fakes.secrets.accounts, [])
         XCTAssertNil(fakes.defaults.data(forKey: MuseSession.readingKey))
         XCTAssertEqual(afterRefresh.events, [])
+    }
+
+    // Value: protects=a Disconnect whose sign-in the Keychain keeps leaves Muse connected with its card and
+    //   names the Keychain's status; fails_when=the card and Disconnect Muse go while the sign-in stays in the
+    //   Keychain; why_new=issue #17, found by the review of #15; seam=none; no_claim=the real Keychain (scripted store)
+    func testADisconnectWhoseSignInTheKeychainKeepsLeavesMuseConnected() async {
+        // Arrange
+        let fakes = await connected()
+        fakes.secrets.failDeletes(with: .failed(code: "keychain:delete:-25244"))
+
+        // Act
+        let removal = await fakes.muse.remove("muse")
+
+        // Assert
+        XCTAssertEqual(removal.snapshot.cards.map(\.id), ["muse"])
+        XCTAssertTrue(removal.snapshot.connected)
+        XCTAssertEqual(removal.kept, ProviderEvent(account: nil, code: .unexpected, detail: "error=keychain:delete:-25244"))
+        XCTAssertEqual(fakes.secrets.accounts, ["muse"])
     }
 
     // Value: protects=Muse disconnected while a read is on its way stays disconnected, with no card and no

@@ -105,7 +105,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 ### Cards that could not be refreshed, and the menu
 
 - A card that could not be refreshed stays, dimmed, with one sentence that says what to do and the date of its last reading. One account's failure does not change another account's card.
-- The **…** menu has **Launch at Login**, one **Remove …** item for each Console account, **Disconnect Muse**, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers.
+- The **…** menu has **Launch at Login**, one **Remove …** item for each Console account, **Disconnect Muse**, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
 
 ## States and log codes
 
@@ -120,7 +120,7 @@ The full path matters in zsh, where `log` alone is a command of the shell itself
 A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.3.0`.
 
 - `provider` is `coderabbit`, `claude_console` or `muse`. A Console line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
-- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in` and `waiting`. `sign_in` is a press of one of the three buttons.
+- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove` and `waiting`. `sign_in` is a press of one of the three buttons. `remove` is a **Remove …** or **Disconnect Muse** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`.
 - `outcome` is one of the log codes below. The Console and Muse write `ready`, `no_sign_in`, `sign_in_expired`, `permission_needed`, `chrome_data_blocked`, `format_changed`, `unavailable`, `offline` and `unexpected`.
 
 The table describes CodeRabbit's section. For the Console and Muse the same code means the same thing, the card or its section says what to do, and their rule names and statuses have [their own tables](#rules-and-statuses-of-the-console-and-muse).

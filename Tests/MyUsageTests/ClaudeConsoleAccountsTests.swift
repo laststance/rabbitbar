@@ -574,13 +574,32 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         let (fakes, _) = await twoAccounts()
 
         // Act
-        let snapshot = await fakes.accounts.remove(orgA)
+        let removal = await fakes.accounts.remove(orgA)
         let afterRefresh = await fakes.accounts.refresh(.refresh, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(snapshot.cards.map(\.id), [orgB])
+        XCTAssertEqual(removal.snapshot.cards.map(\.id), [orgB])
+        XCTAssertNil(removal.kept)
         XCTAssertEqual(fakes.secrets.accounts, ["claude-console:\(orgB)"])
         XCTAssertEqual(afterRefresh.snapshot.cards.map(\.id), [orgB])
+    }
+
+    // Value: protects=a Remove whose sign-in the Keychain keeps leaves that account listed, so it can be
+    //   removed again, and names the account's position and the Keychain's status; fails_when=the card goes
+    //   while its sign-in stays in the Keychain; why_new=issue #17, found by the review of #15; seam=none;
+    //   no_claim=the real Keychain (scripted store)
+    func testARemovalWhoseSignInTheKeychainKeepsLeavesTheAccountListed() async {
+        // Arrange
+        let (fakes, _) = await twoAccounts()
+        fakes.secrets.failDeletes(with: .failed(code: "keychain:delete:-25244"))
+
+        // Act
+        let removal = await fakes.accounts.remove(orgB)
+
+        // Assert
+        XCTAssertEqual(removal.snapshot.cards.map(\.id), [orgA, orgB])
+        XCTAssertEqual(removal.kept, ProviderEvent(account: 2, code: .unexpected, detail: "error=keychain:delete:-25244"))
+        XCTAssertEqual(fakes.secrets.accounts, ["claude-console:\(orgA)", "claude-console:\(orgB)"])
     }
 
     // Value: protects=an account removed while its refresh is on its way stays removed, with its Keychain

@@ -30,7 +30,8 @@ enum ClaudeConsole {
         invitation: "MyUsage can show the API credit of your Claude Console organizations. It reads your Console sign-in from Google Chrome when you press Add Account.",
         addHint: "To add another account, sign in to it in Chrome, then press Add Account.",
         signInTitle: "Sign In to Claude Console", signInURL: billingURL,
-        removeTitle: { "Remove \($0.title)" })
+        removeTitle: { "Remove \($0.title)" },
+        removalFailed: "MyUsage couldn’t delete this account’s sign-in from the Keychain, so the account stays. Choose Remove again, and allow it if macOS asks.")
 
     // MARK: Results
 
@@ -550,12 +551,21 @@ actor ClaudeConsoleAccounts: QuotaSource {
         return ProviderOutcome(snapshot: current(), events: events)
     }
 
-    func remove(_ id: String) async -> ProviderSnapshot {
-        // The record goes first, so a request that is still on the way finds no account to write to.
+    func remove(_ id: String) async -> RemovalOutcome {
+        // The sign-in goes first: an account whose sign-in the Keychain keeps stays listed, so that Remove is
+        // still offered for it. Nothing runs between the two steps, so a request that is still on its way finds
+        // either both or neither.
+        do {
+            try secrets.delete(Self.secretName(id))
+        } catch {
+            let position = list().firstIndex { $0.id == id }.map { $0 + 1 }
+            return RemovalOutcome(snapshot: current(),
+                                  kept: ProviderEvent(account: position, code: .unexpected,
+                                                      detail: "error=\(storeErrorCode(error))"))
+        }
         update { $0.removeAll { $0.id == id } }
-        try? secrets.delete(Self.secretName(id))
         retryAfter[id] = nil
-        return current()
+        return RemovalOutcome(snapshot: current())
     }
 
     // MARK: One account
