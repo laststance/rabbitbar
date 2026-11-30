@@ -152,7 +152,7 @@ With `format_changed` the card reads "… changed its data. MyUsage needs an upd
 | `console_organization_id` | Claude Console | A usable id for an organization that has API access. |
 | `console_credits` | Claude Console | The balance and the grants as one record. |
 | `console_amount` | Claude Console | A balance that is a whole number. |
-| `console_currency` | Claude Console | A currency of three letters. |
+| `console_currency` | Claude Console | A currency of three letters. A balance without a currency is read as US dollars. |
 | `console_exponent` | Claude Console | A number of decimal places from 0 to 4. |
 | `console_tranches` | Claude Console | A list of grants. |
 | `console_grant_amount` | Claude Console | A grant's granted and remaining amounts as whole numbers. |

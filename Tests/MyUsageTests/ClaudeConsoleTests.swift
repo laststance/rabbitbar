@@ -205,6 +205,26 @@ final class ClaudeConsoleTests: XCTestCase {
                                "console_currency", "console_exponent", "console_tranches", "console_grant_amount", nil])
     }
 
+    // Value: protects=only a missing or null currency is read as US dollars; a number, an object or an empty
+    //   text is a changed answer; fails_when=a card shows dollars for an answer MyUsage did not understand;
+    //   why_new=issue #20, found by the review of #15; seam=none; no_claim=the Console's real answers (synthetic)
+    func testOnlyAMissingCurrencyIsReadAsUSDollars() throws {
+        // Arrange
+        let unreadable = [#"{"amount": 1, "currency": 840}"#,
+                          #"{"amount": 1, "currency": {"code": "USD"}}"#,
+                          #"{"amount": 1, "currency": ""}"#]
+
+        // Act
+        let rules = unreadable.map(brokenRule)
+        let missing = try credits(#"{"amount": 1}"#).currency
+        let null = try credits(#"{"amount": 1, "currency": null}"#).currency
+        let lowerCase = try credits(#"{"amount": 1, "currency": " eur "}"#).currency
+
+        // Assert
+        XCTAssertEqual(rules, ["console_currency", "console_currency", "console_currency"])
+        XCTAssertEqual([missing, null, lowerCase], ["USD", "USD", "EUR"])
+    }
+
     // MARK: Label and requests
 
     // Value: protects=the account label is the e-mail of the signed-in account, and a signed-out answer gives

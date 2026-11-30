@@ -139,9 +139,15 @@ enum ClaudeConsole {
             throw FormatError(rule: .consoleCredits)
         }
         guard let amount = integer(object["amount"]) else { throw FormatError(rule: .consoleAmount) }
-        let currency = (text(object["currency"]) ?? "USD").uppercased()
-        guard currency.range(of: #"^[A-Z]{3}$"#, options: .regularExpression) != nil else {
-            throw FormatError(rule: .consoleCurrency)
+        // Only a missing currency means dollars. A field of another kind, or an empty one, is an answer MyUsage
+        // does not understand, and showing it in dollars could show the wrong money.
+        var currency = "USD"
+        if let field = object["currency"], !(field is NSNull) {
+            guard let code = (field as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                  code.range(of: #"^[A-Z]{3}$"#, options: .regularExpression) != nil else {
+                throw FormatError(rule: .consoleCurrency)
+            }
+            currency = code
         }
         var exponent = 2
         if let balance = object["balance"], !(balance is NSNull) {
