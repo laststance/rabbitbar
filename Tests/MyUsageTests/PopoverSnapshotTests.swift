@@ -203,7 +203,10 @@ import XCTest
         let outcomes: [(String, UsageOutcome)] = [
             ("09-sign-in-expired", .signInExpired),
             ("10-permission-needed", .permissionNeeded),
-            ("11-different-account", .differentAccount),
+            ("11-different-account", .differentAccount(.anotherAccount)),
+            ("29-different-organization-chrome-data-blocked",
+             .differentAccount(.anotherOrganization, chromeDataBlocked: true)),
+            ("30-two-accounts", .differentAccount(.twoAccounts)),
             ("12-format-changed", .formatChanged(rule: "band_label")),
             ("13-unavailable", .unavailable(status: "503", retryAfter: nil)),
             ("14-offline", .offline),
@@ -282,6 +285,6 @@ import XCTest
 
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 28)
+        XCTAssertEqual(written.count, 30)
     }
 }

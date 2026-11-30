@@ -26,6 +26,19 @@ enum ReadTrigger: String, Sendable {
     case waiting
 }
 
+/// Why a valid session's reading is not shown: it is not the bound owner's, in laststance.
+///
+/// Each kind asks the owner to change something else, so the popover names the step that fits (#8).
+enum AccountMismatch: Equatable, Sendable {
+    /// The session belongs to another account than the bound owner.
+    case anotherAccount
+    /// The session has another organization than laststance selected: the owner's own session, or any session
+    /// before an owner is bound.
+    case anotherOrganization
+    /// Before an owner is bound, Chrome holds sessions of two accounts in laststance, so none could be bound.
+    case twoAccounts
+}
+
 /// How one read ended. `UsageModel` maps each case to a popover state and a log code.
 ///
 /// No case carries text from a response, a cookie or an error description: only rule names, status codes and
@@ -41,8 +54,9 @@ enum UsageOutcome: Equatable, Sendable {
     case permissionNeeded
     /// macOS refused the read of Chrome's data folder, so MyUsage cannot tell whether Chrome holds a sign-in.
     case chromeDataBlocked
-    /// A valid session belongs to another account, or has another organization selected.
-    case differentAccount
+    /// A valid session belongs to another account, or has another organization selected. `chromeDataBlocked` says
+    /// that macOS also kept MyUsage out of Chrome's data, so it could not look there for a session that passes.
+    case differentAccount(AccountMismatch, chromeDataBlocked: Bool = false)
     /// A response broke the validation rule named here.
     case formatChanged(rule: String)
     /// The server refused or was busy. `retryAfter` is set for a 429 and holds back unrequested reads until then.
@@ -353,11 +367,11 @@ actor CodeRabbitSession: UsageSession {
             catch { return .unexpected(code: Self.code(of: error)) }
             if let stored {
                 switch await usage(with: stored, pass: &pass) {
-                case .finished(.differentAccount):
+                case .finished(.differentAccount(let mismatch, _)):
                     // The stored session is valid but has another organization selected. Chrome may hold a session
                     // that passes, so this read looks there too and keeps the stored copy unless one does.
                     return await scan(interactive: false, waiting: trigger == .waiting, pass: &pass,
-                                      otherOrganization: stored.value)
+                                      stored: (stored.value, mismatch))
                 case .finished(let outcome): return outcome
                 case .unauthorized:
                     // The server ended this session: delete it and look in Chrome once (session rules 2 and 4).
@@ -384,7 +398,8 @@ actor CodeRabbitSession: UsageSession {
         case .stopped(let outcome): return .finished(outcome)
         case .user(let user, let organizationMatches):
             // Account rules: only the bound owner, with laststance selected.
-            guard organizationMatches, user.account == owner else { return .finished(.differentAccount) }
+            guard user.account == owner else { return .finished(.differentAccount(.anotherAccount)) }
+            guard organizationMatches else { return .finished(.differentAccount(.anotherOrganization)) }
             return await history(with: credential, user: user, pass: &pass)
         }
     }
@@ -398,21 +413,26 @@ actor CodeRabbitSession: UsageSession {
     ///   - interactive: Whether macOS may show its Keychain prompt.
     ///   - waiting: Whether this is a check during the wait for a sign-in.
     ///   - pass: The read this scan belongs to.
-    ///   - otherOrganization: The stored session's value, when this read already found it valid with another
-    ///     organization selected. It is not validated again, and it decides the outcome when nothing else passes.
+    ///   - stored: The stored session's value and why it does not pass, when this read already found it valid with
+    ///     another organization selected. It is not validated again, and it decides the outcome when nothing else
+    ///     passes.
     private func scan(interactive: Bool, waiting: Bool, pass: inout Pass,
-                      otherOrganization: String? = nil) async -> UsageOutcome {
+                      stored: (value: String, mismatch: AccountMismatch)? = nil) async -> UsageOutcome {
         let stamp = chrome.stamp()
         // Session rule 5: while waiting, a store Chrome has not written since the last look is not copied again.
         if waiting, let stamp, stamp == idleStamp {
-            return otherOrganization == nil ? nothingUsable : .differentAccount
+            return stored.map { .differentAccount($0.mismatch) } ?? nothingUsable
         }
         chrome.removeLeftoverCopies()
         let candidates: [SessionCredential]
         do { candidates = try chrome.sessions(interactive: interactive, now: now()) }
         catch {
-            // What the stored session already said stands when Chrome cannot be read.
-            if otherOrganization != nil { return .differentAccount }
+            // What the stored session already said stands when Chrome cannot be read. A blocked data folder is
+            // named with it: MyUsage could not look there for a session that passes.
+            if let stored {
+                return .differentAccount(stored.mismatch,
+                                         chromeDataBlocked: (error as? ChromeStoreError) == .dataBlocked)
+            }
             if case ChromeStoreError.permissionNeeded = error { return .permissionNeeded }
             // A blocked data folder says nothing about the sign-in, so it must not end as a missing or ended one.
             if case ChromeStoreError.dataBlocked = error { return .chromeDataBlocked }
@@ -426,8 +446,9 @@ actor CodeRabbitSession: UsageSession {
         }
 
         var passing: [(credential: SessionCredential, user: CodeRabbitUsage.UserInfo)] = []
-        var sawAnotherAccount = otherOrganization != nil
-        var tried: Set<String> = otherOrganization.map { [$0] } ?? []
+        // Why the sessions seen so far do not pass, the stored one included.
+        var mismatch = stored?.mismatch
+        var tried: Set<String> = stored.map { [$0.value] } ?? []
         for candidate in candidates {
             // Each session is validated at most once per scan, and a rejected one not again during a wait.
             guard !rejected.contains(candidate.value), tried.insert(candidate.value).inserted else { continue }
@@ -437,25 +458,29 @@ actor CodeRabbitSession: UsageSession {
                 // A validation that failed or timed out does not count as tried; the read ends here.
                 // What this read already saw stands, as it does when Chrome cannot be read: a session of another
                 // account or organization keeps the saved reading hidden.
-                return sawAnotherAccount ? .differentAccount : outcome
+                return mismatch.map { .differentAccount($0) } ?? outcome
             case .unauthorized:
                 // The server may have replaced the cookie before it rejected the session, so both values are spent.
                 rejected.insert(candidate.value)
                 rejected.insert(credential.value)
             case .user(let user, let organizationMatches):
-                if organizationMatches, owner == nil || user.account == owner {
+                let ownersAccount = owner == nil || user.account == owner
+                if organizationMatches, ownersAccount {
                     passing.append((credential, user))
-                } else {
-                    sawAnotherAccount = true
+                } else if ownersAccount {
+                    // Selecting laststance makes the owner's own session pass, so that step is named first.
+                    mismatch = .anotherOrganization
+                } else if mismatch == nil {
+                    mismatch = .anotherAccount
                 }
             }
             // A bound owner takes the first session that passes. Without one every session has to be seen.
             if owner != nil, !passing.isEmpty { break }
         }
         // Cookie age never decides whose numbers appear: sessions of two accounts bind none.
-        if owner == nil, Set(passing.map(\.user.account)).count > 1 { return .differentAccount }
+        if owner == nil, Set(passing.map(\.user.account)).count > 1 { return .differentAccount(.twoAccounts) }
         guard let chosen = passing.first else {
-            if sawAnotherAccount { return .differentAccount }
+            if let mismatch { return .differentAccount(mismatch) }
             idleStamp = stamp
             return nothingUsable
         }

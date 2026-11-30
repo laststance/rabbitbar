@@ -293,7 +293,7 @@ private final class DiagnosticLog {
         // Act
         let other = model.refresh()
         try await waitUntil { session.pendingCount == 1 }
-        session.complete(.differentAccount)
+        session.complete(.differentAccount(.anotherAccount))
         await other.value
         XCTAssertNil(model.rate)
         XCTAssertNil(model.activity)
@@ -321,7 +321,7 @@ private final class DiagnosticLog {
         await first.value
         let other = model.refresh()
         try await waitUntil { session.pendingCount == 1 }
-        session.complete(.differentAccount)
+        session.complete(.differentAccount(.anotherAccount))
         await other.value
 
         // Act
@@ -601,17 +601,17 @@ private final class DiagnosticLog {
         // Act
         let read = model.refresh()
         try await waitUntil { session.pendingCount == 1 }
-        session.complete(.differentAccount)
+        session.complete(.differentAccount(.anotherAccount))
         await read.value
 
         // Assert
-        XCTAssertEqual(model.state, .differentAccount)
+        XCTAssertEqual(model.state, .differentAccount(.anotherAccount))
         XCTAssertEqual(model.state.action, .openCodeRabbit)
         XCTAssertFalse(model.showsReading)
         XCTAssertNil(model.account)
         XCTAssertNil(model.rate)
         XCTAssertNil(model.activity)
-        XCTAssertEqual(model.message, "CodeRabbit is signed in to a different account or organization. Switch to laststance in CodeRabbit, then press Refresh.")
+        XCTAssertEqual(model.message, "Chrome is signed in to another CodeRabbit account. Sign in to your own account there, then press Refresh.")
     }
 
     func testAChangedDataFormatShowsNoPartialNumbersAndKeepsTheEarlierReadingDimmed() async throws {
@@ -1541,7 +1541,7 @@ private final class DiagnosticLog {
         await read.value
         let other = first.refresh()
         try await waitUntil { firstSession.pendingCount == 1 }
-        firstSession.complete(.differentAccount)
+        firstSession.complete(.differentAccount(.anotherAccount))
         await other.value
 
         // Act
@@ -1561,7 +1561,7 @@ private final class DiagnosticLog {
         let third = makeModel(session: ControlledSession(), defaults: defaults, markers: markers)
 
         // Assert
-        XCTAssertEqual(stateAtLaunch, .differentAccount)
+        XCTAssertEqual(stateAtLaunch, .differentAccount(nil))
         XCTAssertNil(rateAtLaunch)
         XCTAssertNil(rateWhileOffline)
         XCTAssertEqual(second.rate?.hourly, 8)
@@ -1720,5 +1720,86 @@ private final class DiagnosticLog {
         // Assert
         XCTAssertTrue(model.offersChromeSignInRetry)
         XCTAssertEqual(model.chromeSignInRetryCue, "Already turned on Google Chrome?")
+    }
+
+    // Value: protects=another organization asks for laststance and nothing else; fails_when=the sentence of
+    //   another account or of two accounts shows instead; why_new=one sentence served three cases (#8); seam=none;
+    //   no_claim=how the session tells the cases apart (CodeRabbitSessionTests)
+    func testAnotherOrganizationAsksTheOwnerToSwitchToLaststance() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.differentAccount(.anotherOrganization))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.message, "CodeRabbit has another organization selected. Switch to laststance in CodeRabbit, then press Refresh.")
+        XCTAssertFalse(model.offersChromeDataSettings)
+    }
+
+    // Value: protects=two accounts at the first sign-in ask the owner to sign out of the other one;
+    //   fails_when=the popover asks for laststance, which both accounts already have; why_new=one sentence served
+    //   three cases (#8); seam=none; no_claim=which account the owner keeps
+    func testTwoAccountsAtTheFirstSignInAskTheOwnerToSignOutOfTheOtherOne() async throws {
+        // Arrange
+        let session = ControlledSession(launchStatus: SessionStatus(enrolled: false, owner: nil, signedInUntil: nil))
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let press = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.differentAccount(.twoAccounts), status: SessionStatus(enrolled: true, owner: nil, signedInUntil: nil))
+        await press.value
+
+        // Assert
+        XCTAssertEqual(model.message, "Chrome is signed in to two CodeRabbit accounts, so MyUsage can’t tell which is yours. Sign out of the other one, then press Refresh.")
+        XCTAssertEqual(model.action, .openCodeRabbit)
+    }
+
+    // Value: protects=a relaunch that only remembers another account or organization does not guess which, and
+    //   asks for a read; fails_when=the remembered state names one case as if it had been checked; why_new=the
+    //   cases are told apart now and the memory keeps none of them (#8); seam=the preferences;
+    //   no_claim=the launch read that follows
+    func testARelaunchThatRemembersAnotherAccountAsksForARefreshWithoutNamingACase() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let markers = testCacheDirectory(for: defaults)
+        let firstSession = ControlledSession()
+        let first = makeModel(session: firstSession, defaults: defaults, markers: markers)
+        let read = first.refresh()
+        try await waitUntil { firstSession.pendingCount == 1 }
+        firstSession.complete(.differentAccount(.anotherOrganization))
+        await read.value
+
+        // Act
+        let relaunched = makeModel(session: ControlledSession(), defaults: defaults, markers: markers)
+
+        // Assert
+        XCTAssertEqual(relaunched.state, .differentAccount(nil))
+        XCTAssertEqual(relaunched.message, "When MyUsage last read it, CodeRabbit was signed in to another account or organization. Press Refresh to check again.")
+    }
+
+    // Value: protects=another organization found while macOS blocks Chrome's data says that MyUsage could not
+    //   look in Chrome, and offers Open System Settings under Open CodeRabbit; fails_when=the block goes unsaid or
+    //   the second button is missing; why_new=proposal of #8; seam=none; no_claim=the buttons' look
+    func testAnotherOrganizationWhileMacOSBlocksChromesDataSaysSoAndOffersOpenSystemSettingsToo() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.differentAccount(.anotherOrganization, chromeDataBlocked: true))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.message, "CodeRabbit has another organization selected. Switch to laststance in CodeRabbit, then press Refresh. macOS also blocks MyUsage from Google Chrome’s data, so it can’t look there for another sign-in. In Files & Folders, turn on Google Chrome under MyUsage.")
+        XCTAssertEqual(model.action, .openCodeRabbit)
+        XCTAssertTrue(model.offersChromeDataSettings)
     }
 }

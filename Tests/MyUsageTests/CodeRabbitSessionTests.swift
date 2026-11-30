@@ -1209,7 +1209,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherAccount))
         XCTAssertNil(try vault.load())
         XCTAssertEqual(defaults.string(forKey: CodeRabbitSession.ownerKey), "github:2000002")
         XCTAssertEqual(transport.requests.map(\.procedure), [getSession, getUser])
@@ -1262,7 +1262,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.signIn)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.twoAccounts))
         XCTAssertNil(defaults.string(forKey: CodeRabbitSession.ownerKey))
         XCTAssertNil(try vault.load())
         XCTAssertEqual(transport.requests.map(\.procedure), [getSession, getUser, getSession, getUser])
@@ -1319,7 +1319,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherOrganization))
         XCTAssertEqual(transport.requests.map(\.procedure), [getSession, getUser])
     }
 
@@ -1553,7 +1553,7 @@ final class CodeRabbitSessionTests: XCTestCase {
             .formatChanged(rule: "not_found"),
             .offline,
             .formatChanged(rule: "band_label"),
-            .differentAccount,
+            .differentAccount(.anotherAccount),
             .unexpected(code: "keychain:-25300")
         ])
         for outcome in outcomes {
@@ -1750,7 +1750,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.refresh)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherOrganization))
         XCTAssertEqual(try vault.load(), stored)
         XCTAssertEqual(transport.requests.map(\.procedure), [getSession, getUser])
     }
@@ -1778,7 +1778,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherOrganization))
         XCTAssertEqual(try vault.load(), stored)
     }
 
@@ -1805,7 +1805,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert: the reading of another organization stays hidden, whatever kept Chrome from being read.
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherOrganization, chromeDataBlocked: true))
         XCTAssertEqual(try vault.load(), stored)
     }
 
@@ -1956,7 +1956,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherOrganization))
         XCTAssertEqual(try vault.load(), stored)
         XCTAssertEqual(transport.requests.map(\.cookie), [
             "cr-session=sess_fake_stored", "cr-session=sess_fake_stored", "cr-session=sess_fake_second_profile"
@@ -1987,11 +1987,44 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherAccount))
         XCTAssertEqual(transport.requests.map(\.cookie), [
             "cr-session=sess_fake_other_account", "cr-session=sess_fake_other_account",
             "cr-session=sess_fake_unanswered"
         ])
+    }
+
+    // Value: protects=when Chrome holds another account's session and the owner's own session with another
+    //   organization, the popover asks for laststance, the step that makes the owner's session pass;
+    //   fails_when=another account is named instead; why_new=the mismatch kinds are new (#8); seam=none;
+    //   no_claim=the live server's behaviour (scripted replies)
+    func testTheOwnersSessionWithAnotherOrganizationIsNamedBeforeAnotherAccount() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock = TestClock(start)
+        let expiry = instant("2026-11-30T10:00:00Z")
+        let anotherAccount = HTTPReply(status: 200, body: userBody(
+            providerUserID: "2000002", userName: "other-user", organizationID: "org_test_1",
+            organizationName: "laststance"))
+        let ownerInAnotherOrganization = HTTPReply(status: 200, body: userBody(
+            providerUserID: "1000001", userName: "octo-user", organizationID: "org_test_1",
+            organizationName: "another-organization"))
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session")), .reply(try fixtureReply("session"))],
+            getUser: [.reply(anotherAccount), .reply(ownerInAnotherOrganization)]
+        ])
+        let chrome = ScriptedChromeStore([SessionCredential(value: "sess_fake_other_account", expires: expiry),
+                                          SessionCredential(value: "sess_fake_owner_other_org", expires: expiry)])
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: chrome,
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherOrganization))
     }
 
     func testACookieTheServerReplacedAndThenRejectedIsNotSentAgainFromAnotherChromeProfile() async throws {

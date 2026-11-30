@@ -280,6 +280,14 @@ struct PopoverView: View {
                         HStack(spacing: 3) { Text("Open CodeRabbit"); Image(systemName: "arrow.up.right") }
                     }
                     .buttonStyle(.borderedProminent)
+                    // macOS also keeps MyUsage out of Chrome's data: the switch that lets it look there again.
+                    if model.offersChromeDataSettings {
+                        Button {
+                            model.openChromeDataSettings()
+                        } label: {
+                            HStack(spacing: 3) { Text("Open System Settings"); Image(systemName: "arrow.up.right") }
+                        }
+                    }
                 case .openSystemSettings:
                     Button {
                         model.openChromeDataSettings()

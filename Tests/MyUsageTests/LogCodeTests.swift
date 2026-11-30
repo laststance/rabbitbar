@@ -94,7 +94,7 @@ final class LogCodeTests: XCTestCase {
     func testEachStateWritesItsOwnCodeAndFirstLaunchWritesNone() {
         // Arrange
         let states: [UsageState] = [.firstLaunch, .ready, .noSignIn, .signInExpired, .permissionNeeded,
-                                    .chromeDataBlocked, .differentAccount, .formatChanged(rule: "band_label"),
+                                    .chromeDataBlocked, .differentAccount(.anotherAccount), .formatChanged(rule: "band_label"),
                                     .unavailable(status: "503"), .offline, .unexpected(code: "keychain:-1")]
 
         // Act

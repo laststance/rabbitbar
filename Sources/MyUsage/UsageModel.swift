@@ -196,6 +196,15 @@ struct UsageReadDiagnostic {
     /// owner who completed a read tries again with Refresh.
     var offersChromeSignInRetry: Bool { state == .chromeDataBlocked && !sessionStatus.enrolled }
 
+    /// Whether the different-account state also offers Open System Settings, under Open CodeRabbit.
+    ///
+    /// It does when macOS kept MyUsage out of Chrome's data in the same read: the stored sign-in decided the state,
+    /// and MyUsage could not look in Chrome for one that passes (#8). ``PopoverView`` draws the second button.
+    var offersChromeDataSettings: Bool {
+        if case .differentAccount(_, chromeDataBlocked: true) = state { return true }
+        return false
+    }
+
     /// The cue above the blocked state's second button, or `nil` while that button is not offered.
     ///
     /// Without it, Use Chrome Sign-In under Open System Settings did not say that it is the step after the switch
@@ -256,7 +265,8 @@ struct UsageReadDiagnostic {
         if !launch.enrolled {
             state = .firstLaunch
         } else {
-            state = hiddenForOtherAccount ? .differentAccount : .ready
+            // Which account or organization it was is not kept; the launch read finds out again.
+            state = hiddenForOtherAccount ? .differentAccount(nil) : .ready
         }
 
         removeLegacyState(files: legacyFiles)
@@ -490,7 +500,8 @@ struct UsageReadDiagnostic {
         case .signInExpired: settle(.signInExpired)
         case .permissionNeeded: settle(.permissionNeeded)
         case .chromeDataBlocked: settle(.chromeDataBlocked)
-        case .differentAccount: settle(.differentAccount)
+        case .differentAccount(let mismatch, let blocked):
+            settle(.differentAccount(mismatch, chromeDataBlocked: blocked))
         case .formatChanged(let rule): settle(.formatChanged(rule: rule))
         case .unavailable(let status, let until):
             settle(.unavailable(status: status))
@@ -509,7 +520,7 @@ struct UsageReadDiagnostic {
         // schedule is not held back by a deadline the session has already dropped.
         retryAfter = nil
         // Another account's session hides the reading until the owner's account is verified again.
-        if next == .differentAccount {
+        if case .differentAccount = next {
             hiddenForOtherAccount = true
             defaults.set(true, forKey: Self.otherAccountKey)
         }

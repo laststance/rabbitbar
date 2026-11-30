@@ -62,8 +62,10 @@ enum UsageState: Equatable {
     /// macOS refused the read of Chrome's data folder. It does so without asking (macOS 27), until the owner turns on
     /// MyUsage's Google Chrome switch under Files & Folders in System Settings.
     case chromeDataBlocked
-    /// A valid session belongs to another account, or has another organization selected.
-    case differentAccount
+    /// A valid session belongs to another account, or has another organization selected. The mismatch says which,
+    /// and is `nil` while the state is only remembered from before this launch. `chromeDataBlocked` says that macOS
+    /// also kept MyUsage out of Chrome's data, so it could not look there for a session that passes.
+    case differentAccount(AccountMismatch?, chromeDataBlocked: Bool = false)
     /// A response broke the validation rule named here.
     case formatChanged(rule: String)
     /// The server refused or was busy.
@@ -149,8 +151,22 @@ enum UsageState: Equatable {
         case .chromeDataBlocked:
             // Open System Settings opens Files & Folders itself, so the sentence starts there.
             return "macOS blocked MyUsage from Google Chrome’s data. In Files & Folders, turn on Google Chrome under MyUsage."
-        case .differentAccount:
-            return "CodeRabbit is signed in to a different account or organization. Switch to laststance in CodeRabbit, then press Refresh."
+        case .differentAccount(let mismatch, let chromeDataBlocked):
+            // Each case has its own step: one instruction for all three fitted only one of them (#8).
+            let step: String
+            switch mismatch {
+            case .anotherAccount?:
+                step = "Chrome is signed in to another CodeRabbit account. Sign in to your own account there, then press Refresh."
+            case .anotherOrganization?:
+                step = "CodeRabbit has another organization selected. Switch to laststance in CodeRabbit, then press Refresh."
+            case .twoAccounts?:
+                step = "Chrome is signed in to two CodeRabbit accounts, so MyUsage can’t tell which is yours. Sign out of the other one, then press Refresh."
+            case nil:
+                step = "When MyUsage last read it, CodeRabbit was signed in to another account or organization. Press Refresh to check again."
+            }
+            guard chromeDataBlocked else { return step }
+            return step + " macOS also blocks MyUsage from Google Chrome’s data, so it can’t look there for another sign-in. In Files & Folders, turn on Google Chrome under MyUsage."
+
         case .formatChanged:
             return "CodeRabbit changed its usage data. MyUsage needs an update before it can read it."
         case .unavailable:
