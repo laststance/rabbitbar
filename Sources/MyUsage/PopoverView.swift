@@ -287,8 +287,10 @@ struct PopoverView: View {
                         HStack(spacing: 3) { Text("Open System Settings"); Image(systemName: "arrow.up.right") }
                     }
                     .buttonStyle(.borderedProminent)
-                    // The second step for an owner who never completed a read: Refresh is not theirs yet.
-                    if model.offersChromeSignInRetry {
+                    // The second step for an owner who never completed a read: Refresh is not theirs yet. The cue
+                    // above it says when it is the one to press.
+                    if let cue = model.chromeSignInRetryCue {
+                        Text(cue).font(.caption).foregroundStyle(.secondary).padding(.top, 4)
                         Button("Use Chrome Sign-In") { model.useChromeSignIn() }
                             .disabled(model.readingSignIn)
                         readingSignInRow

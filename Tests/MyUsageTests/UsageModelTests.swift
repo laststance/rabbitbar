@@ -896,10 +896,11 @@ private final class DiagnosticLog {
         XCTAssertEqual(model.state, .chromeDataBlocked)
         XCTAssertEqual(model.action, .openSystemSettings)
         XCTAssertFalse(model.offersChromeSignInRetry)
+        XCTAssertNil(model.chromeSignInRetryCue)
         XCTAssertTrue(model.showsReading)
         XCTAssertTrue(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
-        XCTAssertEqual(model.message, "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage.")
+        XCTAssertEqual(model.message, "macOS blocked MyUsage from Google Chrome’s data. In Files & Folders, turn on Google Chrome under MyUsage.")
     }
 
     func testChromeDataBlockedAtTheFirstPressOffersOpenSystemSettingsFirstAndUseChromeSignInAsTheNextStep() async throws {
@@ -975,7 +976,7 @@ private final class DiagnosticLog {
         model.openChromeDataSettings()
 
         // Assert
-        XCTAssertEqual(model.notice, "Couldn’t open System Settings.")
+        XCTAssertEqual(model.notice, "Couldn’t open System Settings. Open it and go to Privacy & Security → Files & Folders.")
     }
 
     func testTheScheduleDoesNotReadWhileMacOSBlocksChromesData() async throws {
@@ -1697,5 +1698,27 @@ private final class DiagnosticLog {
         XCTAssertTrue(presentAfterTheFailedRemoval)
         XCTAssertFalse(FileManager.default.fileExists(atPath: webKitFolder.path))
         XCTAssertTrue(defaults.bool(forKey: UsageModel.legacyCleanupKey))
+    }
+
+    // MARK: Follow-ups of the 1.2.0 review (#8)
+
+    // Value: protects=the blocked state's second button says when to press it; fails_when=Use Chrome Sign-In
+    //   under Open System Settings has no cue above it; why_new=the cue is new (#8); seam=none;
+    //   no_claim=where the cue is drawn, and the enrolled case, which the blocked-state test above pins
+    func testTheBlockedFirstPressAsksAlreadyTurnedOnGoogleChromeAboveItsSecondButton() async throws {
+        // Arrange
+        let notEnrolled = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)
+        let session = ControlledSession(launchStatus: notEnrolled)
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let press = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.chromeDataBlocked, status: notEnrolled)
+        await press.value
+
+        // Assert
+        XCTAssertTrue(model.offersChromeSignInRetry)
+        XCTAssertEqual(model.chromeSignInRetryCue, "Already turned on Google Chrome?")
     }
 }

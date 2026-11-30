@@ -147,7 +147,8 @@ enum UsageState: Equatable {
         case .permissionNeeded:
             return "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome."
         case .chromeDataBlocked:
-            return "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage."
+            // Open System Settings opens Files & Folders itself, so the sentence starts there.
+            return "macOS blocked MyUsage from Google Chrome’s data. In Files & Folders, turn on Google Chrome under MyUsage."
         case .differentAccount:
             return "CodeRabbit is signed in to a different account or organization. Switch to laststance in CodeRabbit, then press Refresh."
         case .formatChanged:
@@ -172,4 +173,6 @@ enum UsageState: Equatable {
     static let keychainHint = "macOS will ask for your Mac login password to use “Chrome Safe Storage”. Choose Always Allow."
     /// Shown instead of a state's sentence while MyUsage looks for a new sign-in every few seconds.
     static let waitingText = "Waiting for your sign-in in Chrome…"
+    /// Shown above Use Chrome Sign-In under Open System Settings, so the owner knows it is the step after the switch.
+    static let chromeSignInRetryCue = "Already turned on Google Chrome?"
 }

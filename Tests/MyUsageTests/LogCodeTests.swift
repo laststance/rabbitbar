@@ -117,7 +117,7 @@ final class LogCodeTests: XCTestCase {
         let message = state.message(showsReading: true)
 
         // Assert
-        XCTAssertEqual(message, "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage.")
+        XCTAssertEqual(message, "macOS blocked MyUsage from Google Chrome’s data. In Files & Folders, turn on Google Chrome under MyUsage.")
         XCTAssertEqual(state.action, .openSystemSettings)
         XCTAssertEqual(state.reading, .dimmed)
         XCTAssertFalse(state.awaitsSignIn)

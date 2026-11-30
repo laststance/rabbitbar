@@ -196,6 +196,12 @@ struct UsageReadDiagnostic {
     /// owner who completed a read tries again with Refresh.
     var offersChromeSignInRetry: Bool { state == .chromeDataBlocked && !sessionStatus.enrolled }
 
+    /// The cue above the blocked state's second button, or `nil` while that button is not offered.
+    ///
+    /// Without it, Use Chrome Sign-In under Open System Settings did not say that it is the step after the switch
+    /// (#8). ``PopoverView`` draws it above that button.
+    var chromeSignInRetryCue: String? { offersChromeSignInRetry ? UsageState.chromeSignInRetryCue : nil }
+
     /// A warning that the reading on screen could not be saved for the next visit.
     var cacheWarning: String? {
         guard let cacheFailure, account != nil else { return nil }
@@ -586,7 +592,9 @@ struct UsageReadDiagnostic {
     /// Opens the Files & Folders pane of System Settings, where the owner turns on Google Chrome under MyUsage.
     /// Called by Open System Settings, the button of the state in which macOS blocks Chrome's data.
     func openChromeDataSettings() {
-        notice = openSettings(Self.filesAndFoldersSettingsURL) ? "" : "Couldn’t open System Settings."
+        // The state's sentence starts at Files & Folders. Without the button the owner needs the whole way there.
+        notice = openSettings(Self.filesAndFoldersSettingsURL)
+            ? "" : "Couldn’t open System Settings. Open it and go to Privacy & Security → Files & Folders."
     }
 
     /// Opens a page in Google Chrome, the only browser whose store MyUsage reads. A failure keeps what is on
