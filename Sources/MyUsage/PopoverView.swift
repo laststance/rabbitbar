@@ -56,11 +56,6 @@ struct PopoverView: View {
         self.appearance = appearance ?? PopoverAppearance(defaults: nil)
     }
 
-    /// The popover with CodeRabbit alone, as the snapshot test of its states draws it.
-    @MainActor init(model: UsageModel) {
-        self.init(model: model, hub: ProviderHub())
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
