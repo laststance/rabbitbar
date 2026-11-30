@@ -65,6 +65,22 @@ enum MuseUsage {
         let plan: String?
         /// The tokens left, as muse.ai words them for paid plans, such as `2.8B`.
         let tokensLeft: String?
+        /// Tokens bought on top of the plan; `nil` when the answer names none.
+        var topUp: TopUp? = nil
+    }
+
+    /// Tokens bought on top of the plan, which muse.ai keeps apart from the weekly allowance.
+    ///
+    /// ``subscription(fromFlight:now:)`` reads them from `topupBalance`, `topupTotal`, `topupRowLabel` and
+    /// `topupRowValueLabel`, as CodexBar's provider does; ``card(_:now:)`` shows them as their own row.
+    struct TopUp: Equatable, Sendable {
+        /// The row's name, muse.ai's own when it gives one, such as `Additional tokens`.
+        let label: String
+        /// The share of the bought tokens that is used, from 0 to 100.
+        let usedPercent: Double
+        /// What is left, as muse.ai words it, such as `1.5B tokens left`, or the balance in dollars, such as
+        /// `$60.00 left`.
+        let value: String
     }
 
     /// The single failure the decoder throws when the answer is not what MyUsage expects. It carries the rule
@@ -227,10 +243,28 @@ enum MuseUsage {
         let tokensLeft = ClaudeConsole.text(found["usageRowValueLabel"]).flatMap {
             matches(of: #"\(([^()]+) tokens left\)"#, in: $0, group: 1).first
         }
-        return Subscription(percentUsed: min(100, max(0, percent)), resetsAt: resetsAt, plan: plan, tokensLeft: tokensLeft)
+        return Subscription(percentUsed: min(100, max(0, percent)), resetsAt: resetsAt, plan: plan, tokensLeft: tokensLeft,
+                            topUp: topUp(in: found))
     }
 
-    /// Builds the Muse card: the weekly allowance, and the tokens left when muse.ai names them.
+    /// The tokens bought on top of the plan, when the subscription gives both amounts and a total above zero.
+    ///
+    /// `topupRowValueLabel` such as `25% used (1.5B tokens left)` names what is left. Without that wording the
+    /// balance is in millionths of a dollar, as CodexBar reads it. Called by ``subscription(fromFlight:now:)``.
+    private static func topUp(in subscription: [String: Any]) -> TopUp? {
+        guard let balance = number(subscription["topupBalance"]), let total = number(subscription["topupTotal"]),
+              total > 0 else { return nil }
+        let wording = ClaudeConsole.text(subscription["topupRowValueLabel"])
+        let tokens = wording.flatMap { matches(of: #"\(([^()]+ tokens left)\)"#, in: $0, group: 1).first }
+        // A balance too large for any account is not shown as money.
+        let dollars = Int(exactly: max(0, balance).rounded()).map { "\(Quota.money(minor: $0, exponent: 6, currency: "USD")) left" }
+        guard let value = tokens ?? wording ?? dollars else { return nil }
+        return TopUp(label: ClaudeConsole.text(subscription["topupRowLabel"]) ?? "Additional tokens",
+                     usedPercent: min(100, max(0, (total - balance) / total * 100)), value: value)
+    }
+
+    /// Builds the Muse card: the weekly allowance, the tokens left when muse.ai names them, and the tokens bought on
+    /// top of the plan when there are any.
     ///
     /// The section is already headed "Muse", so the card is titled with the plan, such as `Free plan`, and has
     /// no title while the plan is not known.
@@ -239,6 +273,11 @@ enum MuseUsage {
                                          value: "\(Quota.percent(subscription.percentUsed)) used",
                                          ends: subscription.resetsAt, kind: .allowance)]
         if let tokensLeft = subscription.tokensLeft { lines.append(.amount(label: "Tokens left", value: tokensLeft)) }
+        // Bought tokens do not reset, so their row has no countdown; like a credit it names what is left.
+        if let topUp = subscription.topUp {
+            lines.append(.meter(label: topUp.label, usedPercent: topUp.usedPercent, value: topUp.value, ends: nil,
+                                kind: .credit))
+        }
         return QuotaCard(id: "muse", title: subscription.plan.map { "\($0) plan" } ?? "", badge: nil, lines: lines,
                          retrieved: now)
     }

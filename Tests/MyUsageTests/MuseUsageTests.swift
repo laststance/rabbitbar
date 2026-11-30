@@ -103,6 +103,53 @@ final class MuseUsageTests: XCTestCase {
         ])
     }
 
+    // Value: protects=tokens bought on top of the plan get their own row: muse.ai's name for them, what is left as
+    //   it words it, and a bar for the share used; fails_when=the bought tokens are dropped or read from the wrong
+    //   field; why_new=issue #16; seam=none; no_claim=muse.ai's real answer for an account with such tokens
+    //   (synthetic, in the shape CodexBar reads)
+    func testTokensBoughtOnTopOfThePlanShowAsTheirOwnRow() throws {
+        // Arrange: 60 of 80 dollars' worth of bought tokens are left.
+        let body = flight(#"{"tier":{"name":"Maximum"},"usage":{"percentUsed":3,"resetsAt":1796266400},"usageRowValueLabel":"3% used (2.8B tokens left)","topupBalance":60000000,"topupTotal":80000000,"topupRowLabel":"Additional tokens","topupRowValueLabel":"25% used (1.5B tokens left)"}"#)
+
+        // Act
+        let card = MuseUsage.card(try MuseUsage.subscription(fromFlight: body, now: now), now: now)
+
+        // Assert
+        XCTAssertEqual(card.lines.last, .meter(label: "Additional tokens", usedPercent: 25, value: "1.5B tokens left",
+                                               ends: nil, kind: .credit))
+        XCTAssertEqual(card.lines.count, 3)
+    }
+
+    // Value: protects=bought tokens that muse.ai words no amount for show their balance in dollars, read in
+    //   millionths of a dollar, under a name of MyUsage's own; fails_when=the row shows micro-dollars as dollars, or
+    //   no row; why_new=issue #16; seam=none; no_claim=muse.ai's real answer (synthetic, as CodexBar reads it)
+    func testBoughtTokensWithoutWordingShowTheirBalanceInDollars() throws {
+        // Arrange: none of the 80 dollars' worth is used, and the answer has no label for the row.
+        let body = flight(#"{"tier":{"name":"Maximum"},"usage":{"percentUsed":3,"resetsAt":1796266400},"topupBalance":80000000,"topupTotal":80000000,"topupRowValueLabel":null}"#)
+
+        // Act
+        let card = MuseUsage.card(try MuseUsage.subscription(fromFlight: body, now: now), now: now)
+
+        // Assert
+        XCTAssertEqual(card.lines.last, .meter(label: "Additional tokens", usedPercent: 0, value: "$80.00 left",
+                                               ends: nil, kind: .credit))
+    }
+
+    // Value: protects=an answer without bought tokens, or with a total of zero, has no row for them;
+    //   fails_when=every free plan shows an empty "Additional tokens" row; why_new=issue #16; seam=none;
+    //   no_claim=muse.ai's real answer (synthetic)
+    func testAnAnswerWithoutBoughtTokensHasNoRowForThem() throws {
+        // Arrange
+        let bodies = [flight(#"{"usage":{"percentUsed":9},"topupBalance":0}"#),
+                      flight(#"{"usage":{"percentUsed":9},"topupBalance":0,"topupTotal":0,"topupRowLabel":"Additional tokens"}"#)]
+
+        // Act
+        let topUps = try bodies.map { try MuseUsage.subscription(fromFlight: $0, now: now).topUp }
+
+        // Assert
+        XCTAssertEqual(topUps, [nil, nil])
+    }
+
     // Value: protects=without a tier name the plan comes from the row label, a share above 100 is drawn as
     //   100, and an answer that names no plan gives a card without a title; fails_when=the title is wrong or
     //   reads " plan", or the bar overflows; why_new=new provider; seam=none; no_claim=muse.ai's real answer

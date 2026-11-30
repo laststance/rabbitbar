@@ -102,6 +102,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 - The card is titled with your plan, for example "Free plan".
 - **Weekly** shows the share of the weekly allowance that is used and the time until it resets, for example "9% used · 3d 2h". The bar turns orange from 70 % and red from 90 %.
 - **Tokens left** appears for plans for which muse.ai names that number.
+- **Additional tokens**, or muse.ai's own name for them, appears when you bought tokens on top of the plan: what is left, for example "1.5B tokens left", and a bar for the share that is used. muse.ai keeps them apart from the weekly allowance, so the row has no countdown. When muse.ai words no amount, the row shows the balance in dollars. MyUsage reads these numbers as CodexBar does; no answer of an account with such tokens has been compared yet, and without them the card has no such row.
 
 ### Cards that could not be refreshed, and the menu
 
