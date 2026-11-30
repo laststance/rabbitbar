@@ -1,0 +1,8 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit does not review pull requests in this repository. Devin Review still does.
+# A single pull request can still be reviewed on request with `@coderabbitai review`.
+reviews:
+  auto_review:
+    enabled: false
+  # No comment that a review was skipped, as every review now is.
+  review_status: false
