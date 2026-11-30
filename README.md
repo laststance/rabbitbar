@@ -183,6 +183,7 @@ With `unexpected` the line adds `error=<name>` as in the table above. `keychain:
 - `--open` starts the new build and shows its popover. Without it the script stays quiet.
 - Standard output is one line, the installed path. Notes, warnings and errors go to standard error, and each error ends with `fix:` and what to do next.
 - If MyUsage is running from the install folder, the script quits it before the swap and starts the new build afterwards.
+- When the script starts the new build, because MyUsage was running or you passed `--open`, it keeps the MyUsage that the new build replaced until the new build runs. If the new build is not running 5 seconds later, the earlier MyUsage goes back in place and is opened again if it was running (`PREVIOUS_RESTORED`). After a first install there is nothing to put back, and after `--carry-over-from` the earlier app's data has moved to the new build, so then the new build stays (`RELAUNCH_FAILED`).
 - `MYUSAGE_INSTALL_DIR` changes the folder that receives `MyUsage.app`.
 - `--carry-over-from <identifier>` replaces a MyUsage that has this earlier bundle identifier and moves what it stored: see [Upgrading from 1.3](#upgrading-from-13).
 
@@ -194,7 +195,9 @@ With `unexpected` the line adds `error=<name>` as in the table above. `keychain:
 | 1 | `STILL_RUNNING` | MyUsage did not quit within 5 seconds. Nothing was replaced. |
 | 1 | `PROCESS_CHECK_FAILED` | `pgrep` or `lsof` failed, so the installer cannot tell whether MyUsage runs. Nothing was replaced. Quit MyUsage, check that both run in Terminal, then rerun. |
 | 1 | `CARRY_OVER_FAILED` | The data of the earlier identifier was not moved. Nothing of it was changed and the earlier app is in place. |
-| 1 | `RELAUNCH_FAILED` | The new build is installed but did not start. |
+| 1 | `RELAUNCH_FAILED` | The new build is installed but did not start. Nothing was installed before it, or `--carry-over-from` moved the earlier app's data to it, so it stays. |
+| 1 | `PREVIOUS_RESTORED` | The new build did not start within 5 seconds, so the MyUsage it replaced is back in place, and was opened again if it was running. |
+| 1 | `RESTORE_FAILED` | The new build did not start, and the MyUsage it replaced could not be put back. The message says where that MyUsage is kept. |
 | 1 | none | The build or the signing failed; the message is the tool's own. |
 | 2 | `UNKNOWN_OPTION` | An argument the script does not know. Nothing was done. |
 
