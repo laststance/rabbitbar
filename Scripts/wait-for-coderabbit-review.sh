@@ -51,6 +51,8 @@ while (( $# )); do
                 echo "$name: --timeout needs a whole number of seconds; nothing was run (UNKNOWN_OPTION). fix: rerun with, for example, --timeout 600. $usage_line" >&2
                 exit 2
             fi
+            # Read in base 10: bash takes a leading zero for octal, and 08 would end the script with status 0.
+            timeout=$(( 10#$timeout ))
             shift ;;
         --help) print_help; exit 0 ;;
         *) echo "$name: unknown option '$1'; nothing was run (UNKNOWN_OPTION). fix: rerun with an option from this line. $usage_line" >&2; exit 2 ;;

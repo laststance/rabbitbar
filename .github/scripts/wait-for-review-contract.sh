@@ -141,6 +141,15 @@ run_wait "$with_fakes" "$(none_left 41500)" --timeout 0
 [[ "$status" -eq 1 && "$(runs)" -eq 1 && -z "$(pauses)" ]] || fail "--timeout 0 did not ask once and stop ($status)"
 grep -q "(TIMED_OUT)" "$work/err" || fail "--timeout 0 does not report TIMED_OUT"
 
+# Value: protects=a timeout written with a leading zero is read in base 10; fails_when=bash reads 08 as octal, the
+#   command stops on an unset deadline and exits 0 with no review left, so the agent's review runs into the limit;
+#   why_new=found by the review of #38; seam=the fake clock; no_claim=none
+echo "check: --timeout 08 waits 8 s and ends with TIMED_OUT, as --timeout 8 does" >&2
+run_wait "$with_fakes" "$(none_left 3600000)" --timeout 08
+[[ "$status" -eq 1 ]] || fail "--timeout 08 exited $status, expected 1"
+grep -q "(TIMED_OUT)" "$work/err" || fail "--timeout 08 does not report TIMED_OUT"
+[[ "$(pauses)" == "8" && ! -s "$work/out" ]] || fail "--timeout 08 did not pause 8 s, or printed on stdout"
+
 # Value: protects=an agent learns at once that no CLI is installed; fails_when=the command waits, or exits otherwise
 #   than 2 with CLI_NOT_FOUND; why_new=the command is new; seam=PATH; no_claim=a CLI installed off PATH
 echo "check: without coderabbit on PATH it exits 2 with CLI_NOT_FOUND" >&2
