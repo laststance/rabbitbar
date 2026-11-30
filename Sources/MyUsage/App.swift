@@ -8,6 +8,9 @@ import SwiftUI
     private lazy var model = AppDelegate.makeModel()
     private lazy var hub = AppDelegate.makeHub()
     private var terminationSignal: DispatchSourceSignal?
+    /// The global monitor that closes the popover on a click outside MyUsage. It exists only while the popover
+    /// is shown.
+    private var outsideClickMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -136,9 +139,75 @@ import SwiftUI
         model.didClose()
     }
 
-    func popoverDidShow(_ notification: Notification) { model.didShow() }
+    /// Closes the popover when MyUsage stops being the active app.
+    ///
+    /// The transient behavior usually does this, but on macOS 27 it once missed: the owner clicked into Codex, Aqua
+    /// Voice took the keyboard focus 115 ms later, and the popover stayed on screen while MyUsage was no longer
+    /// active. AppKit calls this whenever another app comes forward.
+    func applicationDidResignActive(_ notification: Notification) {
+        if popover.isShown { popover.performClose(nil) }
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        model.didShow()
+        watchClicksOutside()
+    }
+
     func popoverWillClose(_ notification: Notification) { model.willClose() }
-    func popoverDidClose(_ notification: Notification) { model.didClose() }
+
+    func popoverDidClose(_ notification: Notification) {
+        stopWatchingClicksOutside()
+        model.didClose()
+    }
+
+    /// Starts closing the popover on any click outside MyUsage. Called by ``popoverDidShow(_:)``.
+    ///
+    /// A popover that outlived the moment MyUsage stopped being active is not closed by the transient behavior any
+    /// more, whatever the owner clicks. Clicks into other apps and into the menu bar still reach a global monitor,
+    /// so this closes it. A click on MyUsage's own menu bar item is left to the item, which toggles the popover.
+    private func watchClicksOutside() {
+        guard outsideClickMonitor == nil else { return }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            let location = NSEvent.mouseLocation
+            Task { @MainActor [weak self] in
+                guard let self, self.popover.isShown,
+                      PopoverDismissal.closes(clickAt: location, itemFrame: self.itemFrameOnScreen) else { return }
+                self.popover.performClose(nil)
+            }
+        }
+    }
+
+    /// Removes the monitor of ``watchClicksOutside()``. Called by ``popoverDidClose(_:)``.
+    private func stopWatchingClicksOutside() {
+        if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
+        outsideClickMonitor = nil
+    }
+
+    /// The menu bar item's frame in screen coordinates, or `nil` while the item has no window.
+    private var itemFrameOnScreen: NSRect? {
+        guard let button = item?.button, let window = button.window else { return nil }
+        return window.convertToScreen(button.convert(button.bounds, to: nil))
+    }
+}
+
+/// Decides whether a click outside MyUsage closes the popover.
+///
+/// The global monitor of `AppDelegate` can also see a click on MyUsage's own menu bar item. Closing the popover
+/// there would race the item's own toggle, which would then open it again, so that click is left to the item.
+enum PopoverDismissal {
+    /// Whether a click at a screen location closes the popover.
+    ///
+    /// - Parameters:
+    ///   - location: Where the click landed, in screen coordinates.
+    ///   - itemFrame: MyUsage's menu bar item in screen coordinates, or `nil` when it is not known.
+    /// - Returns: `false` for a click on the item, which toggles the popover itself, and `true` for any other click.
+    static func closes(clickAt location: NSPoint, itemFrame: NSRect?) -> Bool {
+        guard let itemFrame else { return true }
+        // A two-point margin keeps a click on the item's edge with the item.
+        return !itemFrame.insetBy(dx: -2, dy: -2).contains(location)
+    }
 }
 
 @main enum MyUsageApp {
