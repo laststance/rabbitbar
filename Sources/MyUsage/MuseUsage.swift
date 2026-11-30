@@ -622,8 +622,9 @@ actor MuseSession: QuotaSource {
     ///   stays connected and Disconnect Muse is still offered.
     private func forget() throws {
         try secrets.delete(Self.secretName)
-        defaults.removeObject(forKey: Self.readingKey)
+        // The mark goes before the reading: a stop in between leaves Muse disconnected, not connected without a card.
         defaults.removeObject(forKey: Self.connectedKey)
+        defaults.removeObject(forKey: Self.readingKey)
         retryAfter = nil
     }
 

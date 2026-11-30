@@ -127,8 +127,8 @@ struct ProviderText: Sendable {
     /// The title of the button that opens the provider's sign-in page in Chrome.
     let signInTitle: String
     let signInURL: URL
-    /// The menu item that forgets a card, such as `Remove <title>`.
-    let removeTitle: @Sendable (QuotaCard) -> String
+    /// The menu item that forgets an account, from its card's title, such as `Remove <title>`.
+    let removeTitle: @Sendable (String) -> String
     /// The sentence after a Remove or Disconnect whose sign-in the Keychain would not delete: what stayed, and
     /// how to try again.
     let removalFailed: String
@@ -138,6 +138,13 @@ struct ProviderText: Sendable {
 enum ProviderLimits {
     /// The most accounts one provider stores. A press that finds more leaves the rest out and says so.
     static let accounts = 8
+}
+
+/// One item of the … menu that forgets an account. ``ProviderModel/removals`` lists them.
+struct ProviderRemoval: Equatable {
+    /// What ``ProviderModel/remove(_:)`` is called with: the card's id.
+    let id: String
+    let title: String
 }
 
 /// The button a section offers besides the provider's own, after a press that could not read a sign-in.
@@ -225,10 +232,21 @@ enum ProviderOffer: Equatable {
     var retrieved: Date? { cards.filter { problems[$0.id] == nil }.map(\.retrieved).min() }
 
     /// Whether the section draws the provider's own button: always before a sign-in is stored, always for a
-    /// provider with several accounts, and for a single account whose card only that button can repair (its
-    /// sign-in ended, or the Keychain no longer releases it), because the card then tells the owner to press it.
+    /// provider with several accounts, for a single account whose card only that button can repair (its
+    /// sign-in ended, or the Keychain no longer releases it), because the card then tells the owner to press it,
+    /// and while a stored sign-in has no card to show, because only a press brings one.
     var offersButton: Bool {
-        !connected || text.addHint != nil || problems.values.contains(where: \.needsPress)
+        !connected || cards.isEmpty || text.addHint != nil || problems.values.contains(where: \.needsPress)
+    }
+
+    /// The … menu's items that forget an account: one per card, and for a single-account provider that holds a
+    /// sign-in without a card, one that forgets that sign-in, so that nothing stays stored that the popover
+    /// cannot reach. A single-account provider forgets its one account whatever id it is given.
+    var removals: [ProviderRemoval] {
+        if connected, cards.isEmpty, text.addHint == nil {
+            return [ProviderRemoval(id: id, title: text.removeTitle(text.name))]
+        }
+        return cards.map { ProviderRemoval(id: $0.id, title: text.removeTitle($0.title)) }
     }
 
     // MARK: Reads

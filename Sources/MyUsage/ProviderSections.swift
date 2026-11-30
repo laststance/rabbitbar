@@ -54,8 +54,8 @@ struct ProviderSection: View {
                 // The step a press asked for comes first, as the notice above names it first.
                 offeredStep
                 if model.offersButton {
-                    if model.connected {
-                        // With a sign-in stored the button is the quieter of the section's controls.
+                    if model.connected, !model.cards.isEmpty {
+                        // Beside a card the button is the quieter of the section's controls.
                         Button(model.text.button) { model.connect() }
                             .controlSize(.small).disabled(model.pressing)
                     } else {

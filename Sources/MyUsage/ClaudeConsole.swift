@@ -30,7 +30,7 @@ enum ClaudeConsole {
         invitation: "MyUsage can show the API credit of your Claude Console organizations. It reads your Console sign-in from Google Chrome when you press Add Account.",
         addHint: "To add another account, sign in to it in Chrome, then press Add Account.",
         signInTitle: "Sign In to Claude Console", signInURL: billingURL,
-        removeTitle: { "Remove \($0.title)" },
+        removeTitle: { "Remove \($0)" },
         removalFailed: "MyUsage couldn’t delete this account’s sign-in from the Keychain, so the account stays. Choose Remove again, and allow it if macOS asks.")
 
     // MARK: Results

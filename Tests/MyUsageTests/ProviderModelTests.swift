@@ -14,7 +14,7 @@ private final class DiagnosticSink {
         name: "Fake Provider", logName: "fake_provider", subtitle: "Credit", button: "Add Account",
         invitation: "Fake Provider can be shown here.", addHint: "To add another account, sign in to it in Chrome.",
         signInTitle: "Sign In to Fake Provider", signInURL: URL(string: "https://example.invalid/sign-in")!,
-        removeTitle: { "Remove \($0.title)" },
+        removeTitle: { "Remove \($0)" },
         removalFailed: "The Keychain kept this fake sign-in, so the account stays.")
 
     /// A card of an obviously fake account.
@@ -621,6 +621,36 @@ private final class DiagnosticSink {
 
         // Assert
         XCTAssertEqual(offers, [true, false, false, true, true, true])
+    }
+
+    // Value: protects=a Muse that is marked connected and whose last reading cannot be read back still offers
+    //   Connect Muse and Disconnect Muse, and Disconnect forgets the stored sign-in; fails_when=the section shows
+    //   the invitation without a button and the menu has no Disconnect Muse, so the stored sign-in cannot be
+    //   reached from the popover; why_new=issue #18, found by the review of #15; seam=none; no_claim=damaged
+    //   preferences on disk (an undecodable value stands in)
+    func testAMuseConnectedWithoutAReadableReadingOffersConnectAndDisconnect() async throws {
+        // Arrange: the mark is set, the reading is damaged, and the sign-in is in the Keychain.
+        let defaults = isolatedDefaults()
+        defaults.set(true, forKey: MuseSession.connectedKey)
+        defaults.set(Data("{".utf8), forKey: MuseSession.readingKey)
+        let secrets = CountingSecretStore()
+        try secrets.save(Data("fake-muse-session".utf8), account: MuseSession.secretName, label: "Fake")
+        let transport = ScriptedSiteTransport()
+        let muse = MuseSession(defaults: defaults, secrets: secrets, cookies: ScriptedSiteCookieStore(), transport: transport)
+        let model = ProviderModel(source: muse, text: MuseUsage.text, openInChrome: { _ in .opened },
+                                  openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in })
+
+        // Act: the popover opens, and the owner chooses the menu's only removal.
+        await model.restore().value
+        let offered = (button: model.offersButton, menu: model.removals.map(\.title))
+        await model.remove(try XCTUnwrap(model.removals.first).id).value
+
+        // Assert
+        XCTAssertTrue(offered.button)
+        XCTAssertEqual(offered.menu, ["Disconnect Muse"])
+        XCTAssertFalse(model.connected)
+        XCTAssertEqual(secrets.accounts, [])
+        XCTAssertEqual(transport.requests.count, 0)
     }
 
     // Value: protects=the section's "Retrieved" line speaks for the cards that were refreshed; a card that
