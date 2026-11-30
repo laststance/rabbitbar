@@ -26,11 +26,15 @@ private final class FakeKeychain: KeychainCalls, @unchecked Sendable {
     private var addCount = 0
     private var failures: [String: OSStatus] = [:]
     private var added: [[String: Any]] = []
+    private var unguarded: [String] = []
+    private var lenient = false
 
     /// The operations in the order they ran: `read`, `add`, `update` and `delete`.
     var operations: [String] { lock.withLock { log } }
     /// How many calls would have made macOS show its prompt.
     var prompts: Int { lock.withLock { asked } }
+    /// The reads and updates whose query let macOS ask, by operation.
+    var callsThatCouldAsk: [String] { lock.withLock { unguarded } }
     /// The attributes of every add so far, the data included.
     var addedAttributes: [[String: Any]] { lock.withLock { added } }
 
@@ -44,6 +48,10 @@ private final class FakeKeychain: KeychainCalls, @unchecked Sendable {
                                                   ownedByThisBuild: ownedByThisBuild)
         }
     }
+
+    /// Lets an update change an item another signature wrote without asking, and leaves the item theirs. Whether the
+    /// real login keychain does that was not checked (#7, #14).
+    func letUpdatesChangeForeignItems() { lock.withLock { lenient = true } }
 
     /// Makes every call of one operation return this status and change nothing, as a failing Keychain does.
     func fail(_ operation: String, with status: OSStatus) { lock.withLock { failures[operation] = status } }
@@ -65,6 +73,7 @@ private final class FakeKeychain: KeychainCalls, @unchecked Sendable {
     func copyData(_ query: [String: Any]) -> (status: OSStatus, data: Data?) {
         lock.withLock {
             log.append("read")
+            if !Self.forbidsPrompt(query) { unguarded.append("read") }
             if let status = failures["read"] { return (status, nil) }
             guard let key = Self.key(query), let item = items[key] else { return (errSecItemNotFound, nil) }
             guard item.ownedByThisBuild else {
@@ -94,9 +103,10 @@ private final class FakeKeychain: KeychainCalls, @unchecked Sendable {
     func update(_ query: [String: Any], _ changes: [String: Any]) -> OSStatus {
         lock.withLock {
             log.append("update")
+            if !Self.forbidsPrompt(query) { unguarded.append("update") }
             if let status = failures["update"] { return status }
             guard let key = Self.key(query), var item = items[key] else { return errSecItemNotFound }
-            guard item.ownedByThisBuild else {
+            guard item.ownedByThisBuild || lenient else {
                 if Self.forbidsPrompt(query) { return errSecInteractionNotAllowed }
                 asked += 1
                 return errSecUserCanceled
@@ -241,5 +251,83 @@ final class KeychainStoreTests: XCTestCase {
         // Assert
         XCTAssertNil(loaded)
         XCTAssertNil(keychain.item(service: service, account: "cr-session"))
+    }
+
+    // MARK: Replacing a stored sign-in
+
+    // Value: protects=a renewed sign-in replaces the stored one in place, without a prompt and without a moment in
+    //   which no item exists, for all three services; fails_when=every save deletes the item and adds it again;
+    //   why_new=issue #8; seam=KeychainCalls; no_claim=that the real login keychain lets a build change its own
+    //   item without asking (the live check of #7 and #14)
+    func testARenewedSignInReplacesTheStoredOneInPlaceWithoutAPrompt() throws {
+        // Arrange
+        let keychain = FakeKeychain()
+        keychain.hold(Data("fake-old".utf8), service: service, account: "muse", label: "MyUsage Muse session")
+        let store = KeychainSecretStore(keychain: keychain)
+
+        // Act
+        try store.save(Data("fake-new".utf8), account: "muse", label: "MyUsage Muse session")
+
+        // Assert
+        XCTAssertEqual(keychain.operations, ["read", "update"])
+        XCTAssertEqual(keychain.item(service: service, account: "muse"),
+                       FakeKeychain.Item(data: Data("fake-new".utf8), label: "MyUsage Muse session", created: 1,
+                                         ownedByThisBuild: true))
+        XCTAssertEqual(keychain.callsThatCouldAsk, [])
+        XCTAssertEqual(keychain.prompts, 0)
+    }
+
+    // Value: protects=an item that a build with another signature wrote is deleted and added anew, also when the
+    //   keychain would let an update through, so the item belongs to this build and the next background read gets
+    //   it; fails_when=the store changes the earlier signature's item in place and every later read reports the
+    //   Keychain as locked; why_new=issue #8; seam=KeychainCalls; no_claim=the real keychain's access lists
+    func testASignInThatAnotherSignatureStoredIsReplacedByDeleteAndAdd() throws {
+        // Arrange
+        let keychain = FakeKeychain()
+        keychain.hold(Data("fake-old".utf8), service: service, account: "claude-console:fake-org",
+                      label: "MyUsage Claude Console session", ownedByThisBuild: false)
+        keychain.letUpdatesChangeForeignItems()
+        let store = KeychainSecretStore(keychain: keychain)
+
+        // Act
+        try store.save(Data("fake-new".utf8), account: "claude-console:fake-org", label: "MyUsage Claude Console session")
+
+        // Assert
+        XCTAssertEqual(keychain.operations, ["read", "delete", "add"])
+        XCTAssertEqual(try store.load("claude-console:fake-org"), Data("fake-new".utf8))
+        XCTAssertEqual(keychain.prompts, 0)
+    }
+
+    // Value: protects=the first save of a sign-in adds its item; fails_when=a save without an item fails or tries
+    //   to change nothing; why_new=issue #8; seam=KeychainCalls; no_claim=the real login keychain
+    func testTheFirstSaveOfASignInAddsItsItem() throws {
+        // Arrange
+        let keychain = FakeKeychain()
+        let store = KeychainSecretStore(keychain: keychain)
+
+        // Act
+        try store.save(Data("fake-new".utf8), account: "muse", label: "MyUsage Muse session")
+
+        // Assert
+        XCTAssertEqual(keychain.operations, ["read", "add"])
+        XCTAssertEqual(try store.load("muse"), Data("fake-new".utf8))
+    }
+
+    // Value: protects=an update the keychain refuses falls back to the delete and add every save used before, so
+    //   the sign-in is still stored; fails_when=a refused update ends the press as a Keychain error;
+    //   why_new=issue #8; seam=KeychainCalls; no_claim=which statuses the real keychain returns for a refused update
+    func testAnUpdateTheKeychainRefusesFallsBackToDeleteAndAdd() throws {
+        // Arrange
+        let keychain = FakeKeychain()
+        keychain.hold(Data("fake-old".utf8), service: service, account: "muse", label: "MyUsage Muse session")
+        keychain.fail("update", with: errSecInteractionNotAllowed)
+        let store = KeychainSecretStore(keychain: keychain)
+
+        // Act
+        try store.save(Data("fake-new".utf8), account: "muse", label: "MyUsage Muse session")
+
+        // Assert
+        XCTAssertEqual(keychain.operations, ["read", "update", "delete", "add"])
+        XCTAssertEqual(try store.load("muse"), Data("fake-new".utf8))
     }
 }

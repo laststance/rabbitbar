@@ -255,9 +255,12 @@ struct SystemKeychain: KeychainCalls {
 /// Generic-password items in the login keychain, service `io.laststance.MyUsage`, one per stored sign-in.
 ///
 /// All three providers keep their sign-ins here: the Claude Console and Muse directly, CodeRabbit through
-/// ``KeychainSessionVault``. Reads never prompt and report ``VaultError/locked`` instead, and a save deletes and
-/// then adds, so the item always belongs to the build that wrote it. That matters after an ad hoc build, whose
-/// items the next build may not read.
+/// ``KeychainSessionVault``. Reads never prompt and report ``VaultError/locked`` instead. A save replaces an item
+/// that this build can already read in place, without a prompt and without a moment in which no item exists. An
+/// item this build cannot read, such as one an earlier build signed ad hoc wrote, is deleted and added anew, so
+/// that it belongs to the build that wrote it and the next read gets it; every save worked that way before.
+/// Whether the real login keychain lets a build change its own item without asking was not checked on a real
+/// Keychain (#7, #14); an update it refuses falls back to the delete and add.
 struct KeychainSecretStore: SecretStore {
     /// The app's own service. Only ``CarryOver`` names another one.
     var service = CodeRabbitSession.installedBundleIdentifier
@@ -300,9 +303,28 @@ struct KeychainSecretStore: SecretStore {
         }
     }
 
+    /// Stores the data under `account`: in place when this build can read the item, otherwise by delete and add.
+    ///
+    /// Called by the presses of Add Account and Connect Muse, by CodeRabbit's session whenever its cookie changes,
+    /// and when a service renews a cookie of a stored sign-in. It lets macOS ask nowhere a save did not ask
+    /// before: the read and the update forbid the prompt, and the delete and add are what every save did.
     func save(_ data: Data, account: String, label: String) throws {
-        // Replacing by delete and add also takes over an item that an earlier signature created.
-        try delete(account)
+        let readable: Bool
+        do {
+            readable = try load(account) != nil
+        } catch {
+            // This build may not read the item: an earlier signature wrote it, or the keychain is locked. Only a
+            // delete and add makes it this build's.
+            try delete(account)
+            try add(data, account: account, label: label)
+            return
+        }
+        if readable {
+            let status = keychain.update(silent(account), [kSecValueData as String: data, kSecAttrLabel as String: label])
+            if status == errSecSuccess { return }
+            // An update the keychain refuses falls back to the delete and add; an item gone since the read is added.
+            if status != errSecItemNotFound { try delete(account) }
+        }
         try add(data, account: account, label: label)
     }
 

@@ -725,8 +725,8 @@ struct KeychainCarryOverSecrets: CarryOverSecrets {
             guard let name = item[kSecAttrAccount as String] as? String, stamps[name] == nil else {
                 throw VaultError.failed(code: "keychain:list:unnamed")
             }
-            // A save deletes and adds, so it always gives an item a new date of creation. The date of change would also
-            // move when the owner answers a prompt with Always Allow.
+            // The earlier builds saved by delete and add, so each of their saves gave the item a new date of creation. The
+            // date of change would also move when the owner answers a prompt with Always Allow.
             guard let created = item[kSecAttrCreationDate as String] as? Date else {
                 throw VaultError.failed(code: "keychain:list:undated")
             }
