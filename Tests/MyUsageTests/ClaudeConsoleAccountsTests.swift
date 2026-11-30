@@ -912,8 +912,9 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         let outcome = await accounts.refresh(.refresh, now: clock.now)
 
         // Assert
+        // The two reads run at the same time, so their requests may come in either order.
         let sent = scripted.requests.dropFirst(sentByThePress)
-            .map { "\($0.value(forHTTPHeaderField: "Cookie") ?? "") \($0.url?.path ?? "")" }
+            .map { "\($0.value(forHTTPHeaderField: "Cookie") ?? "") \($0.url?.path ?? "")" }.sorted()
         XCTAssertEqual(sent, ["\(cookieA) /api/organizations/\(orgA)/prepaid/credits",
                               "\(cookieB) /api/organizations/\(orgB)/prepaid/credits"])
         XCTAssertEqual(outcome.snapshot, ProviderSnapshot())
