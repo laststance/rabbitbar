@@ -2,7 +2,7 @@
 
 MyUsage is a personal Apple Silicon menu bar app. Click the gauge in the menu bar to see, in one popover:
 
-- **CodeRabbit**: the refill rate and the Daily activity chart of your own Personal Usage in the **laststance** organization.
+- **CodeRabbit**: the refill rate and the Daily activity chart of your own Personal Usage in the **laststance** organization, and, for a repository you choose, the reviews the CodeRabbit CLI has left there.
 - **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
 - **Muse**: how much of your weekly allowance is used, and the time until it resets.
 
@@ -48,6 +48,7 @@ For each service MyUsage does the same three things: it takes a sign-in from Chr
 - It takes one cookie, `cr-session` for `app.coderabbit.ai`, and keeps it in the item with the account `cr-session`. A value you paste with **Paste CodeRabbit Session…** is kept in the same item.
 - It sends three read-only `GET` requests to `https://app.coderabbit.ai/trpc/`: who the session belongs to, which organization is selected, and your own usage history. The `User-Agent` is `MyUsage/<version>`.
 - After your first press MyUsage looks in Chrome again by itself, without a prompt, when the session has ended and it waits for a newer one, and while **Renew Sign-In…** waits for your new sign-in.
+- For the **CLI reviews** row it runs the CodeRabbit CLI, `coderabbit usage --agent`, in the repository you chose. The CLI sends its own requests with its own sign-in. MyUsage starts it from `/opt/homebrew/bin`, `/usr/local/bin` or `~/.local/bin`, with no shell, stops it after 20 seconds, reads only the numbers of its answer and drops what it prints on standard error. Neither Chrome nor the web sign-in is involved.
 
 MyUsage shows CodeRabbit numbers only for the account it first saw, in the laststance organization. A sign-in for another account, or another organization selected in CodeRabbit, hides the reading.
 
@@ -105,6 +106,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 - **Refill rate** shows CodeRabbit's reported hourly rate. The bar shows progress through the current rate band, for example "45 out of 50 reviews used". In the highest band there is no threshold, so the card reads "84 reviews used in the past 7 days" and shows "Highest band · no threshold" in place of the bar. After a week without reviews it reads "No review activity in the last 7 days". When the chart counts reviews but CodeRabbit names no band, it reads "Refill rate unavailable" instead.
 - **Daily activity** opens on the day with the most events across all three outcomes. The latest date wins a tie. Hover or click a bar, or focus the chart and use the arrow keys, to inspect another day. Open the date range to read its exact endpoints and time zone. A day that CodeRabbit's history leaves out is drawn as a day without reviews.
 - A reading older than the last read is dimmed and labelled "Last saved reading", or "Last reading from this session" when it could not be saved. A reading restored at launch looks the same until the first read of the run verifies it. The chart's labels and its date range keep full strength.
+- **CLI reviews** appears once you choose a repository with **Choose Repository for CLI Reviews…** in the **…** menu. It shows how many reviews the CodeRabbit CLI has left there in its hourly window, for example "1 of 3 left", and the time until the window is full again, "full in 42m". The number turns orange when none is left. The row is read at the same moments as the services and needs no web sign-in, so it stays current while the CodeRabbit sign-in has ended. Instead of a number it can read "CodeRabbit CLI not found", "Not a git repository", "Unavailable (…)" with the CLI's reason, "No answer within 20 s", "Couldn’t run the CLI", "Couldn’t read the CLI’s answer" or "Folder not found". **Stop Showing CLI Reviews** hides the row again.
 - **Open Personal Usage ↗** opens the official page in Google Chrome. **Open Claude Console ↗** and **Open Muse ↗** do the same for the other two sections once they hold a sign-in. **Show Links to Each Service** in the **…** menu hides or shows all three.
 
 ### The Claude Console section
@@ -195,6 +197,29 @@ With `unavailable` the log line adds `status=<HTTP status>`, or one of these nam
 With `offline` a request did not reach the Console or Muse within 20 seconds. During an **Add Account** press each request has 10 seconds, and once 45 seconds have passed, not counting the time at the macOS prompt, the press checks no further sign-in or organization.
 
 With `unexpected` the line adds `error=<name>` as in the table above. `keychain:locked` means macOS would have had to ask before it released the stored sign-in: the login keychain is locked, or a build signed ad hoc wrote the item and a later build may not read it. The card reads "The Keychain didn't release this sign-in." Unlock the login keychain and press **Refresh**, or press **Add Account** or **Connect Muse**, which read the sign-in from Chrome again and store it anew.
+
+## Wait for a CLI review
+
+Coding agents that run `coderabbit review` in a loop can wait for the CLI's hourly allowance instead of failing on it.
+
+### The status file
+
+After each read of the **CLI reviews** row that got the numbers, MyUsage writes `~/Library/Application Support/MyUsage/coderabbit-cli-usage.json`. It replaces the earlier file in one step, so a reader never finds half of it:
+
+```json
+{
+  "fullCapacityInMs" : 0,
+  "limit" : 3,
+  "remaining" : 3,
+  "repository" : "ryota-murakami/my-usage",
+  "retrieved" : "2026-12-01T03:14:15Z",
+  "rollingWindowMs" : 3600000
+}
+```
+
+- `repository` is the repository the CLI judged, as `owner/name`. `remaining` and `limit` count the CLI's reviews in its rolling window of `rollingWindowMs` milliseconds, and `fullCapacityInMs` is the time from `retrieved` until all of them are back. A field the CLI did not give is `null`.
+- A read that got no numbers leaves the file as it was, so `retrieved` tells how old it is. **Stop Showing CLI Reviews**, or another repository, removes it.
+- `swift run MyUsage` writes its own file under `~/Library/Application Support/MyUsage.dev/`.
 
 ## The installer
 

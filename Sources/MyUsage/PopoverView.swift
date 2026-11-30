@@ -40,6 +40,8 @@ struct PopoverView: View {
     @ObservedObject var hub: ProviderHub
     /// The look the owner chose in the … menu.
     @ObservedObject var appearance: PopoverAppearance
+    /// The CodeRabbit CLI's reviews for the repository the owner chose, a row of the CodeRabbit section.
+    @ObservedObject var cliReviews: CLIReviews
     @State private var detail: UsageDetail?
     /// The height the sections need, measured where they are drawn, so the scroll area can hug them.
     @State private var sectionsHeight: CGFloat = 0
@@ -50,10 +52,13 @@ struct PopoverView: View {
     ///   - model: The CodeRabbit model.
     ///   - hub: The further providers.
     ///   - appearance: The owner's look; `nil` draws the default look without saving a choice, as tests do.
-    @MainActor init(model: UsageModel, hub: ProviderHub, appearance: PopoverAppearance? = nil) {
+    ///   - cliReviews: The CLI reviews row; `nil` leaves the row out and saves no choice, as tests do.
+    @MainActor init(model: UsageModel, hub: ProviderHub, appearance: PopoverAppearance? = nil,
+                    cliReviews: CLIReviews? = nil) {
         self.model = model
         self.hub = hub
         self.appearance = appearance ?? PopoverAppearance(defaults: nil)
+        self.cliReviews = cliReviews ?? CLIReviews(defaults: nil, statusFile: nil)
     }
 
     var body: some View {
@@ -116,6 +121,12 @@ struct PopoverView: View {
                 }
                 .disabled(appearance.theme == .classic)
                 Toggle("Show Links to Each Service", isOn: $appearance.showsLinks)
+                Divider()
+                // The CLI's reviews are shown for one repository the owner chooses; the default popover leaves them out.
+                Button("Choose Repository for CLI Reviews…") { cliReviews.chooseRepository() }
+                if cliReviews.folder != nil {
+                    Button("Stop Showing CLI Reviews") { cliReviews.stopShowing() }
+                }
                 Divider()
                 Toggle("Launch at Login", isOn: Binding(
                     get: { model.loginEnabled },
@@ -194,8 +205,8 @@ struct PopoverView: View {
             statePanel
 
             if model.state == .firstLaunch {
-                // First launch offers its one button and nothing else.
-                EmptyView()
+                // First launch offers its one button, and the CLI's reviews once the owner chose a repository.
+                cliReviewsRow
             } else {
                 // A sentence or button above the panels is set apart from them.
                 if hasStatePanel, model.showsReading || (model.busy && !model.readingSignIn) { Divider() }
@@ -229,9 +240,19 @@ struct PopoverView: View {
                     }
                     .font(.callout).padding(.horizontal, 17).padding(.vertical, 12)
                 }
+                cliReviewsRow
                 Divider()
                 codeRabbitLinks
             }
+        }
+    }
+
+    /// The CLI reviews row under a divider, once the owner chose a repository in the … menu. The CLI needs no web
+    /// sign-in, so every state shows the row, and it is never dimmed.
+    @ViewBuilder private var cliReviewsRow: some View {
+        if cliReviews.folder != nil {
+            Divider()
+            CLIReviewsRow(model: cliReviews, theme: appearance.theme)
         }
     }
 
@@ -459,17 +480,19 @@ struct PopoverView: View {
         HStack {
             Spacer()
             // One indicator per read: the footer's only when no progress line is on screen above.
-            if model.showsFooterProgress || hub.busy {
+            if model.showsFooterProgress || hub.busy || cliReviews.busy {
                 ProgressView().controlSize(.mini).accessibilityLabel("Refreshing")
             }
             Button {
                 model.refresh()
                 hub.refresh()
+                cliReviews.refresh()
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
             .disabled(!Self.refreshEnabled(codeRabbit: (model.enrolled, model.busy),
-                                           providers: hub.models.map { ($0.connected, $0.busy) }))
+                                           providers: hub.models.map { ($0.connected, $0.busy) },
+                                           cliReviews: (cliReviews.folder != nil, cliReviews.busy)))
         }
         .buttonStyle(.link).font(.system(size: 12))
         .padding(.horizontal, 17).padding(.vertical, 9)
@@ -484,9 +507,12 @@ struct PopoverView: View {
     /// - Parameters:
     ///   - codeRabbit: Whether the owner completed Use Chrome Sign-In for CodeRabbit, and whether it is reading.
     ///   - providers: For each further provider, whether it holds a stored sign-in and whether it is reading.
+    ///   - cliReviews: Whether the owner chose a repository for the CLI reviews row, and whether the CLI runs.
     static func refreshEnabled(codeRabbit: (enrolled: Bool, busy: Bool),
-                               providers: [(connected: Bool, busy: Bool)]) -> Bool {
+                               providers: [(connected: Bool, busy: Bool)],
+                               cliReviews: (chosen: Bool, busy: Bool) = (false, false)) -> Bool {
         (codeRabbit.enrolled && !codeRabbit.busy) || providers.contains { $0.connected && !$0.busy }
+            || (cliReviews.chosen && !cliReviews.busy)
     }
 
     private func number(_ value: Double) -> String {

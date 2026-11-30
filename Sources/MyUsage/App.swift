@@ -10,6 +10,8 @@ import SwiftUI
     private lazy var hub = AppDelegate.makeHub()
     /// The look the owner chose in the … menu, saved with the app's other preferences.
     private lazy var appearance = PopoverAppearance(defaults: AppDelegate.appearancePreferences())
+    /// The CodeRabbit CLI's reviews for the repository the owner chose in the … menu.
+    private lazy var cliReviews = AppDelegate.makeCLIReviews()
     /// Gives the popover the owner's Light or Dark choice while the app runs.
     private var appearanceSink: AnyCancellable?
     /// Keeps the menu bar item's look in step with the sign-ins and the owner's choice, as ``MenuBarIcon`` decides.
@@ -32,7 +34,8 @@ import SwiftUI
         button.setAccessibilityLabel("MyUsage")
         button.action = #selector(togglePopover)
         button.target = self
-        let content = NSHostingController(rootView: PopoverView(model: model, hub: hub, appearance: appearance))
+        let content = NSHostingController(rootView: PopoverView(model: model, hub: hub, appearance: appearance,
+                                                                cliReviews: cliReviews))
         content.sizingOptions = [.preferredContentSize]
         popover.contentViewController = content
         popover.behavior = .transient
@@ -44,10 +47,12 @@ import SwiftUI
         // when the read that Use Chrome Sign-In started has finished.
         model.onShowRequested = { [weak self] in self?.showPopover() }
         hub.onShowRequested = { [weak self] in self?.showPopover() }
+        cliReviews.onShowRequested = { [weak self] in self?.showPopover() }
         quitOnTerminationSignal()
         model.activate()
         hub.activate()
         showEndedSignInsOnTheItem()
+        cliReviews.activate()
 
         // Only an explicit interactive launch brings the popover forward. Login launches remain quiet.
         if ProcessInfo.processInfo.arguments.contains("--show") { showPopoverOnceTheItemIsPlaced() }
@@ -117,6 +122,19 @@ import SwiftUI
         return ProviderHub(models: [console, muse])
     }
 
+    /// Builds the CLI reviews row's model on the preferences and the status file this process may use.
+    ///
+    /// The installed app saves the chosen repository with its own preferences and writes the status file agents
+    /// read, `~/Library/Application Support/MyUsage/coderabbit-cli-usage.json`. Any other run uses the separate
+    /// development preferences and writes its file under `MyUsage.dev`, so that it never overwrites the installed
+    /// app's.
+    private static func makeCLIReviews() -> CLIReviews {
+        let installed = CodeRabbitSession.stores(forBundleIdentifier: Bundle.main.bundleIdentifier) == .installed
+        let folder = installed ? "MyUsage" : "MyUsage.dev"
+        return CLIReviews(defaults: appearancePreferences(),
+                          statusFile: URL.applicationSupportDirectory.appending(path: "\(folder)/coderabbit-cli-usage.json"))
+    }
+
     /// Quits the normal way on SIGTERM, which the installer sends before it replaces the app.
     ///
     /// Without a handler the process ends at once and `applicationWillTerminate` never runs, so the rate last seen
@@ -172,6 +190,7 @@ import SwiftUI
         hub.visibleHeight = (button.window?.screen ?? NSScreen.main)?.visibleFrame.height
         model.willOpen()
         hub.willOpen()
+        cliReviews.willOpen()
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
