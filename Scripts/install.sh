@@ -224,9 +224,9 @@ fi
 # CI replaces it, so that no check ever runs the real build.
 carry_over() {
     arch -arm64 "$app/Contents/MacOS/MyUsage" --carry-over-from "$previous" >&2 && return 0
-    echo "install: the data of $previous was not copied; nothing of it was changed and nothing was replaced (CARRY_OVER_FAILED). fix: follow the line above, then rerun ./Scripts/install.sh with the same options" >&2
-    # The earlier app was quit for the copy, so it comes back.
+    # The earlier app was quit for the copy, so it comes back. The message is last: writing to a closed terminal fails.
     if (( was_running )); then open "$dest" >&2 || true; fi
+    echo "install: the data of $previous was not copied; nothing of it was changed and nothing was replaced (CARRY_OVER_FAILED). fix: follow the line above, then rerun ./Scripts/install.sh with the same options" >&2
     exit 1
 }
 
@@ -234,22 +234,25 @@ carry_over() {
 erase_previous() {
     local status=0
     arch -arm64 "$dest/Contents/MacOS/MyUsage" --erase-previous "$previous" >&2 || status=$?
-    (( status )) || return 0
-    if (( status == 3 )) && [[ -e "$stage/previous.app" ]]; then
-        # The earlier app was used after its data was copied. Nothing was erased and the new build was never opened, so
-        # the earlier app goes back and the next run copies what it holds then.
+    if (( status == 3 )); then
+        # The earlier app was used after its data was copied, or the copies cannot be read. Nothing was erased and the
+        # new build was never opened, so what was installed before goes back, and the next run copies what it finds.
         mv "$dest" "$app"
-        mv "$stage/previous.app" "$dest"
-        echo "install: the data of $previous changed while it was being moved; the earlier app is back in place (CARRY_OVER_FAILED). fix: quit it, then rerun ./Scripts/install.sh with the same options" >&2
+        if [[ -e "$stage/previous.app" ]]; then mv "$stage/previous.app" "$dest"; fi
         if (( was_running )); then open "$dest" >&2 || true; fi
+        echo "install: the data of $previous could not be moved; nothing of it was changed and what was installed before is back in place (CARRY_OVER_FAILED). fix: follow the line above, then rerun ./Scripts/install.sh with the same options" >&2
         exit 1
+    elif (( status )); then
+        echo "warning: some data is still stored under $previous (PREVIOUS_LEFT_BEHIND). fix: follow the line above, then rerun ./Scripts/install.sh with the same options" >&2
     fi
-    echo "warning: some data is still stored under $previous (PREVIOUS_LEFT_BEHIND). fix: follow the line above, then rerun ./Scripts/install.sh with the same options" >&2
 }
 
 was_running=0
 quit_running
 if [[ -n "$previous" ]]; then
+    # Nothing cuts the move off from here to its end, not Ctrl-C and not a closed terminal: in between the earlier app
+    # lies in the staging folder, which goes when this script ends.
+    trap '' HUP INT QUIT TERM PIPE
     carry_over
 fi
 if [[ -e "$dest" ]]; then
@@ -258,6 +261,7 @@ fi
 mv "$app" "$dest"
 if [[ -n "$previous" ]]; then
     erase_previous
+    trap - HUP INT QUIT TERM PIPE
 fi
 echo "$dest"
 # Start the new build only when one was running before or the owner asked for it.

@@ -125,7 +125,11 @@ struct CarryOver {
         guard !stores.isRunning(previous) else { throw Failure.stillRunning }
         let mark = try mark()
         switch mark?.state {
-        case .erasing, .used: return Summary()
+        case .erasing, .used:
+            // What appeared under the earlier identifier since then could not be brought together with what MyUsage
+            // holds now. The earlier app must not be replaced over it.
+            if let mark { try checkEarlier(mark) }
+            return Summary()
         case .opened: throw Failure.alreadyInUse
         case .copying, .complete: break
         case nil:
@@ -140,57 +144,80 @@ struct CarryOver {
         // An identifier MyUsage was never used under is not an earlier one of MyUsage. Sign-ins without the settings
         // that belong to them would be deleted by the app at its next launch.
         guard !Set(settings.keys).isDisjoint(with: Self.useKeys) else { throw Failure.nothingFound }
+        // An earlier copy may hold a sign-in the earlier identifier no longer has. While the settings name it, it is the
+        // only one there is, and it stays.
+        let kept = try stores.signIns(current).keys.filter { signIns[$0] == nil && Self.isNamed($0, by: settings) }
+        let copy = Copied(settings: settings, reading: reading, signIns: signIns, names: (Array(signIns.keys) + kept).sorted())
         // Both identifiers still hold what was copied, so there is nothing to do and nothing to ask for.
-        if let mark, mark == Self.mark(.complete, settings, reading, signIns), try holds(settings, reading, signIns) {
-            return Summary()
-        }
+        if let mark, mark == copy.mark, try holds(copy) { return Summary() }
 
         do {
-            try write(settings, reading, signIns, willAsk: willAsk)
+            try write(copy, willAsk: willAsk)
         } catch {
-            // No copy of a sign-in stays behind a failed attempt. The earlier identifier still holds everything. The
-            // mark goes back first, so that no power failure can bring a complete one back over what is removed here.
-            try? put(Mark(state: .copying))
-            for name in ((try? stores.signIns(current)) ?? [:]).keys.sorted() { try? stores.removeSignIn(name, current) }
-            try? stores.removeFiles(current)
+            takeBack()
             throw error
         }
         return Summary(settings: settings.count, reading: reading != nil, signIns: signIns.count)
     }
 
+    /// What a copy takes from the earlier identifier, and what the current one holds once it is complete.
+    private struct Copied {
+        let settings: [String: Any]
+        let reading: SavedUsage?
+        /// The sign-ins under the earlier identifier, with their stamps.
+        let signIns: [String: String]
+        /// The names of all sign-ins the current identifier holds afterwards.
+        let names: [String]
+
+        var mark: Mark {
+            Mark(state: .complete, settings: fingerprint(settings), reading: fingerprint(reading),
+                 signIns: fingerprints(signIns), names: names.map { fingerprint($0) }.sorted())
+        }
+    }
+
     /// Writes everything under the current identifier, reads it back, and marks the copy complete.
-    private func write(_ settings: [String: Any], _ reading: SavedUsage?, _ signIns: [String: String],
-                       willAsk: (Int) -> Void) throws {
+    private func write(_ copy: Copied, willAsk: (Int) -> Void) throws {
         // The settings and the mark are written together; a copy that stops before its end starts over.
-        try stores.setDomain(settings.merging([Self.stateKey: try Self.encoded(Mark(state: .copying))]) { _, mark in mark },
-                             current)
+        let started = try Self.encoded(Mark(state: .copying))
+        try stores.setDomain(copy.settings.merging([Self.stateKey: started]) { _, mark in mark }, current)
         // The mark is on the disk before the first sign-in is written. Otherwise a power failure could leave sign-ins
         // without it, and the next run would take them for the owner's own.
         try stores.settle(current)
-        for name in try stores.signIns(current).keys.sorted() { try stores.removeSignIn(name, current) }
-        if let reading { try stores.saveReading(reading, current) }
-        var copied: [String: Data] = [:]
-        if !signIns.isEmpty { willAsk(signIns.count) }
-        for name in signIns.keys.sorted() {
+        for name in try stores.signIns(current).keys.sorted() where !copy.names.contains(name) {
+            try stores.removeSignIn(name, current)
+        }
+        if let reading = copy.reading { try stores.saveReading(reading, current) }
+        var written: [String: Data] = [:]
+        if !copy.signIns.isEmpty { willAsk(copy.signIns.count) }
+        for name in copy.signIns.keys.sorted() {
             // The one moment macOS may ask: the item still belongs to the earlier identifier.
             guard let data = try stores.signIn(name, previous, asking: true) else { throw Failure.notTheSame }
+            // The prompt may have waited for a long time. What was opened meanwhile holds the owner's data.
+            guard try mark()?.state == .copying else { throw Failure.alreadyInUse }
             try stores.saveSignIn(data, name, current)
-            copied[name] = data
+            written[name] = data
         }
 
         // Nothing written so far is trusted until it reads back the same, without macOS having to ask.
-        guard try holds(settings, reading, signIns) else { throw Failure.notTheSame }
-        for (name, data) in copied {
+        guard try holds(copy) else { throw Failure.notTheSame }
+        for (name, data) in written {
             guard try stores.signIn(name, current, asking: false) == data else { throw Failure.notTheSame }
         }
-        try put(Self.mark(.complete, settings, reading, signIns))
-        guard try holds(settings, reading, signIns) else { throw Failure.notTheSame }
+        guard try mark()?.state == .copying else { throw Failure.alreadyInUse }
+        try put(copy.mark)
+        guard try holds(copy) else { throw Failure.notTheSame }
     }
 
-    private static func mark(_ state: Mark.State, _ settings: [String: Any], _ reading: SavedUsage?,
-                             _ signIns: [String: String]) -> Mark {
-        Mark(state: state, settings: fingerprint(settings), reading: fingerprint(reading), signIns: fingerprints(signIns),
-             names: signIns.keys.map(fingerprint).sorted())
+    /// Leaves no copy of a sign-in behind a failed attempt. The earlier identifier still holds everything.
+    private func takeBack() {
+        // What was opened meanwhile holds the owner's data, and nobody takes that back.
+        guard let state = try? mark()?.state, [.copying, .complete].contains(state) else { return }
+        // The mark goes back first, so that no power failure can bring a complete one back over what is removed here.
+        guard (try? put(Mark(state: .copying))) != nil, let originals = try? stores.signIns(previous),
+              let copies = try? stores.signIns(current) else { return }
+        for name in copies.keys.sorted() where originals[name] != nil { try? stores.removeSignIn(name, current) }
+        // While a copy is left, the mark stays with it: without one the next run would take it for the owner's own.
+        if let left = try? stores.signIns(current), left.isEmpty { try? stores.removeFiles(current) }
     }
 
     /// Writes the mark and nothing else, reads it back, and waits until it is on the disk. What follows may remove
@@ -201,19 +228,26 @@ struct CarryOver {
         try stores.settle(current)
     }
 
-    /// Whether the current identifier holds these settings, this reading and sign-ins of these names.
-    private func holds(_ settings: [String: Any], _ reading: SavedUsage?, _ signIns: [String: String]) throws -> Bool {
+    /// Whether the current identifier holds all of it, and the sign-ins are readable without macOS having to ask.
+    private func holds(_ copy: Copied) throws -> Bool {
         let written = Self.settings(in: try stores.domain(current))
-        let stored = try stores.signIns(current)
-        return NSDictionary(dictionary: written).isEqual(to: settings)
-            && Self.fingerprint(stores.reading(current)) == Self.fingerprint(reading)
-            && stored.keys.sorted() == signIns.keys.sorted()
+        guard NSDictionary(dictionary: written).isEqual(to: copy.settings),
+              Self.fingerprint(stores.reading(current)) == Self.fingerprint(copy.reading),
+              try stores.signIns(current).keys.sorted() == copy.names else { return false }
+        return copy.names.allSatisfy(isReadable)
+    }
+
+    /// Whether the current identifier holds this sign-in and gets it without macOS having to ask. One that a build with
+    /// another signature wrote is not readable.
+    private func isReadable(_ name: String) -> Bool {
+        ((try? stores.signIn(name, current, asking: false)) ?? Data()).isEmpty == false
     }
 
     /// Removes what is stored under the earlier identifier, after a copy was complete.
     ///
-    /// Only what that copy read is removed. A sign-in goes only while the current identifier holds one of the same
-    /// name. Whatever cannot be removed stays, and the command can run again.
+    /// Only what that copy read is removed. A sign-in goes only while the current identifier can read one of the same
+    /// name, and the settings go last, once no sign-in is left. Whatever cannot be removed stays, and the command can
+    /// run again.
     ///
     /// - Returns: How many things are still stored under the earlier identifier.
     func erase() throws -> Int {
@@ -221,9 +255,11 @@ struct CarryOver {
         try checkEarlier(mark)
         if mark.state == .complete {
             // Nobody has opened MyUsage since the copy, so everything has to be there as it was written.
+            let names = try stores.signIns(current).keys
             guard Self.fingerprint(Self.settings(in: try stores.domain(current))) == mark.settings,
                   Self.fingerprint(stores.reading(current)) == mark.reading,
-                  try stores.signIns(current).keys.map(Self.fingerprint).sorted() == mark.names else { throw Failure.notTheSame }
+                  names.map({ Self.fingerprint($0) }).sorted() == mark.names,
+                  names.allSatisfy(isReadable) else { throw Failure.notTheSame }
             // From here on no copy may start again: it would replace what is no longer under the earlier identifier.
             mark.state = .erasing
             try put(mark)
@@ -231,14 +267,14 @@ struct CarryOver {
             // The run that wrote the mark may have stopped before it reached the disk. Nothing is removed until it has.
             try stores.settle(current)
         }
-        for name in try stores.signIns(previous).keys.sorted() {
-            // Without its counterpart this is the only copy of a sign-in, so it is not for this step to remove.
-            guard let kept = try? stores.signIn(name, current, asking: false), !kept.isEmpty else { continue }
+        // Without its counterpart a sign-in is the only one there is, so it is not for this step to remove.
+        for name in try stores.signIns(previous).keys.sorted() where isReadable(name) {
             // Looked at again right before each removal: the earlier app may have saved it anew a moment ago.
             try checkEarlier(mark)
             try? stores.removeSignIn(name, previous)
         }
-        if stores.hasFiles(previous) {
+        // The earlier app would delete a sign-in whose settings are gone.
+        if try stores.signIns(previous).isEmpty, stores.hasFiles(previous) {
             try checkEarlier(mark)
             try? stores.removeFiles(previous)
         }
@@ -272,6 +308,19 @@ struct CarryOver {
     /// The preferences a copy moves as they are: all but the saved reading, which has a grant of its own, and the mark.
     static func settings(in domain: [String: Any]) -> [String: Any] {
         domain.filter { key, _ in key != stateKey && !UsageCache.recordKeys.contains(key) }
+    }
+
+    /// Whether the settings name this sign-in: the bound CodeRabbit account, a listed Console account, a connected Muse.
+    static func isNamed(_ name: String, by settings: [String: Any]) -> Bool {
+        switch name {
+        case CodeRabbitUsage.sessionCookieName: return !((settings[CodeRabbitSession.ownerKey] as? String) ?? "").isEmpty
+        case MuseSession.secretName: return settings[MuseSession.connectedKey] as? Bool == true
+        default:
+            guard let list = settings[ClaudeConsoleAccounts.listKey] as? Data else { return false }
+            // A list that cannot be read may name it.
+            guard let accounts = try? JSONDecoder().decode([ClaudeConsoleAccounts.StoredAccount].self, from: list) else { return true }
+            return accounts.contains { ClaudeConsoleAccounts.secretName($0.id) == name }
+        }
     }
 
     private static func encoded(_ mark: Mark) throws -> Data { try JSONEncoder().encode(mark) }
@@ -337,12 +386,25 @@ extension CarryOver {
         }
 
         /// Keeps the step from being cut off in the middle, and lets one run at a time on this Mac, whichever folder the
-        /// installer works in. Only the end of the process lets the lock go.
+        /// installer works in, and only while MyUsage is closed.
         static func begin() -> Bool {
-            for interruption in [SIGINT, SIGTERM, SIGHUP] { signal(interruption, SIG_IGN) }
-            let path = URL.cachesDirectory.appending(path: "io.laststance.MyUsage.carry-over.lock").path
-            let file = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-            return file >= 0 && flock(file, LOCK_EX | LOCK_NB) == 0
+            for interruption in [SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE] { signal(interruption, SIG_IGN) }
+            return MoveLock().hold(LOCK_EX) == .held
+        }
+
+        /// Whether the next build can read what this one writes to the Keychain. An ad hoc signature names one build
+        /// only, so a move with it would leave sign-ins that no later build reads.
+        static func isStablySigned() -> Bool {
+            var code: SecCode?
+            var still: SecStaticCode?
+            var info: CFDictionary?
+            guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+                  SecCodeCopyStaticCode(code, [], &still) == errSecSuccess, let still,
+                  SecCodeCopySigningInformation(still, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+                  let details = info as? [String: Any], let flags = details[kSecCodeInfoFlags as String] as? UInt32
+            else { return false }
+            let chain = details[kSecCodeInfoCertificates as String] as? [Any] ?? []
+            return flags & SecCodeSignatureFlags.adhoc.rawValue == 0 && !chain.isEmpty
         }
 
         /// Runs the step in the installed app and says how it ended, in counts and codes only.
@@ -350,12 +412,13 @@ extension CarryOver {
         /// - Parameters:
         ///   - bundleIdentifier: The running process's. Only the installed app may read the Keychain.
         ///   - stores: The stores to use; the system's own by default.
+        ///   - isStablySigned: Whether this build's signature outlasts it; see ``isStablySigned()``.
         ///   - begin: Called before anything is read; see ``begin()``.
-        ///   - say: Prints one line. By default it goes to standard error.
+        ///   - say: Prints one line. By default it goes to standard error, where a closed terminal changes nothing.
         /// - Returns: One of ``Status``.
         func run(bundleIdentifier: String? = Bundle.main.bundleIdentifier, stores: CarryOverStores? = nil,
-                 begin: () -> Bool = Command.begin,
-                 say: (String) -> Void = { FileHandle.standardError.write(Data(("carry-over: " + $0 + "\n").utf8)) }) -> Int32 {
+                 isStablySigned: () -> Bool = Command.isStablySigned, begin: () -> Bool = Command.begin,
+                 say: (String) -> Void = { fputs("carry-over: " + $0 + "\n", stderr) }) -> Int32 {
             guard CodeRabbitSession.stores(forBundleIdentifier: bundleIdentifier) == .installed else {
                 say("DEV_STORES: this is not the installed MyUsage.app, so nothing was read")
                 return Status.stopped
@@ -364,8 +427,12 @@ extension CarryOver {
                 say("'\(previous)' is not an earlier bundle identifier of MyUsage; nothing was read")
                 return Status.notAnIdentifier
             }
+            guard isStablySigned() else {
+                say("this build is signed ad hoc, so the next one could not read the sign-ins it copies; nothing was read")
+                return Status.stopped
+            }
             guard begin() else {
-                say("another install is moving data right now; nothing was read")
+                say("MyUsage is open, or another install is moving data right now; nothing was read. Quit MyUsage")
                 return Status.stopped
             }
             let current = CodeRabbitSession.installedBundleIdentifier
@@ -402,12 +469,33 @@ extension CarryOver {
             case Failure.notTheSame: return "what was copied did not read back the same"
             case Failure.notComplete: return "nothing was erased, because no copy is complete"
             case Failure.changedSince:
-                return "nothing was erased, because what is stored under \(previous) is not what was copied"
+                return "what is stored under \(previous) is not what was copied; nothing of it was changed"
             case Failure.stillRunning: return "the app with the identifier \(previous) is running. Quit it"
             case VaultError.locked: return "macOS did not release a stored sign-in"
             default: return "stopped with error=\(storeErrorCode(error))"
             }
         }
+    }
+}
+
+/// The lock between a move and an open MyUsage: many may be open, or one step of a move runs.
+///
+/// A copy can wait at a Keychain prompt for as long as the owner likes. MyUsage opened meanwhile, from whichever
+/// folder, would store data the copy then replaces.
+struct MoveLock {
+    enum Outcome { case held, taken, unavailable }
+
+    var path = URL.cachesDirectory.appending(path: "io.laststance.MyUsage.carry-over.lock").path
+
+    /// Takes the lock until the process ends.
+    ///
+    /// - Parameter kind: `LOCK_SH` for an open MyUsage, `LOCK_EX` for a step of a move.
+    func hold(_ kind: Int32) -> Outcome {
+        let file = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard file >= 0 else { return .unavailable }
+        if flock(file, kind | LOCK_NB) == 0 { return .held }
+        close(file)
+        return .taken
     }
 }
 
@@ -436,6 +524,10 @@ struct SystemCarryOverStores: CarryOverStores {
         // earlier app's file is compared: what this process just wrote may reach its own file a moment later.
         let file = preferencesFile(identifier)
         guard identifier != current, FileManager.default.fileExists(atPath: file.path) else { return values }
+        // Another spelling of the identifier finds the same file on a disk that ignores case, and other Keychain items.
+        guard try FileManager.default.contentsOfDirectory(atPath: preferences.path).contains(file.lastPathComponent) else {
+            throw VaultError.failed(code: "preferences:spelling")
+        }
         let onDisk = NSDictionary(contentsOf: file) as? [String: Any]
         // A file that cannot be read says nothing about a domain that was, and everything against an empty one.
         let isWhole = onDisk.map { Set($0.keys).isSubset(of: values.keys) } ?? !values.isEmpty
@@ -587,9 +679,12 @@ struct KeychainCarryOverSecrets: CarryOverSecrets {
             guard let name = item[kSecAttrAccount as String] as? String, stamps[name] == nil else {
                 throw VaultError.failed(code: "keychain:list:unnamed")
             }
-            // A save deletes and adds, so it always gives an item new dates.
-            let dates = [kSecAttrCreationDate, kSecAttrModificationDate].map { item[$0 as String] as? Date }
-            stamps[name] = dates.map { $0.map { "\($0.timeIntervalSinceReferenceDate)" } ?? "-" }.joined(separator: "/")
+            // A save deletes and adds, so it always gives an item a new date of creation. The date of change would also
+            // move when the owner answers a prompt with Always Allow.
+            guard let created = item[kSecAttrCreationDate as String] as? Date else {
+                throw VaultError.failed(code: "keychain:list:undated")
+            }
+            stamps[name] = "\(created.timeIntervalSinceReferenceDate)"
         }
         return stamps
     }

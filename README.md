@@ -224,8 +224,9 @@ It stops with `DESTINATION_OCCUPIED` and prints the earlier identifier. Run it a
 
 - The script quits the earlier app. The new build then copies your settings, your last reading and every stored sign-in, and reads all of it back. macOS asks once for each stored sign-in, because the items still belong to the earlier identifier: enter your login password and choose **Allow**.
 - Only when all of it reads back the same is the app replaced, and only then is the data under the earlier identifier removed. If you refuse a prompt, or anything fails, the earlier app and its data stay as they were, and you can run the same command again.
+- It needs a signature that lasts. A build signed ad hoc refuses the move, because the next build could not read the sign-ins it copied.
 - The new build may remove only what it copied. If the earlier app was used in between, nothing is removed and the earlier app goes back into place. What cannot be removed stays, and the script says so with `PREVIOUS_LEFT_BEHIND`.
-- The step itself cannot be cut off with Ctrl-C, so that it never stops in the middle. To stop it, refuse a prompt.
+- The move cannot be cut off with Ctrl-C or by closing the terminal, so that it never stops in the middle. To stop it, refuse a prompt. MyUsage cannot be opened while it runs.
 
 Three things belong to macOS and cannot be moved. Allow them once more:
 

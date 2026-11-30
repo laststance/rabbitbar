@@ -121,8 +121,11 @@ is_leftover() {
 clean_this_mac() {
     local trash folder path moved=0 number=0 batch
     trash="$HOME/.Trash/MyUsage leftovers $(date +%Y-%m-%d\ %H.%M.%S)"
-    # The privacy settings of the first identifier go while macOS still knows an app that has it.
-    tccutil reset All "$identifier" >/dev/null 2>&1 || true
+    # The privacy settings of the first identifier go while macOS still knows an app that has it, and not before its
+    # data was moved: until then the earlier app needs them.
+    if [[ ! -e "$HOME/Library/Preferences/$identifier.plist" && ! -e "$HOME/Library/Application Support/$identifier" ]]; then
+        tccutil reset All "$identifier" >/dev/null 2>&1 || true
+    fi
     for folder in "${folders[@]}"; do
         number=$((number + 1))
         batch=()

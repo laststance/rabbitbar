@@ -51,6 +51,8 @@ at="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$MYUSAGE_INSTALL_DI
 runs=no
 [ -n "$STANDIN_PID" ] && kill -0 "$STANDIN_PID" 2>/dev/null && case "$(ps -o stat= -p "$STANDIN_PID")" in Z*) ;; *) runs=yes ;; esac
 echo "$3 $4 installed=$at running=$runs" >>"$FAKE_ARCH_LOG"
+# Ctrl-C and a closed terminal reach the installer while the step runs.
+[ -n "$FAKE_INTERRUPT" ] && for s in INT HUP QUIT TERM PIPE; do kill -"$s" "$PPID"; done
 case "$3" in
 --carry-over-from) exit "${FAKE_COPY_STATUS:-0}" ;;
 --erase-previous) exit "${FAKE_ERASE_STATUS:-0}" ;;
@@ -58,7 +60,7 @@ case "$3" in
 esac
 EOF
 chmod +x "$work/bin/arch"
-export FAKE_ARCH_LOG="$work/arch.log" STANDIN_PID=""
+export FAKE_ARCH_LOG="$work/arch.log" STANDIN_PID="" FAKE_INTERRUPT=""
 export PATH="$work/bin:$PATH"
 
 # A stand-in for the app: "ignore-term" ignores SIGTERM, otherwise SIGTERM ends it.
@@ -309,6 +311,39 @@ for was_running in yes no; do
         [[ ! -e "$FAKE_OPEN_LOG" ]] || fail "an app that was not running was started"
     fi
     standin_pid=""
+    rm -f "$FAKE_ARCH_LOG"
+done
+
+# Value: protects=as above, for a first install: there is no earlier app to put back, and the new build must not stay
+#   over data that was not moved; fails_when=it stays and opens; why_new=as above; seam=arch; no_claim=as above
+echo "check: a move whose erase finds newer data leaves no app where there was none" >&2
+dir="$(mktemp -d "$work/absent.XXXXXX")"
+export FAKE_OPEN_LOG="$work/open-absent.log"
+FAKE_ERASE_STATUS=3 MYUSAGE_INSTALL_DIR="$dir" run_install --carry-over-from io.laststance.Before --open
+[[ "$status" -eq 1 ]] || fail "newer data without an installed app exited $status, expected 1"
+[[ -z "$(ls -1 "$dir")" ]] || fail "the new build stayed over data that was not moved"
+[[ ! -s "$work/out" && ! -e "$FAKE_OPEN_LOG" ]] || fail "a move that was taken back started or reported an app"
+rm -f "$FAKE_ARCH_LOG"
+
+# Value: protects=Ctrl-C or a closed terminal during a step never ends the script between the swap and its end, when
+#   the earlier app lies in a folder that goes with the script; fails_when=a signal ends it; why_new=as above;
+#   seam=arch (it sends the signals); no_claim=SIGKILL and a power failure, after which the folder stays
+echo "check: a move goes on to its end when it is interrupted, and takes newer data back even then" >&2
+for erase in 0 3; do
+    dir="$(mktemp -d "$work/interrupt.XXXXXX")"
+    make_standin_bundle "$dir" io.laststance.Before
+    before="$(bundle_fingerprint "$dir/MyUsage.app")"
+    export FAKE_OPEN_LOG="$work/open-interrupt-$erase.log"
+    FAKE_INTERRUPT=yes FAKE_ERASE_STATUS="$erase" MYUSAGE_INSTALL_DIR="$dir" run_install --carry-over-from io.laststance.Before
+    [[ "$(wc -l <"$FAKE_ARCH_LOG" | tr -d ' ')" -eq 2 ]] || fail "an interrupted move did not run both steps"
+    if [[ "$erase" == 0 ]]; then
+        [[ "$status" -eq 0 && "$(identifier_in "$dir")" == io.laststance.MyUsage ]] || fail "an interrupted move did not finish ($status)"
+    else
+        [[ "$status" -eq 1 && "$before" == "$(bundle_fingerprint "$dir/MyUsage.app")" ]] \
+            || fail "an interrupted move did not put the earlier app back ($status)"
+    fi
+    rm -f "$dir/.myusage-install.lock"
+    [[ "$(ls -1A "$dir")" == "MyUsage.app" ]] || fail "an interrupted move left something behind"
     rm -f "$FAKE_ARCH_LOG"
 done
 
