@@ -20,6 +20,9 @@ enum ClaudeConsole {
     static let rules = [URLSessionTransport.Rule(host: host, methods: ["GET"])]
     /// How many grant rows a card shows before the rest is summed up as "More grants".
     static let grantRows = 6
+    /// The bound every amount of a credits answer stays below, and the remaining amounts of its grants added up:
+    /// 9 × 10¹⁵ minor units. Below it the card's sums and differences cannot overflow, whatever the number of grants.
+    static let amountBound = 9_000_000_000_000_000
 
     /// The words of the Claude Console section.
     static let text = ProviderText(
@@ -27,7 +30,8 @@ enum ClaudeConsole {
         invitation: "MyUsage can show the API credit of your Claude Console organizations. It reads your Console sign-in from Google Chrome when you press Add Account.",
         addHint: "To add another account, sign in to it in Chrome, then press Add Account.",
         signInTitle: "Sign In to Claude Console", signInURL: billingURL,
-        removeTitle: { "Remove \($0.title)" })
+        removeTitle: { "Remove \($0)" },
+        removalFailed: "MyUsage couldn’t delete this account’s sign-in from the Keychain, so the account stays. Choose Remove again, and allow it if macOS asks.")
 
     // MARK: Results
 
@@ -139,9 +143,15 @@ enum ClaudeConsole {
             throw FormatError(rule: .consoleCredits)
         }
         guard let amount = integer(object["amount"]) else { throw FormatError(rule: .consoleAmount) }
-        let currency = (text(object["currency"]) ?? "USD").uppercased()
-        guard currency.range(of: #"^[A-Z]{3}$"#, options: .regularExpression) != nil else {
-            throw FormatError(rule: .consoleCurrency)
+        // Only a missing currency means dollars. A field of another kind, or an empty one, is an answer MyUsage
+        // does not understand, and showing it in dollars could show the wrong money.
+        var currency = "USD"
+        if let field = object["currency"], !(field is NSNull) {
+            guard let code = (field as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                  code.range(of: #"^[A-Z]{3}$"#, options: .regularExpression) != nil else {
+                throw FormatError(rule: .consoleCurrency)
+            }
+            currency = code
         }
         var exponent = 2
         if let balance = object["balance"], !(balance is NSNull) {
@@ -177,6 +187,13 @@ enum ClaudeConsole {
                                     granted: granted, remaining: min(max(0, remaining), granted), ends: ends,
                                     promotional: promotional))
             }
+        }
+        // The card adds up what is left of the grants. Each term is below the bound and the total is checked after
+        // every addition, so the addition itself cannot overflow.
+        var left = 0
+        for grant in grants {
+            left += grant.remaining
+            guard left < amountBound else { throw FormatError(rule: .consoleGrantAmount) }
         }
         return Credits(amount: amount, currency: currency, exponent: exponent, grants: grants)
     }
@@ -253,11 +270,11 @@ enum ClaudeConsole {
 
     // MARK: Helpers
 
-    /// A JSON number that is a whole number, as an `Int`. Booleans, fractions and text are not.
+    /// A JSON number that is a whole number below ``amountBound``, as an `Int`. Booleans, fractions and text are not.
     static func integer(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         let double = number.doubleValue
-        guard double.isFinite, double == double.rounded(), abs(double) < 9e15 else { return nil }
+        guard double.isFinite, double == double.rounded(), abs(double) < Double(amountBound) else { return nil }
         return Int(double)
     }
 
@@ -510,9 +527,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
                 }
                 continue
             }
-            let outcome = await read(account)
-            // The account may have been removed while its request was on the way; then its result is dropped.
-            guard let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
+            // The account may have been removed while a request was on its way; then the read stopped and its
+            // result is dropped.
+            guard let outcome = await read(account),
+                  let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
             update { accounts in
                 guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
                 switch outcome {
@@ -534,12 +552,21 @@ actor ClaudeConsoleAccounts: QuotaSource {
         return ProviderOutcome(snapshot: current(), events: events)
     }
 
-    func remove(_ id: String) async -> ProviderSnapshot {
-        // The record goes first, so a request that is still on the way finds no account to write to.
+    func remove(_ id: String) async -> RemovalOutcome {
+        // The sign-in goes first: an account whose sign-in the Keychain keeps stays listed, so that Remove is
+        // still offered for it. Nothing runs between the two steps, so a request that is still on its way finds
+        // either both or neither.
+        do {
+            try secrets.delete(Self.secretName(id))
+        } catch {
+            let position = list().firstIndex { $0.id == id }.map { $0 + 1 }
+            return RemovalOutcome(snapshot: current(),
+                                  kept: ProviderEvent(account: position, code: .unexpected,
+                                                      detail: "error=\(storeErrorCode(error))"))
+        }
         update { $0.removeAll { $0.id == id } }
-        try? secrets.delete(Self.secretName(id))
         retryAfter[id] = nil
-        return current()
+        return RemovalOutcome(snapshot: current())
     }
 
     // MARK: One account
@@ -550,7 +577,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
     }
 
     /// Reads one stored account with its stored sign-in.
-    private func read(_ account: StoredAccount) async -> Reading {
+    ///
+    /// - Returns: The reading, or `nil` when the owner removed the account while a request was on its way. Its
+    ///   sign-in is then not sent again.
+    private func read(_ account: StoredAccount) async -> Reading? {
         let stored: Data?
         do { stored = try secrets.load(Self.secretName(account.id)) }
         // Only Add Account stores the sign-in anew; Refresh cannot get past a Keychain that would have to ask.
@@ -569,6 +599,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
             return .problem(problem)
         case .forbidden:
             // A 403 can mean an ended sign-in or a sign-in without billing access; the list tells them apart.
+            guard isStored(account.id) else { return nil }
             switch await get(ClaudeConsole.organizationsRequest(cookie: cookie, userAgent: userAgent),
                              limit: Self.requestLimit) {
             case .body: return .problem(.accessDenied)
@@ -579,6 +610,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
             let reading: ClaudeConsole.Credits
             do { reading = try ClaudeConsole.credits(from: body, now: clock()) }
             catch { return .problem(.formatChanged(rule: Self.rule(of: error))) }
+            guard isStored(account.id) else { return nil }
             retryAfter[account.id] = nil
             // The label is asked for until it is known.
             let email = account.email == nil ? await label(cookie: cookie, limit: Self.requestLimit) : nil
@@ -639,6 +671,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
               let accounts = try? JSONDecoder().decode([StoredAccount].self, from: data) else { return [] }
         return accounts
     }
+
+    /// Whether the account is still listed. A read checks it before each further request, so that a removed
+    /// account's sign-in is not sent again.
+    private func isStored(_ id: String) -> Bool { list().contains { $0.id == id } }
 
     /// Changes the stored list in one step, so that nothing can run between its read and its write.
     private func update(_ change: (inout [StoredAccount]) -> Void) {

@@ -259,8 +259,24 @@ import XCTest
         let (waiting, _, _) = await makeHub()
         try snapshot(new, hub: waiting, named: "24-new-installation-all-sections", in: folder)
 
+        // Act: a Remove whose sign-in the Keychain kept, so the account stays and the section says so.
+        let (refused, refusingSource, _) = await makeHub(console: consoleCards, muse: museCard)
+        refusingSource.keepSignIns(reporting: ProviderEvent(account: 2, code: .unexpected,
+                                                            detail: "error=keychain:delete:-25244"))
+        await refused.models[0].remove("fake-org-2").value
+        try snapshot(ready, hub: refused, named: "25-providers-removal-kept-by-the-keychain", in: folder)
+
+        // Act: a Muse that holds a sign-in and has no card it can show, which only a press brings back.
+        let cardless = ProviderHub(models: [
+            await makeProvider(ClaudeConsole.text, ControlledSource(ProviderSnapshot(cards: consoleCards, problems: [:],
+                                                                                     connected: true))),
+            await makeProvider(MuseUsage.text, ControlledSource(ProviderSnapshot(cards: [], problems: [:], connected: true)))
+        ])
+        cardless.visibleHeight = 1_116
+        try snapshot(ready, hub: cardless, named: "26-providers-muse-connected-without-a-card", in: folder)
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 24)
+        XCTAssertEqual(written.count, 26)
     }
 }

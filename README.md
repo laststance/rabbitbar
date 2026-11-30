@@ -66,7 +66,7 @@ These are the requests the Console's own Billing page sends. Anthropic does not 
 - The sign-in of the Muse app for macOS is not used and not read. MyUsage reads the numbers of the account that is signed in at `muse.ai` in Chrome.
 - Preferences hold the last numbers and no cookie.
 - muse.ai has no usage API, so MyUsage sends the request that the site's own Settings dialog sends: one `POST https://muse.ai/` with the sign-in and the id of that request. muse.ai answers only requests that look like its own page's, so this request carries a desktop Chrome `User-Agent` and not MyUsage's name.
-- The id changes whenever muse.ai publishes a new build. When muse.ai refuses the stored id, MyUsage finds the new one: it loads `https://muse.ai/` with the sign-in, reads the script files that page names without the sign-in (at most 96 of them and at most 32 more of the Settings dialog, none longer than 2 MB, one minute in all), and asks once more. If the id cannot be found, or muse.ai refuses the id its scripts name, the card names the rule `muse_action`, and the reads you did not ask for leave the search alone for six hours. If the network cut the search short, the card names that problem and they leave the search alone for half an hour. **Refresh** searches at once.
+- The id changes whenever muse.ai publishes a new build. When muse.ai refuses the stored id, MyUsage finds the new one: it loads `https://muse.ai/` with the sign-in (at most 2 MB of it), reads the script files that page names without the sign-in (at most 96 of them and at most 32 more of the Settings dialog, eight at a time, none longer than 2 MB), stops after the eight that take it past 8 MB or past one minute, and asks once more. If the id cannot be found, or muse.ai refuses the id its scripts name, the card names the rule `muse_action`, and the reads you did not ask for leave the search alone for six hours. If the network cut the search short, the card names that problem and they leave the search alone for half an hour. **Refresh** searches at once.
 - At your first press the id is not known yet. MyUsage then sends the same request once with an id that no build has: muse.ai answers a visitor it does not know with "Authentication required" whatever the id, so the answer shows whether your sign-in is accepted before any script file is read.
 
 ## The CodeRabbit sign-in lasts 72 hours
@@ -105,7 +105,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 ### Cards that could not be refreshed, and the menu
 
 - A card that could not be refreshed stays, dimmed, with one sentence that says what to do and the date of its last reading. One account's failure does not change another account's card.
-- The **…** menu has **Launch at Login**, one **Remove …** item for each Console account, **Disconnect Muse**, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers.
+- The **…** menu has **Launch at Login**, one **Remove …** item for each Console account, **Disconnect Muse**, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
 
 ## States and log codes
 
@@ -120,7 +120,7 @@ The full path matters in zsh, where `log` alone is a command of the shell itself
 A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.3.0`.
 
 - `provider` is `coderabbit`, `claude_console` or `muse`. A Console line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
-- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in` and `waiting`. `sign_in` is a press of one of the three buttons.
+- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove` and `waiting`. `sign_in` is a press of one of the three buttons. `remove` is a **Remove …** or **Disconnect Muse** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`.
 - `outcome` is one of the log codes below. The Console and Muse write `ready`, `no_sign_in`, `sign_in_expired`, `permission_needed`, `chrome_data_blocked`, `format_changed`, `unavailable`, `offline` and `unexpected`.
 
 The table describes CodeRabbit's section. For the Console and Muse the same code means the same thing, the card or its section says what to do, and their rule names and statuses have [their own tables](#rules-and-statuses-of-the-console-and-muse).
@@ -152,10 +152,10 @@ With `format_changed` the card reads "… changed its data. MyUsage needs an upd
 | `console_organization_id` | Claude Console | A usable id for an organization that has API access. |
 | `console_credits` | Claude Console | The balance and the grants as one record. |
 | `console_amount` | Claude Console | A balance that is a whole number. |
-| `console_currency` | Claude Console | A currency of three letters. |
+| `console_currency` | Claude Console | A currency of three letters. A balance without a currency is read as US dollars. |
 | `console_exponent` | Claude Console | A number of decimal places from 0 to 4. |
 | `console_tranches` | Claude Console | A list of grants. |
-| `console_grant_amount` | Claude Console | A grant's granted and remaining amounts as whole numbers. |
+| `console_grant_amount` | Claude Console | A grant's granted and remaining amounts as whole numbers, with what is left of all grants together below 9 × 10¹⁵ minor units. |
 | `muse_action` | Muse | The id of the Settings dialog's request in muse.ai's script files, or one that muse.ai accepts. |
 | `muse_response` | Muse | A subscription with a used share in the answer. |
 
@@ -167,7 +167,7 @@ With `unavailable` the log line adds `status=<HTTP status>`, or one of these nam
 | `no_api_organization` | Claude Console | **Add Account** found a sign-in and no organization with API access whose billing it may read. | Create an organization at `platform.claude.com`, or sign in to the account that has one. |
 | `account_limit` | Claude Console | Eight accounts are stored, so **Add Account** added no more. | Remove an account in the **…** menu, then press **Add Account**. |
 | `challenge` | Claude Console, Muse | The service's network answered with a check for robots, not with data. It says nothing about your sign-in. | Press **Refresh** later. Opening the site in Chrome changes nothing MyUsage sends, because a refresh uses the sign-in MyUsage stored. |
-| `429` | Claude Console, Muse | The service asked MyUsage to slow down. The reads you did not ask for wait as long as the service says, at most 60 minutes. | Nothing, or press **Refresh** later. |
+| `429` | Claude Console, Muse | The service asked MyUsage to slow down. The reads you did not ask for wait as long as the service says, at most 60 minutes. For Muse a 429 on its page or on a script file counts too. A read that gets the numbers ends the wait. | Nothing, or press **Refresh** later. |
 | `403` | Claude Console, Muse | The service refused the request itself, and not in the way it refuses a sign-in that has ended. It says nothing about your sign-in. | Press **Refresh** later. If it stays, MyUsage needs an update: compare the popover with the service's own page. |
 
 With `unexpected` the line adds `error=<name>` as in the table above. `keychain:locked` means macOS would have had to ask before it released the stored sign-in: the login keychain is locked, or a build signed ad hoc wrote the item and a later build may not read it. The card reads "The Keychain didn't release this sign-in." Unlock the login keychain and press **Refresh**, or press **Add Account** or **Connect Muse**, which read the sign-in from Chrome again and store it anew.

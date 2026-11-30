@@ -83,6 +83,17 @@ struct ProviderOutcome: Sendable {
     var result: ConnectResult?
 }
 
+/// What a Remove or Disconnect came to: the state to show, and why the account stayed when it did.
+///
+/// ``QuotaSource/remove(_:)`` returns it. The sign-in is deleted before the account's record, so an account
+/// whose sign-in the Keychain keeps stays on screen and can be removed again.
+struct RemovalOutcome: Sendable {
+    var snapshot: ProviderSnapshot
+    /// The log event of a sign-in the Keychain would not delete, such as `error=keychain:delete:-25244`;
+    /// `nil` when the account went.
+    var kept: ProviderEvent?
+}
+
 /// What ``ProviderModel`` needs from the owner of a provider's sign-ins.
 ///
 /// ``ClaudeConsoleAccounts`` and ``MuseSession`` implement it. The four calls hide where a sign-in comes from,
@@ -95,8 +106,8 @@ protocol QuotaSource: Sendable {
     func connect(now: Date) async -> ProviderOutcome
     /// Reads every stored account again with its stored sign-in.
     func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome
-    /// Forgets one account: its sign-in and its card.
-    func remove(_ id: String) async -> ProviderSnapshot
+    /// Forgets one account: its sign-in and its card, or neither when the Keychain keeps the sign-in.
+    func remove(_ id: String) async -> RemovalOutcome
 }
 
 /// The words and the address of one provider's section.
@@ -116,14 +127,24 @@ struct ProviderText: Sendable {
     /// The title of the button that opens the provider's sign-in page in Chrome.
     let signInTitle: String
     let signInURL: URL
-    /// The menu item that forgets a card, such as `Remove <title>`.
-    let removeTitle: @Sendable (QuotaCard) -> String
+    /// The menu item that forgets an account, from its card's title, such as `Remove <title>`.
+    let removeTitle: @Sendable (String) -> String
+    /// The sentence after a Remove or Disconnect whose sign-in the Keychain would not delete: what stayed, and
+    /// how to try again.
+    let removalFailed: String
 }
 
 /// Limits every provider with several accounts keeps.
 enum ProviderLimits {
     /// The most accounts one provider stores. A press that finds more leaves the rest out and says so.
     static let accounts = 8
+}
+
+/// One item of the … menu that forgets an account. ``ProviderModel/removals`` lists them.
+struct ProviderRemoval: Equatable {
+    /// What ``ProviderModel/remove(_:)`` is called with: the card's id.
+    let id: String
+    let title: String
 }
 
 /// The button a section offers besides the provider's own, after a press that could not read a sign-in.
@@ -211,10 +232,21 @@ enum ProviderOffer: Equatable {
     var retrieved: Date? { cards.filter { problems[$0.id] == nil }.map(\.retrieved).min() }
 
     /// Whether the section draws the provider's own button: always before a sign-in is stored, always for a
-    /// provider with several accounts, and for a single account whose card only that button can repair (its
-    /// sign-in ended, or the Keychain no longer releases it), because the card then tells the owner to press it.
+    /// provider with several accounts, for a single account whose card only that button can repair (its
+    /// sign-in ended, or the Keychain no longer releases it), because the card then tells the owner to press it,
+    /// and while a stored sign-in has no card to show, because only a press brings one.
     var offersButton: Bool {
-        !connected || text.addHint != nil || problems.values.contains(where: \.needsPress)
+        !connected || cards.isEmpty || text.addHint != nil || problems.values.contains(where: \.needsPress)
+    }
+
+    /// The … menu's items that forget an account: one per card, and for a single-account provider that holds a
+    /// sign-in without a card, one that forgets that sign-in, so that nothing stays stored that the popover
+    /// cannot reach. A single-account provider forgets its one account whatever id it is given.
+    var removals: [ProviderRemoval] {
+        if connected, cards.isEmpty, text.addHint == nil {
+            return [ProviderRemoval(id: id, title: text.removeTitle(text.name))]
+        }
+        return cards.map { ProviderRemoval(id: $0.id, title: text.removeTitle($0.title)) }
     }
 
     // MARK: Reads
@@ -316,16 +348,28 @@ enum ProviderOffer: Equatable {
     /// Forgets one card and its sign-in. Called by the menu's Remove and Disconnect items.
     ///
     /// A press that is still running would store the account again when it ends, so the removal waits for that
-    /// press: what the owner chose last is what stays.
+    /// press: what the owner chose last is what stays. When the Keychain keeps the sign-in the account stays
+    /// too, the section says so, one log line names the Keychain's status, and the popover is asked back on
+    /// screen in case the Keychain's prompt closed it.
     @discardableResult func remove(_ id: String) -> Task<Void, Never> {
         let running = press
         return Task { [weak self, source] in
             await running?.value
-            let snapshot = await source.remove(id)
+            let begun = DispatchTime.now().uptimeNanoseconds
+            let outcome = await source.remove(id)
             guard let self else { return }
-            self.show(snapshot)
-            self.notice = ""
+            self.show(outcome.snapshot)
             self.offer = nil
+            if let kept = outcome.kept {
+                self.log([kept], trigger: .remove, since: begun)
+                self.notice = self.text.removalFailed
+                // A Keychain prompt may have closed the popover. It comes back with the sentence, as after a press.
+                self.reopening = true
+                self.onShowRequested?()
+                self.reopening = false
+            } else {
+                self.notice = ""
+            }
         }
     }
 

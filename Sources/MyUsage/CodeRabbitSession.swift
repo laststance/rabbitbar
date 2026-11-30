@@ -19,6 +19,9 @@ enum ReadTrigger: String, Sendable {
     case refresh
     /// The owner pressed Use Chrome Sign-In. The only trigger that may show a Keychain prompt.
     case signIn = "sign_in"
+    /// The owner chose Remove or Disconnect in the … menu. Only a removal whose sign-in the Keychain kept
+    /// writes a line.
+    case remove
     /// A check while MyUsage waits for a sign-in in Chrome (session rule 5).
     case waiting
 }

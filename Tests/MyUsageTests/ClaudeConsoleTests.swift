@@ -205,6 +205,46 @@ final class ClaudeConsoleTests: XCTestCase {
                                "console_currency", "console_exponent", "console_tranches", "console_grant_amount", nil])
     }
 
+    // Value: protects=an answer whose grants add up past what one amount may be is a changed answer, and one
+    //   just below that still reads; fails_when=1,100 grants of 89 trillion dollars overflow the card's sum
+    //   and stop MyUsage at every read; why_new=issue #19, found by the review of #15; seam=none;
+    //   no_claim=the Console's real answers (synthetic)
+    func testGrantsThatAddUpPastTheLargestAmountAreAChangedAnswer() throws {
+        // Arrange
+        let huge = #"{"granted_amount_minor_units": 8900000000000000, "remaining_amount_minor_units": 8900000000000000}"#
+        let overflowing = #"{"amount": 1, "promo_tranches": ["# + Array(repeating: huge, count: 1_100).joined(separator: ",") + "]}"
+        let large = #"{"granted_amount_minor_units": 4000000000000000, "remaining_amount_minor_units": 4000000000000000}"#
+        let belowTheBound = #"{"amount": 1, "promo_tranches": [\#(large), \#(large)]}"#
+
+        // Act
+        let rule = brokenRule(overflowing)
+        let readable = try credits(belowTheBound)
+
+        // Assert
+        XCTAssertEqual(rule, "console_grant_amount")
+        XCTAssertEqual(readable.grants.map(\.remaining), [4_000_000_000_000_000, 4_000_000_000_000_000])
+    }
+
+    // Value: protects=only a missing or null currency is read as US dollars; a number, an object or an empty
+    //   text is a changed answer; fails_when=a card shows dollars for an answer MyUsage did not understand;
+    //   why_new=issue #20, found by the review of #15; seam=none; no_claim=the Console's real answers (synthetic)
+    func testOnlyAMissingCurrencyIsReadAsUSDollars() throws {
+        // Arrange
+        let unreadable = [#"{"amount": 1, "currency": 840}"#,
+                          #"{"amount": 1, "currency": {"code": "USD"}}"#,
+                          #"{"amount": 1, "currency": ""}"#]
+
+        // Act
+        let rules = unreadable.map(brokenRule)
+        let missing = try credits(#"{"amount": 1}"#).currency
+        let null = try credits(#"{"amount": 1, "currency": null}"#).currency
+        let lowerCase = try credits(#"{"amount": 1, "currency": " eur "}"#).currency
+
+        // Assert
+        XCTAssertEqual(rules, ["console_currency", "console_currency", "console_currency"])
+        XCTAssertEqual([missing, null, lowerCase], ["USD", "USD", "EUR"])
+    }
+
     // MARK: Label and requests
 
     // Value: protects=the account label is the e-mail of the signed-in account, and a signed-out answer gives

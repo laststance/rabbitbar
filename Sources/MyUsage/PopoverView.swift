@@ -91,11 +91,11 @@ struct PopoverView: View {
                     set: { model.toggleLogin($0) }
                 ))
                 // One item per stored account of the further providers, to forget it.
-                let removable = hub.models.flatMap { provider in provider.cards.map { (provider, $0) } }
+                let removable = hub.models.flatMap { provider in provider.removals.map { (provider, $0) } }
                 if !removable.isEmpty {
                     Divider()
-                    ForEach(removable, id: \.1.id) { provider, card in
-                        Button(provider.text.removeTitle(card)) { provider.remove(card.id) }
+                    ForEach(removable, id: \.1.id) { provider, removal in
+                        Button(removal.title) { provider.remove(removal.id) }
                     }
                 }
                 Divider()
