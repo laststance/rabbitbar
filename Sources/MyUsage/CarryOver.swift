@@ -287,11 +287,9 @@ struct CarryOver {
             // The run that wrote the mark may have stopped before it reached the disk. Nothing is removed until it has.
             try stores.settle(current)
         }
-        // Without its counterpart a sign-in is the only one there is, so it is not for this step to remove.
-        let settings = Self.settings(in: try stores.domain(current))
         var hasRemoved = false
-        for name in try stores.signIns(previous).keys.sorted() where isReadable(name) || wasRemoved(name, settings) {
-            // Looked at again right before each removal: the earlier app may have saved it anew a moment ago.
+        // Looked at again right before each removal: the earlier app may have saved something a moment ago.
+        func checkAgain() throws {
             do {
                 try checkEarlier(mark)
             } catch {
@@ -303,11 +301,16 @@ struct CarryOver {
                 throw error
             }
             hasRemoved = true
+        }
+        // Without its counterpart a sign-in is the only one there is, so it is not for this step to remove.
+        let settings = Self.settings(in: try stores.domain(current))
+        for name in try stores.signIns(previous).keys.sorted() where isReadable(name) || wasRemoved(name, settings) {
+            try checkAgain()
             try? stores.removeSignIn(name, previous)
         }
         // The earlier app would delete a sign-in whose settings are gone.
         if try stores.signIns(previous).isEmpty, stores.hasFiles(previous) {
-            try checkEarlier(mark)
+            try checkAgain()
             try? stores.removeFiles(previous)
         }
         return try stores.signIns(previous).count + (stores.hasFiles(previous) ? 1 : 0)

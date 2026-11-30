@@ -49,6 +49,8 @@ private final class FaultyStores: CarryOverStores {
     /// Called before each sign-in is removed, with the number of removals so far, and while macOS asks for one.
     var beforeRemoval: ((Int) -> Void)?
     var whileAsking: ((String) -> Void)?
+    /// Called while a sign-in is read without macOS having to ask.
+    var onSilentRead: (() -> Void)?
     /// Called while the preferences are being written to the disk.
     var onSettle: (() -> Void)?
     private var removals = 0
@@ -184,7 +186,7 @@ private final class FaultyStores: CarryOverStores {
 
     func signIn(_ name: String, _ identifier: String, asking: Bool) throws -> Data? {
         try look()
-        if asking { whileAsking?(name) }
+        if asking { whileAsking?(name) } else { onSilentRead?() }
         guard asking || !locked.contains(identifier + name) else { throw VaultError.locked }
         return holdings[identifier]?.signIns[name]
     }
@@ -625,7 +627,27 @@ final class CarryOverTests: XCTestCase {
             // Act and assert
             XCTAssertThrowsError(try move(stores).erase(), what) { XCTAssertEqual($0 as? CarryOver.Failure, .changedSince) }
             XCTAssertEqual(stores.holdings[previous], changed, what)
+            XCTAssertFalse(stores.marks.contains(.erasing), "\(what): erasing was noted although nothing may be erased")
         }
+    }
+
+    func testSettingsThatChangeWhileTheMarkIsWrittenLetTheEarlierAppGoBackToo() throws {
+        // Arrange: an owner without any sign-in, so only the settings are left to erase.
+        let stores = FaultyStores()
+        stores.holdings[previous] = FaultyStores.Holdings(settings: [CodeRabbitSession.ownerKey: "github:1001"])
+        _ = try move(stores).copy()
+        stores.onSettle = {
+            stores.onSettle = nil
+            stores.holdings[self.previous]?.settings["menu"] = "b"
+        }
+
+        // Act
+        let status = try run("--erase-previous", stores)
+
+        // Assert
+        XCTAssertEqual(status, 3)
+        XCTAssertEqual(stores.holdings[previous]?.settings["menu"], "b")
+        XCTAssertEqual(try move(stores).copy().settings, 2)
     }
 
     func testTheEarlierAppUsedAgainBetweenTheCopyAndTheSwapIsCopiedAnewByTheNextRun() throws {
@@ -1044,6 +1066,20 @@ final class CarryOverTests: XCTestCase {
         stores.running = [current]
         XCTAssertThrowsError(try move(stores).erase()) { XCTAssertEqual($0 as? CarryOver.Failure, .open) }
         XCTAssertEqual(stores.holdings[previous], original)
+    }
+
+    func testMyUsageOpenedWhileTheCopiesAreReadBackKeepsItsMark() throws {
+        // Arrange
+        let stores = ownersStores()
+        let original = try XCTUnwrap(stores.holdings[previous])
+        let opened = try JSONEncoder().encode(CarryOver.Mark(state: .opened))
+        stores.onSilentRead = { stores.holdings[self.current]?.mark = opened }
+
+        // Act and assert
+        XCTAssertThrowsError(try move(stores).copy()) { XCTAssertEqual($0 as? CarryOver.Failure, .alreadyInUse) }
+        XCTAssertEqual(state(stores), .opened)
+        XCTAssertEqual(stores.holdings[previous], original)
+        XCTAssertEqual(stores.holdings[current]?.signIns.count, 3)
     }
 
     func testMyUsageOpenedBeforeTheFirstPromptLosesNoSignInToTheStaleOnes() throws {
