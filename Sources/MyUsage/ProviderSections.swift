@@ -67,6 +67,7 @@ struct ProviderSection: View {
                         HStack(spacing: 8) {
                             Button(model.text.button) { model.connect() }
                                 .controlSize(.small).disabled(model.pressing)
+                                .help(model.text.addHint ?? "")
                             if showsLink {
                                 Spacer(minLength: 8)
                                 dashboardLink
@@ -84,7 +85,8 @@ struct ProviderSection: View {
                     }
                     .font(.callout)
                 }
-                if model.connected, let hint = model.text.addHint {
+                // Liquid Glass keeps the hint in the button's tooltip, as design F shows no sentence there.
+                if model.connected, appearance.theme == .classic, let hint = model.text.addHint {
                     Text(hint).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
