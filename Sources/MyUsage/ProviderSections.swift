@@ -170,6 +170,14 @@ struct QuotaCardView: View {
                 }
                 .opacity(Self.opacity(of: problem))
             }
+            // The line that tells two cards with one title apart has a line of its own, so that a long title does
+            // not cut it short.
+            if let subtitle = card.subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    .opacity(Self.opacity(of: problem))
+            }
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(card.lines.enumerated()), id: \.offset) { _, line in
                     row(line)

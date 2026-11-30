@@ -91,7 +91,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 
 ### The Claude Console section
 
-- There is one card per account. Its title is the e-mail address of the sign-in, or the organization's name while the address is not known. Two organizations under one address carry their names as well, and two cards that would still read alike carry a part of their ids. When a subscription granted the credit, the card carries the plan's name, for example "Ultra".
+- There is one card per account. Its title is the e-mail address of the sign-in, or the organization's name while the address is not known. Two organizations under one address carry their names on a line of their own under it; where a name is missing or two of them share it, a part of the organization's id is added there. When a subscription granted the credit, the card carries the plan's name, for example "Ultra".
 - Each grant has one row: its name, a bar for the share that is used, what is left, and the time until it ends, for example "API credit (Ultra) · $200.00 left · 16d 8h". A long name takes a second line. Credit that came with a subscription is listed first, the grant that ends soonest at the top, then credit you bought, then subscription grants that are used up. Grants that have ended, and credit you bought that is used up, are left out. A card shows at most six grants and counts the rest as "More grants".
 - The countdown of a grant turns orange in its last 72 hours while it still has credit: unused credit goes when the grant ends.
 - The last row is **Balance**, the figure the Billing page calls your credit balance, which leaves credit from a subscription out. When you owe money it reads **Unpaid balance**.

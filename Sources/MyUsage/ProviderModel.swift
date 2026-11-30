@@ -270,7 +270,10 @@ enum ProviderOffer: Equatable {
         if connected, cards.isEmpty, text.addHint == nil {
             return [ProviderRemoval(id: id, title: text.removeTitle(text.name))]
         }
-        return cards.map { ProviderRemoval(id: $0.id, title: text.removeTitle($0.title)) }
+        // A menu item has one line, so the line that tells two cards apart follows the title there.
+        return cards.map { card in
+            ProviderRemoval(id: card.id, title: text.removeTitle(card.subtitle.map { "\(card.title) · \($0)" } ?? card.title))
+        }
     }
 
     // MARK: Reads

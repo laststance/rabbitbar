@@ -311,6 +311,49 @@ private final class DiagnosticSink {
         XCTAssertLessThanOrEqual(long - short, 20)
     }
 
+    // Value: protects=an organization's name has a line of its own under a long address, so it is not cut short with
+    //   it; fails_when=the line is not drawn, or shares the title's line; why_new=issue #16; seam=none; no_claim=the
+    //   drawn text itself (its height only)
+    func testTheLineThatTellsTwoCardsApartHasALineOfItsOwn() {
+        // Arrange
+        let clock = Date(timeIntervalSince1970: 1_796_000_000)
+        func height(ofACardWithTheLine subtitle: String?) -> CGFloat {
+            let card = QuotaCard(id: "a", title: "a-very-long-fake-account-name@example.invalid", subtitle: subtitle,
+                                 badge: "Fake", lines: [.amount(label: "Balance", value: "$1.00")], retrieved: clock)
+            let view = QuotaCardView(card: card, problem: nil, clock: clock, provider: "Fake Provider",
+                                     button: "Add Account")
+                .frame(width: 300)
+            return NSHostingView(rootView: view).fittingSize.height
+        }
+
+        // Act
+        let without = height(ofACardWithTheLine: nil)
+        let with = height(ofACardWithTheLine: "Fake Organization With A Long Name")
+
+        // Assert: the card grows by one line of 11 pt text.
+        XCTAssertGreaterThanOrEqual(with - without, 11)
+        XCTAssertLessThanOrEqual(with - without, 20)
+    }
+
+    // Value: protects=the … menu's Remove items name the organization of each card that shares its title with
+    //   another; fails_when=two Remove items read alike; why_new=issue #16: the name left the title for a line of
+    //   its own; seam=none; no_claim=the drawn menu
+    func testTheRemoveItemsNameTheLineThatTellsTwoCardsApart() async {
+        // Arrange
+        var first = card("a", title: "fake-account@example.invalid")
+        first.subtitle = "Fake Org One"
+        var second = card("b", title: "fake-account@example.invalid")
+        second.subtitle = "Fake Org Two"
+        let model = makeModel(ControlledSource(ProviderSnapshot(cards: [first, second], problems: [:], connected: true)))
+
+        // Act
+        await model.restore().value
+
+        // Assert
+        XCTAssertEqual(model.removals.map(\.title), ["Remove fake-account@example.invalid · Fake Org One",
+                                                     "Remove fake-account@example.invalid · Fake Org Two"])
+    }
+
     // Value: protects=after a press of any provider the popover is asked back through the hub, once;
     //   fails_when=the hub stops handing its callback to its models, so the result of a press stays unseen
     //   behind the macOS prompt; why_new=only the model's own callback was tested; seam=none;

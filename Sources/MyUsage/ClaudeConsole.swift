@@ -798,19 +798,26 @@ actor ClaudeConsoleAccounts: QuotaSource {
 
     /// The cards and problems as the section shows them.
     ///
-    /// Two cards with one title are told apart by the names of their organizations, and by a part of their ids
-    /// when the names do not tell them apart either.
+    /// Two cards with one title are told apart by a line under the title: the name of each organization, and a
+    /// part of its id where the name is missing, repeats the title or is shared by another card of the group.
     private func current() -> ProviderSnapshot {
         let accounts = list()
         var cards = accounts.compactMap(\.card)
         let names = Dictionary(accounts.map { ($0.id, $0.name ?? "") }, uniquingKeysWith: { first, _ in first })
         for (title, group) in Dictionary(grouping: cards.indices, by: { cards[$0].title }) where group.count > 1 {
             let groupNames = group.map { names[cards[$0].id] ?? "" }
-            // A name helps only when every card of the group has one, no two share it and none repeats the title.
-            let namesTellApart = Set(groupNames).count == group.count && !groupNames.contains("")
-                && !groupNames.contains(title)
             for (position, index) in group.enumerated() {
-                cards[index].title += " · " + (namesTellApart ? groupNames[position] : String(cards[index].id.prefix(4)))
+                let name = groupNames[position]
+                let id = String(cards[index].id.prefix(4))
+                if name.isEmpty || name == title {
+                    // A missing name, or one that repeats the title, says nothing: the id stands alone.
+                    cards[index].subtitle = id
+                } else if groupNames.filter({ $0 == name }).count > 1 {
+                    // A name that another card of the group shares stays, and the id tells the two apart.
+                    cards[index].subtitle = "\(name) · \(id)"
+                } else {
+                    cards[index].subtitle = name
+                }
             }
         }
         var problems: [String: QuotaProblem] = [:]

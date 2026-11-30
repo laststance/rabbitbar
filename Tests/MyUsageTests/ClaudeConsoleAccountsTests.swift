@@ -515,9 +515,10 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(try storedEntries(fakes.defaults), ["\(orgA) none", "\(orgB) none"])
     }
 
-    // Value: protects=two accounts whose organizations share a name can be told apart; fails_when=two cards
-    //   carry the same title; why_new=new provider; seam=none; no_claim=the Console's real names
-    func testTwoAccountsWithTheSameOrganizationNameGetDifferentTitles() async {
+    // Value: protects=two accounts whose organizations share a name can be told apart, by a part of their ids on
+    //   the line under the title; fails_when=two cards read alike; why_new=new provider; the line of its own: issue
+    //   #16; seam=none; no_claim=the Console's real names
+    func testTwoAccountsWithTheSameOrganizationNameAreToldApartByTheirIds() async {
         // Arrange: the label request fails for both, so the organization's name is the title.
         let all = routes(cookieA, orgA).merging(routes(cookieB, orgB)) { $1 }
         let fakes = make(sessions: [session("a"), session("b")], transport: transport(all))
@@ -526,13 +527,14 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         let outcome = await fakes.accounts.connect(now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(outcome.snapshot.cards.map(\.title), ["Fake Individual Org · aaaa", "Fake Individual Org · bbbb"])
+        XCTAssertEqual(outcome.snapshot.cards.map(\.title), ["Fake Individual Org", "Fake Individual Org"])
+        XCTAssertEqual(outcome.snapshot.cards.map(\.subtitle), ["aaaa", "bbbb"])
     }
 
-    // Value: protects=two organizations that one sign-in reads are told apart by their names;
-    //   fails_when=both cards and both Remove items carry the same address with four characters of an id,
-    //   which say nothing to the owner; why_new=found by the outside design review; seam=none;
-    //   no_claim=the Console's real names
+    // Value: protects=two organizations that one sign-in reads are told apart by their names, each on a line of
+    //   its own under the address; fails_when=both cards carry the same address with four characters of an id, or
+    //   the name follows the address in the title, where a long address cuts it short; why_new=found by the
+    //   outside design review; the line of its own: issue #16; seam=none; no_claim=the Console's real names
     func testTwoOrganizationsUnderOneAddressAreToldApartByTheirNames() async {
         // Arrange: one sign-in reads two organizations, and its address is the title of both.
         let list = json(#"[{"uuid": "\#(orgA)", "name": "Fake Org One", "capabilities": ["api", "api_individual"]}, {"uuid": "\#(orgB)", "name": "Fake Org Two", "capabilities": ["api", "api_individual"]}]"#)
@@ -546,8 +548,29 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         let outcome = await fakes.accounts.connect(now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(outcome.snapshot.cards.map(\.title),
-                       ["fake-a@example.invalid · Fake Org One", "fake-a@example.invalid · Fake Org Two"])
+        XCTAssertEqual(outcome.snapshot.cards.map(\.title), ["fake-a@example.invalid", "fake-a@example.invalid"])
+        XCTAssertEqual(outcome.snapshot.cards.map(\.subtitle), ["Fake Org One", "Fake Org Two"])
+    }
+
+    // Value: protects=under one address each organization keeps its own name, and only a name that is missing or
+    //   repeated gets a part of the id; fails_when=one repeated name sends every card of the address back to ids;
+    //   why_new=issue #16; seam=none; no_claim=the Console's real names
+    func testOneRepeatedOrganizationNameLeavesTheOtherNamesAlone() async {
+        // Arrange: one sign-in reads four organizations: Research, Operations twice, and one without a name.
+        let orgC = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let orgD = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        let list = json(#"[{"uuid": "\#(orgA)", "name": "Research", "capabilities": ["api"]}, {"uuid": "\#(orgB)", "name": "Operations", "capabilities": ["api"]}, {"uuid": "\#(orgC)", "name": "Operations", "capabilities": ["api"]}, {"uuid": "\#(orgD)", "capabilities": ["api"]}]"#)
+        var all = ["\(cookieA) /api/organizations": list, "\(cookieA) /api/bootstrap": bootstrap("fake-a@example.invalid")]
+        for organization in [orgA, orgB, orgC, orgD] {
+            all["\(cookieA) /api/organizations/\(organization)/prepaid/credits"] = credits()
+        }
+        let fakes = make(sessions: [session("a")], transport: transport(all))
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.cards.map(\.subtitle), ["Research", "Operations · bbbb", "Operations · cccc", "dddd"])
     }
 
     // MARK: Refresh and Remove
