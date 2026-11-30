@@ -76,7 +76,7 @@ When the session has ended, the section shows your last reading dimmed, with its
 
 To restart the 72 hours at a moment that suits you, sign out of CodeRabbit in Chrome and sign in again. MyUsage picks up the new sign-in the same way. A **Renew Sign-In…** menu item that does this for you is planned ([issue #5](https://github.com/ryota-murakami/my-usage/issues/5)).
 
-The Console and Muse work differently: when one of their sign-ins has ended, the card says so, and MyUsage waits for you. Sign in in Chrome, then press **Add Account** or **Connect Muse**.
+The Console and Muse work differently: when one of their sign-ins has ended, the card says so, and MyUsage waits for you. Sign in in Chrome, then press **Add Account** or **Connect Muse**. When that press finds no sign-in in Chrome, or one that has ended, the section offers **Sign In to Claude Console ↗** or **Sign In to Muse ↗**. The first opens the Console's Billing page and the second `muse.ai`, both in Google Chrome. Sign in there, then press **Add Account** or **Connect Muse** again.
 
 ## Read the popover
 
@@ -91,7 +91,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 ### The Claude Console section
 
 - There is one card per account. Its title is the e-mail address of the sign-in, or the organization's name while the address is not known. Two organizations under one address carry their names as well, and two cards that would still read alike carry a part of their ids. When a subscription granted the credit, the card carries the plan's name, for example "Ultra".
-- Each grant has one row: its name, a bar for the share that is used, what is left, and the time until it ends, for example "API credit (Ultra) · $200.00 left · 16d 8h". A long name takes a second line. Credit that came with a subscription is listed first, the grant that ends soonest at the top, then credit you bought, then subscription grants that are used up. Grants that have ended are left out. A card shows at most six grants and counts the rest as "More grants".
+- Each grant has one row: its name, a bar for the share that is used, what is left, and the time until it ends, for example "API credit (Ultra) · $200.00 left · 16d 8h". A long name takes a second line. Credit that came with a subscription is listed first, the grant that ends soonest at the top, then credit you bought, then subscription grants that are used up. Grants that have ended, and credit you bought that is used up, are left out. A card shows at most six grants and counts the rest as "More grants".
 - The countdown of a grant turns orange in its last 72 hours while it still has credit: unused credit goes when the grant ends.
 - The last row is **Balance**, the figure the Billing page calls your credit balance, which leaves credit from a subscription out. When you owe money it reads **Unpaid balance**.
 
@@ -169,6 +169,8 @@ With `unavailable` the log line adds `status=<HTTP status>`, or one of these nam
 | `challenge` | Claude Console, Muse | The service's network answered with a check for robots, not with data. It says nothing about your sign-in. | Press **Refresh** later. Opening the site in Chrome changes nothing MyUsage sends, because a refresh uses the sign-in MyUsage stored. |
 | `429` | Claude Console, Muse | The service asked MyUsage to slow down. The reads you did not ask for wait as long as the service says, at most 60 minutes. For Muse a 429 on its page or on a script file counts too. A read that gets the numbers ends the wait. | Nothing, or press **Refresh** later. |
 | `403` | Claude Console, Muse | The service refused the request itself, and not in the way it refuses a sign-in that has ended. It says nothing about your sign-in. | Press **Refresh** later. If it stays, MyUsage needs an update: compare the popover with the service's own page. |
+
+With `offline` a request did not reach the Console or Muse within 20 seconds. During an **Add Account** press each request has 10 seconds, and once 45 seconds have passed, not counting the time at the macOS prompt, the press checks no further sign-in or organization.
 
 With `unexpected` the line adds `error=<name>` as in the table above. `keychain:locked` means macOS would have had to ask before it released the stored sign-in: the login keychain is locked, or a build signed ad hoc wrote the item and a later build may not read it. The card reads "The Keychain didn't release this sign-in." Unlock the login keychain and press **Refresh**, or press **Add Account** or **Connect Muse**, which read the sign-in from Chrome again and store it anew.
 
