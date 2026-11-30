@@ -568,12 +568,15 @@ actor ClaudeConsoleAccounts: QuotaSource {
 
     /// Reads every stored account at the same time, each with its own sign-in and its own request limits.
     ///
-    /// Each account's result is written as soon as its read ends and handed to `progress`, so one slow account does
-    /// not hold back the other cards. The cards keep the order of the stored list, and so do the events.
+    /// Accounts that keep one sign-in are the exception: they are read one after another, because a cookie the
+    /// Console renews in a reply to one of them is written to all of them, and the next one has to send it. Each
+    /// account's result is written as soon as its read ends and handed to `progress`, so one slow account does not
+    /// hold back the other cards. The cards keep the order of the stored list, and so do the events.
     func refresh(_ trigger: ReadTrigger, now: Date,
                  progress: @escaping @MainActor @Sendable (ProviderSnapshot) -> Void) async -> ProviderOutcome {
         var events: [ProviderEvent] = []
         await withTaskGroup(of: (StoredAccount, Reading?).self) { group in
+            var due: [StoredAccount] = []
             for account in list() {
                 // A 429 holds back every read the owner did not ask for.
                 if let until = retryAfter[account.id], clock() < until, trigger != .refresh {
@@ -582,9 +585,20 @@ actor ClaudeConsoleAccounts: QuotaSource {
                     }
                     continue
                 }
-                group.addTask { (account, await self.read(account)) }
+                due.append(account)
             }
-            for await (account, outcome) in group {
+            // The first account of each sign-in starts now; each of the others waits for the one before it.
+            var next: [String: StoredAccount] = [:]
+            for chain in signInGroups(due) {
+                for (earlier, later) in zip(chain, chain.dropFirst()) { next[earlier.id] = later }
+                let first = chain[0]
+                group.addTask { (first, await self.read(first)) }
+            }
+            while let (account, outcome) = await group.next() {
+                // The next account of the same sign-in sends what this read kept, also when this one was removed.
+                if let following = next[account.id] {
+                    group.addTask { (following, await self.read(following)) }
+                }
                 // The account may have been removed while a request was on its way; then the read stopped and its
                 // result is dropped.
                 guard let outcome, let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
@@ -629,6 +643,27 @@ actor ClaudeConsoleAccounts: QuotaSource {
         retryAfter[id] = nil
         removedSinceLastPress.insert(id)
         return RemovalOutcome(snapshot: current())
+    }
+
+    /// Puts the accounts that keep the same sign-in into one group, in the order of the list.
+    ///
+    /// Called by ``refresh(_:now:progress:)``, which reads the accounts of a group one after another. An account whose
+    /// Keychain item cannot be read or understood forms a group of its own, and its read says why.
+    ///
+    /// - Returns: The groups, none of them empty, in the order of their first account.
+    private func signInGroups(_ accounts: [StoredAccount]) -> [[StoredAccount]] {
+        var groups: [(session: SiteCookieSession?, accounts: [StoredAccount])] = []
+        for account in accounts {
+            let session = (try? secrets.load(Self.secretName(account.id))).flatMap { data in
+                try? JSONDecoder().decode(SiteCookieSession.self, from: data)
+            }
+            if let session, let index = groups.firstIndex(where: { $0.session == session }) {
+                groups[index].accounts.append(account)
+            } else {
+                groups.append((session, [account]))
+            }
+        }
+        return groups.map(\.accounts)
     }
 
     // MARK: One account

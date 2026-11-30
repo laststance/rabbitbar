@@ -97,7 +97,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 - Each grant has one row: its name, a bar for the share that is used, what is left, and the time until it ends, for example "API credit (Ultra) · $200.00 left · 16d 8h". A long name takes a second line. Credit that came with a subscription is listed first, the grant that ends soonest at the top, then credit you bought, then subscription grants that are used up. Grants that have ended, and credit you bought that is used up, are left out. A card shows at most six grants and counts the rest as "More grants".
 - The countdown of a grant turns orange in its last 72 hours while it still has credit: unused credit goes when the grant ends.
 - The last row is **Balance**, the figure the Billing page calls your credit balance, which leaves credit from a subscription out. When you owe money it reads **Unpaid balance**.
-- A read asks for all accounts at the same time, and each card changes as soon as its own answer is in, so a slow account does not hold back the others.
+- A read asks for all accounts at the same time, and each card changes as soon as its own answer is in, so a slow account does not hold back the others. Accounts that share one sign-in are asked one after another, because a cookie the Console renews for one of them is kept for all of them.
 
 ### The Muse section
 
