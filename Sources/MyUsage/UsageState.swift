@@ -175,6 +175,12 @@ enum UsageState: Equatable {
 
         case .formatChanged:
             return "CodeRabbit changed its usage data. MyUsage needs an update before it can read it."
+        case .unavailable(let status) where status == Self.recordDateRule:
+            // A lone `current_record_date`: the day totals and the events disagree for a moment (#8).
+            guard showsReading else { return "CodeRabbit’s numbers are still being updated. MyUsage reads again in a minute." }
+            return savedThisSession
+                ? "CodeRabbit’s numbers are still being updated · Showing the last reading from this session. MyUsage reads again in a minute."
+                : "CodeRabbit’s numbers are still being updated · Showing the last saved reading. MyUsage reads again in a minute."
         case .unavailable:
             guard showsReading else { return "Couldn’t read Personal Usage. Refresh to try again." }
             // A reading that could not be written to disk is not a saved one.
@@ -194,6 +200,9 @@ enum UsageState: Equatable {
         }
     }
 
+    /// The rule whose lone failure `UsageModel` shows as unavailable and reads again, because CodeRabbit's day
+    /// totals can lag behind its event list for a moment. A second failure in a row is the format change (#8).
+    static let recordDateRule = "current_record_date"
     /// Shown under Use Chrome Sign-In, so the macOS prompt is expected and answered in the way that lasts.
     static let keychainHint = "macOS will ask for your Mac login password to use “Chrome Safe Storage”. Choose Always Allow."
     /// Shown instead of a state's sentence while MyUsage looks for a new sign-in every few seconds.

@@ -1702,6 +1702,80 @@ private final class DiagnosticLog {
 
     // MARK: Follow-ups of the 1.2.0 review (#8)
 
+    // Value: protects=day totals that lag behind the events once keep the reading and say CodeRabbit is still
+    //   updating, logged as unavailable with the rule's name; fails_when=a lone current_record_date shows the
+    //   format change; why_new=decision on #8; seam=none; no_claim=the live server's lag (scripted outcomes)
+    func testALoneCurrentRecordDateKeepsTheReadingAndSaysCodeRabbitIsStillUpdating() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let log = DiagnosticLog()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), log: log)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.formatChanged(rule: "current_record_date"))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .unavailable(status: "current_record_date"))
+        XCTAssertFalse(model.dimsReading)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.message, "CodeRabbit’s numbers are still being updated · Showing the last saved reading. MyUsage reads again in a minute.")
+        XCTAssertEqual(log.entries.map(\.detail), [nil, "status=current_record_date"])
+    }
+
+    // Value: protects=after a lone current_record_date MyUsage reads again a minute later by itself;
+    //   fails_when=the next read waits for the 30-minute schedule; why_new=decision on #8; seam=ControlledPause;
+    //   no_claim=the length of the real pause
+    func testALoneCurrentRecordDateReadsAgainAMinuteLater() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let pause = ControlledPause()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), pause: pause)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.formatChanged(rule: "current_record_date"))
+        await first.value
+
+        // Act
+        try await waitUntil { pause.pendingCount == 1 }
+        pause.step()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(11))
+        try await waitUntil { model.state == .ready && !model.busy }
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.refresh, .scheduled])
+        XCTAssertEqual(model.rate?.hourly, 11)
+    }
+
+    // Value: protects=current_record_date twice in a row is shown as the format change it then is;
+    //   fails_when=a lasting break is read again every minute without ever being named; why_new=decision on #8;
+    //   seam=none; no_claim=how long CodeRabbit's lag can last
+    func testCurrentRecordDateTwiceInARowIsShownAsAFormatChange() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.formatChanged(rule: "current_record_date"))
+        await first.value
+
+        // Act
+        let second = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.formatChanged(rule: "current_record_date"))
+        await second.value
+
+        // Assert
+        XCTAssertEqual(model.state, .formatChanged(rule: "current_record_date"))
+    }
+
     // Value: protects=before the first Use Chrome Sign-In got through, an unexpected error names the button that
     //   reads, Use Chrome Sign-In, and not the Refresh that is off; fails_when=the sentence says "Press Refresh";
     //   why_new=finding of #8; seam=none; no_claim=the enrolled sentence, which the state tests above pin

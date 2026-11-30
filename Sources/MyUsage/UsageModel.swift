@@ -93,6 +93,8 @@ struct UsageReadDiagnostic {
     static let waitStep: TimeInterval = 3
     /// The number of looks in one wait: two minutes at 3 seconds.
     static let waitChecks = 40
+    /// How long MyUsage waits before it reads again after a lone `current_record_date`.
+    static let lagRetryDelay: TimeInterval = 60
     /// Preference key set once the leftovers of the 1.1.1 sources have been removed.
     static let legacyCleanupKey = "legacy-sources-removed-v1"
     /// Preference key set while the last valid session Chrome showed belonged to another account or organization.
@@ -157,6 +159,11 @@ struct UsageReadDiagnostic {
     private var checkAgainAfterRead = false
     /// End of a 429 wait. The schedule does not read before it.
     private var retryAfter: Date?
+    /// Whether the last read that reached the usage history failed the rule `current_record_date`. A lone failure
+    /// may be day totals that lag behind the events, so only a second one in a row is a format change (#8).
+    private var recordDateLagged = false
+    /// The read a minute after a lone `current_record_date`.
+    private var lagRetry: Task<Void, Never>?
     /// True only while `onShowRequested` runs: the popover it reopens shows the result just read.
     private var reopeningAfterSignIn = false
     private var lastReadEnded: Date?
@@ -255,7 +262,8 @@ struct UsageReadDiagnostic {
     ///   - legacyFiles: Files and folders the 1.1.1 sources left on disk, removed with the upgrade cleanup.
     ///   - openInChrome: Opens a URL in Google Chrome and reports how that went.
     ///   - openSettings: Opens a pane of System Settings and says whether macOS took the request.
-    ///   - pause: Waits between two looks into Chrome; tests step it by hand.
+    ///   - pause: Waits between two looks into Chrome, and before the read again after a lone `current_record_date`;
+    ///     tests step it by hand.
     ///   - version: The app version for the log line.
     ///   - recordDiagnostic: Receives one diagnostic per read.
     init(session: UsageSession, defaults: UserDefaults,
@@ -508,6 +516,9 @@ struct UsageReadDiagnostic {
 
     /// Applies one read's outcome and returns what the log line says about it.
     private func receive(_ result: SessionRead) -> (ReadLogCode, String?) {
+        // A read that ended makes the read again after a lone `current_record_date` moot.
+        lagRetry?.cancel()
+        lagRetry = nil
         sessionStatus = result.status
         signedInUntil = result.status.signedInUntil
         switch result.outcome {
@@ -515,6 +526,7 @@ struct UsageReadDiagnostic {
             // The session changed under this read, so it wrote nothing and what is on screen stays.
             return (.superseded, nil)
         case .ready(let reading, let account, let organization):
+            recordDateLagged = false
             return (accept(reading, account: account, organization: organization), nil)
         case .noSignIn: settle(.noSignIn)
         case .signInExpired: settle(.signInExpired)
@@ -522,7 +534,14 @@ struct UsageReadDiagnostic {
         case .chromeDataBlocked: settle(.chromeDataBlocked)
         case .differentAccount(let mismatch, let blocked):
             settle(.differentAccount(mismatch, chromeDataBlocked: blocked))
-        case .formatChanged(let rule): settle(.formatChanged(rule: rule))
+        case .formatChanged(let rule) where rule == UsageState.recordDateRule && !recordDateLagged:
+            // The reading stays and MyUsage reads again in a minute; a second one in a row is the format change.
+            recordDateLagged = true
+            settle(.unavailable(status: rule))
+            readAgainSoon()
+        case .formatChanged(let rule):
+            recordDateLagged = rule == UsageState.recordDateRule
+            settle(.formatChanged(rule: rule))
         case .unavailable(let status, let until):
             settle(.unavailable(status: status))
             // Set after settling: this outcome is the one that carries a wait.
@@ -551,6 +570,16 @@ struct UsageReadDiagnostic {
         // The wait looks for a missing sign-in. In any other state it ends, and the normal schedule goes on:
         // a failing server or network is not asked again every 3 seconds.
         if !next.awaitsSignIn { endWait() }
+    }
+
+    /// Reads again a minute after a lone `current_record_date`, as the schedule would, unless another read ended
+    /// first. Called by ``receive(_:)``.
+    private func readAgainSoon() {
+        lagRetry = Task { [weak self] in
+            await self?.pause(Self.lagRetryDelay)
+            guard let self, !Task.isCancelled else { return }
+            self.scheduledRead()
+        }
     }
 
     /// Whether one more look into Chrome may follow by itself: a sign-in is still missing, or the network was in
