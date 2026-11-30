@@ -1,6 +1,5 @@
 import Foundation
 import Security
-import SweetCookieKit
 
 // MARK: - What the model sees
 
@@ -138,7 +137,8 @@ enum ChromeStoreError: Error, Equatable {
     /// macOS refused the read of Chrome's data folder. macOS 27 does that without asking, until the owner turns on
     /// MyUsage's Google Chrome switch under Files & Folders in System Settings.
     case dataBlocked
-    /// The store could not be listed, copied or parsed. `code` names the failure without any path.
+    /// The store could not be listed, copied or parsed, or Chrome holds the cookies and none of them decrypted.
+    /// `code` names the failure without any path.
     case unreadable(code: String)
 }
 
@@ -150,7 +150,7 @@ protocol ChromeSessionStore: Sendable {
     ///   - interactive: Whether macOS may show its Keychain prompt. Only Use Chrome Sign-In passes `true`.
     ///   - now: The moment expiry is judged against.
     /// - Throws: ``ChromeStoreError``.
-    func sessions(interactive: Bool, now: Date) throws -> [SessionCredential]
+    func sessions(interactive: Bool, now: Date) async throws -> [SessionCredential]
     /// A value that changes whenever Chrome writes its cookie files; `nil` when Chrome has no store.
     func stamp() -> String?
     /// Removes temporary copies of Chrome's store that an interrupted import left behind (session rule 10).
@@ -469,7 +469,7 @@ actor CodeRabbitSession: UsageSession {
         }
         chrome.removeLeftoverCopies()
         let candidates: [SessionCredential]
-        do { candidates = try chrome.sessions(interactive: interactive, now: now()) }
+        do { candidates = try await chrome.sessions(interactive: interactive, now: now()) }
         catch {
             // A renewal's check that cannot read Chrome found nothing new: the stored sign-in still reads, and the
             // next check looks again. Only what the owner has to allow ends the renewal with its state.
@@ -968,168 +968,54 @@ struct KeychainSessionVault: SessionVault {
     func delete() throws { try store.delete(Self.account) }
 }
 
-/// What listing Chrome's data folders says about MyUsage's access to them.
+/// Reads `cr-session` from Chrome's cookie store, for CodeRabbit.
 ///
-/// The cookie library reports no profile for a Chrome that never ran, for a folder macOS keeps from MyUsage and
-/// for a folder it could not list at all. ``ChromeCookieStore/sessions(interactive:now:)`` asks for this when the
-/// library found no profile, to tell the three apart.
-enum ChromeDataAccess: Equatable, Sendable {
-    /// Every folder could be listed or is not there: Chrome holds no profile.
-    case open
-    /// macOS refused the listing: on macOS 27 its rule that keeps apps out of other apps' data, or, rarely, the
-    /// folder's own permissions.
-    case blocked
-    /// A listing failed for another reason, such as a disk error.
-    case failed
-}
-
-/// Reads `cr-session` from Chrome's cookie store through SweetCookieKit, for CodeRabbit.
-///
-/// ``ChromeSiteCookieStore`` reads the other providers' cookies and reuses this type's profile discovery, its
-/// blocked-folder check and its key request. The two readers are the only code that imports the library.
-/// Two readers exist because this one is CodeRabbit's working path, checked against the live service: it was
-/// left as it is when the other providers were added, which had no live check for it. Folding the two into
-/// one is a follow-up.
-///
-/// The library's error text and its optional logger carry profile paths with the user name, so neither is used:
-/// failures are reduced to ``ChromeStoreError`` (session rule 8).
+/// It reads through ``ChromeCookieReader``, the reader that ``ChromeSiteCookieStore`` uses for the Claude Console
+/// and Muse, and keeps the rules of CodeRabbit's path, the one checked against the live service: every `cr-session`
+/// row of the exact host that has a value, newest first, and on a press the key is asked for before any row is read.
 struct ChromeCookieStore: ChromeSessionStore {
-    /// Name prefix of the folder SweetCookieKit copies Chrome's cookie database into.
-    static let copyPrefix = "sweet-cookie-kit-chrome-cookies-"
-    /// A copy younger than this may belong to an import that is still running, here or in another app.
-    static let leftoverAge: TimeInterval = 60
-    /// The log name of a read that found no profile because a folder could not be listed, for a reason other than
-    /// a refused read. The README's troubleshooting table explains it.
-    static let folderUnreadableCode = "chrome:folder_unreadable"
+    /// Reads Chrome's store. Tests pass one over a fake Chrome in a temporary folder and a fake Keychain.
+    var reader = ChromeCookieReader()
 
-    /// Finds Chrome's profiles that have a cookie database. The default asks the cookie library; tests pass their
-    /// own.
-    var discover: @Sendable () -> [BrowserCookieStore] = { BrowserCookieClient().stores(for: .chrome) }
-    /// Says whether MyUsage can list Chrome's data folders. ``sessions(interactive:now:)`` asks only when
-    /// ``discover`` found no profile. Tests pass their own.
-    var access: @Sendable () -> ChromeDataAccess = { ChromeCookieStore.chromeDataAccess() }
-    /// Asks macOS for the Chrome Safe Storage key with its prompt allowed. Tests pass their own, so that no test
-    /// reaches the Keychain.
-    var requestKey: @Sendable () throws -> Void = { try ChromeCookieStore.requestSafeStorageKey() }
-
-    /// The folders the cookie library searches for Chrome's profiles: one per home directory it knows.
-    static var chromeDataFolders: [URL] {
-        ChromiumProfileLocator.roots(for: [.chrome]).map(\.url)
+    func sessions(interactive: Bool, now: Date) async throws -> [SessionCredential] {
+        try Self.sessions(reading: reader, interactive: interactive, now: now)
     }
 
-    /// Tells a Chrome without profiles from a folder that could not be listed.
-    ///
-    /// The cookie library lists Chrome's data folders and takes a failed listing for a Chrome without profiles.
-    /// macOS 27 refuses an app's read of another app's data folder without asking, so that case ended as a missing
-    /// sign-in. ``sessions(interactive:now:)`` reaches this through ``access`` when the library found no profile.
-    ///
-    /// - Parameters:
-    ///   - folders: The folders to list. The default is the library's own list.
-    ///   - list: Lists one folder. Tests pass their own; the default asks the file system.
-    /// - Returns: `.blocked` as soon as macOS refuses to list one folder, `.failed` when a listing failed for
-    ///   another reason, and `.open` when every folder could be listed or is not there.
-    static func chromeDataAccess(
-        folders: [URL] = chromeDataFolders,
-        list: (URL) throws -> Void = { _ = try FileManager.default.contentsOfDirectory(atPath: $0.path) }
-    ) -> ChromeDataAccess {
-        var failed = false
-        for folder in folders {
-            do {
-                try list(folder)
-            } catch {
-                // Chrome never ran in this home.
-                if isMissing(error) { continue }
-                // One refused folder is enough: it may hold the sign-in that the library could not see.
-                if isRefusal(error) { return .blocked }
-                failed = true
-            }
-        }
-        return failed ? .failed : .open
-    }
-
-    /// Whether a listing failed because the folder is not there.
-    ///
-    /// Called by ``chromeDataAccess(folders:list:)``.
-    static func isMissing(_ error: Error) -> Bool {
-        if let code = posixCode(of: error) { return code == ENOENT }
-        let failure = error as NSError
-        return failure.domain == NSCocoaErrorDomain
-            && (failure.code == NSFileReadNoSuchFileError || failure.code == NSFileNoSuchFileError)
-    }
-
-    /// Whether a listing failed because macOS refused the read.
-    ///
-    /// Called by ``chromeDataAccess(folders:list:)``. Earlier versions of macOS answer a read their privacy rules
-    /// forbid with `EPERM` ("Operation not permitted") and a read the folder's own permissions forbid with
-    /// `EACCES`; Foundation wraps both in `fileReadNoPermission`. Which of them macOS 27 returns for Chrome's folder
-    /// was not observed, so both count: missing the block would bring the missing sign-in back, and the README
-    /// says what to check in the rare case that the folder's own permissions are the cause.
-    static func isRefusal(_ error: Error) -> Bool {
-        if let code = posixCode(of: error) { return code == EPERM || code == EACCES }
-        let failure = error as NSError
-        // Without a POSIX code underneath, Foundation's own word for a refused read is all there is.
-        return failure.domain == NSCocoaErrorDomain && failure.code == NSFileReadNoPermissionError
-    }
-
-    /// The POSIX code of a file error: its own, or the one Foundation keeps underneath.
-    private static func posixCode(of error: Error) -> Int32? {
-        let failure = error as NSError
-        if failure.domain == NSPOSIXErrorDomain { return Int32(failure.code) }
-        guard let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError,
-              cause.domain == NSPOSIXErrorDomain else { return nil }
-        return Int32(cause.code)
-    }
-
-    func sessions(interactive: Bool, now: Date) throws -> [SessionCredential] {
+    /// The read itself.
+    private static func sessions(reading reader: ChromeCookieReader, interactive: Bool,
+                                 now: Date) throws -> [SessionCredential] {
         // An empty result is checked before anything else: a folder that could not be listed must not end as a
         // missing sign-in, and the owner is not asked for the key when the read cannot work.
-        let stores = discover()
-        if stores.isEmpty {
-            switch access() {
-            case .open: break
-            case .blocked: throw ChromeStoreError.dataBlocked
-            case .failed: throw ChromeStoreError.unreadable(code: Self.folderUnreadableCode)
-            }
+        let profiles = try reader.profilesOrAccessFailure()
+        if interactive {
+            // Session rule 1: ask for the key before looking for rows, so the prompt appears on this press even when
+            // Chrome holds no CodeRabbit sign-in.
+            try reader.requestKey()
         }
-        // Session rule 1: ask for the key before looking for rows, so the prompt appears on this press even when
-        // Chrome holds no CodeRabbit sign-in. The library asks only once a matching row needs decrypting.
-        if interactive { try requestKey() }
-        let client = BrowserCookieClient()
-        let query = BrowserCookieQuery(domains: [CodeRabbitUsage.host], domainMatch: .exact,
-                                       includeExpired: false, referenceDate: now)
-        var found: [SessionCredential] = []
-        var unreadable = false
-        for store in stores {
-            do {
-                // The library never gets to prompt: the key was granted just above, or must already be readable.
-                let records = try BrowserCookieKeychainAccessGate.withUserInteractionDisallowed {
-                    try client.records(matching: query, in: store)
-                }
-                // Keep only the session cookie of the exact host, with a value.
-                found += records
-                    .filter { $0.name == CodeRabbitUsage.sessionCookieName && !$0.value.isEmpty }
-                    .map { SessionCredential(value: $0.value, expires: $0.expires) }
-            } catch BrowserCookieError.accessDenied {
-                throw ChromeStoreError.permissionNeeded
-            } catch BrowserCookieError.notFound {
-                continue
-            } catch {
-                // One unreadable profile must not hide a usable session in another.
-                unreadable = true
-            }
+        let read = try reader.read(profiles, hosts: [CodeRabbitUsage.host], now: now)
+        let rows = read.profiles.flatMap(\.cookies).filter { $0.name == CodeRabbitUsage.sessionCookieName }
+        // Keep only the session cookie of the exact host, with a value.
+        let found = rows.compactMap { row -> SessionCredential? in
+            guard let value = row.value, !value.isEmpty else { return nil }
+            return SessionCredential(value: value, expires: row.expires)
         }
-        if found.isEmpty, unreadable { throw ChromeStoreError.unreadable(code: "chrome:load_failed") }
+        if found.isEmpty, read.unreadable {
+            throw ChromeStoreError.unreadable(code: ChromeCookieReader.loadFailedCode)
+        }
+        // Chrome holds the cookie and the key of this read decrypts none of it, which is not a missing sign-in.
+        if found.isEmpty, rows.contains(where: { $0.value == nil }) {
+            throw ChromeStoreError.unreadable(code: ChromeCookieReader.decryptCode)
+        }
         // The cookie lives exactly 72 hours, so the latest expiry is the newest session.
         return found.sorted { ($0.expires ?? .distantPast) > ($1.expires ?? .distantPast) }
     }
 
     func stamp() -> String? {
         var parts: [String] = []
-        for (index, store) in discover().enumerated() {
-            guard let database = store.databaseURL else { continue }
+        for (index, profile) in reader.profiles().enumerated() {
             // Chrome writes a change to the database or to one of its journals.
             for suffix in ["", "-wal", "-journal"] {
-                guard let attributes = try? FileManager.default.attributesOfItem(atPath: database.path + suffix),
+                guard let attributes = try? FileManager.default.attributesOfItem(atPath: profile.database.path + suffix),
                       let modified = attributes[.modificationDate] as? Date else { continue }
                 let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
                 parts.append("\(index)\(suffix):\(modified.timeIntervalSince1970):\(size)")
@@ -1139,43 +1025,7 @@ struct ChromeCookieStore: ChromeSessionStore {
     }
 
     func removeLeftoverCopies() {
-        Self.removeLeftoverCopies(in: FileManager.default.temporaryDirectory, now: Date())
-    }
-
-    /// Removes copies of Chrome's cookie database that an interrupted import left in the temporary directory.
-    ///
-    /// Other apps use the same library and the same directory, so a copy is removed only once it is older than
-    /// ``leftoverAge``: an import in progress finishes in well under a second.
-    /// - Parameters:
-    ///   - directory: The user's temporary directory.
-    ///   - now: The current time.
-    static func removeLeftoverCopies(in directory: URL, now: Date) {
-        let entries = (try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        for entry in entries where entry.lastPathComponent.hasPrefix(copyPrefix) {
-            let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            // A copy without a readable date is treated as old.
-            guard now.timeIntervalSince(modified ?? .distantPast) >= leftoverAge else { continue }
-            try? FileManager.default.removeItem(at: entry)
-        }
-    }
-
-    /// Asks macOS for the Chrome Safe Storage key with its prompt allowed, and discards the value at once.
-    ///
-    /// Requesting the key is what makes macOS record Always Allow for MyUsage. A missing item means Chrome never
-    /// ran on this Mac, which the read of the store then reports as nothing found.
-    private static func requestSafeStorageKey() throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "Chrome Safe Storage",
-            kSecAttrAccount as String: "Chrome",
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecReturnData as String: true
-        ]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        result = nil
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw ChromeStoreError.permissionNeeded }
+        reader.removeLeftoverCopies()
     }
 }
 

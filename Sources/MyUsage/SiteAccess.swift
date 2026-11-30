@@ -1,7 +1,6 @@
 import Foundation
 import LocalAuthentication
 import Security
-import SweetCookieKit
 
 // MARK: - A stored sign-in
 
@@ -77,9 +76,9 @@ struct SiteCookieSession: Equatable, Codable, Sendable, CustomStringConvertible,
 
 /// Chrome's cookie store for a site other than CodeRabbit. Tests replace it with a scripted store.
 ///
-/// CodeRabbit keeps its own reader, ``ChromeSessionStore``, which predates this one and is the provider that was
-/// verified live. Both exist until the new providers have been checked with a real sign-in; then CodeRabbit moves
-/// here.
+/// CodeRabbit keeps its own protocol, ``ChromeSessionStore``, which predates this one and belongs to the provider
+/// that was verified live: it takes every `cr-session` row, not one sign-in per profile. Both real stores read
+/// Chrome through ``ChromeCookieReader``.
 protocol SiteCookieStore: Sendable {
     /// Returns one session per Chrome profile that holds cookies for `host`.
     ///
@@ -92,7 +91,7 @@ protocol SiteCookieStore: Sendable {
     ///   - now: The moment expiry is judged against.
     /// - Throws: ``ChromeStoreError``.
     func sessions(host: String, required: String?, only: Set<String>?,
-                  interactive: Bool, now: Date) throws -> [SiteCookieSession]
+                  interactive: Bool, now: Date) async throws -> [SiteCookieSession]
 }
 
 /// Stands in for Chrome outside the installed bundle: it holds no sign-in and reads nothing.
@@ -101,70 +100,59 @@ struct EmptySiteCookieStore: SiteCookieStore {
                   interactive: Bool, now: Date) throws -> [SiteCookieSession] { [] }
 }
 
-/// Reads a site's cookies from every Chrome profile through SweetCookieKit.
+/// Reads a site's cookies from every Chrome profile, for the Claude Console and Muse.
 ///
-/// It reuses what ``ChromeCookieStore`` already settled for CodeRabbit: how profiles are found, how a data folder
-/// that macOS keeps from the app is told apart from a Chrome without profiles, how the Chrome Safe Storage key
-/// is asked for, and the cleanup of copies an interrupted read left behind. Failures are reduced to
-/// ``ChromeStoreError`` for the same reason as there: the library's own messages carry profile paths.
+/// It reads through ``ChromeCookieReader``, as ``ChromeCookieStore`` does for CodeRabbit: how profiles are found,
+/// how a data folder that macOS keeps from the app is told apart from a Chrome without profiles, how the Chrome
+/// Safe Storage key is asked for, and the cleanup of copies an interrupted read left behind are the reader's. This
+/// type chooses, per profile, the cookies a request to the site would carry.
 struct ChromeSiteCookieStore: SiteCookieStore {
-    /// Profile discovery, the blocked-folder check and the key request, shared with the CodeRabbit reader.
-    var chrome = ChromeCookieStore()
-    /// Removes copies of Chrome's cookie database that an interrupted read left behind. Tests pass their own,
-    /// so that no test touches the temporary directory.
-    var removeLeftoverCopies: @Sendable () -> Void = { ChromeCookieStore().removeLeftoverCopies() }
-    /// Reads one profile's records for the given domains, never prompting. Tests pass their own, so that no
-    /// test reaches Chrome.
-    var records: @Sendable (BrowserCookieStore, [String], Date) throws -> [BrowserCookieRecord] = { store, domains, now in
-        let query = BrowserCookieQuery(domains: domains, domainMatch: .exact, includeExpired: false, referenceDate: now)
-        // The key was granted just before, or must already be readable: the library never gets to prompt.
-        return try BrowserCookieKeychainAccessGate.withUserInteractionDisallowed {
-            try BrowserCookieClient().records(matching: query, in: store)
-        }
-    }
+    /// Reads Chrome's store. Tests pass one over a fake Chrome in a temporary folder and a fake Keychain.
+    var reader = ChromeCookieReader()
 
     func sessions(host: String, required: String?, only: Set<String>?,
-                  interactive: Bool, now: Date) throws -> [SiteCookieSession] {
-        let stores = chrome.discover()
+                  interactive: Bool, now: Date) async throws -> [SiteCookieSession] {
+        try Self.sessions(reading: reader, host: host, required: required, only: only, interactive: interactive,
+                          now: now)
+    }
+
+    /// The read itself.
+    private static func sessions(reading reader: ChromeCookieReader, host: String, required: String?,
+                                 only: Set<String>?, interactive: Bool, now: Date) throws -> [SiteCookieSession] {
         // An empty result is checked first: a folder macOS keeps from the app must not read as "no sign-in".
-        if stores.isEmpty {
-            switch chrome.access() {
-            case .open: return []
-            case .blocked: throw ChromeStoreError.dataBlocked
-            case .failed: throw ChromeStoreError.unreadable(code: ChromeCookieStore.folderUnreadableCode)
-            }
+        let profiles = try reader.profilesOrAccessFailure()
+        guard !profiles.isEmpty else { return [] }
+        reader.removeLeftoverCopies()
+        if interactive {
+            // Ask for the key before looking for rows, so the prompt appears on this press.
+            try reader.requestKey()
         }
-        removeLeftoverCopies()
-        // Ask for the key before looking for rows, so the prompt appears on this press.
-        if interactive { try chrome.requestKey() }
-        let domains = Self.domains(for: host)
+        let read = try reader.read(profiles, hosts: domains(for: host), now: now)
         var order: [String] = []
-        var byProfile: [String: [BrowserCookieRecord]] = [:]
-        var unreadable = false
-        for store in stores {
-            do {
-                let found = try records(store, domains, now)
-                // One profile can have more than one cookie database; its records are judged together.
-                let profile = "\(store.browser.rawValue)|\(store.profile.id)"
-                if byProfile[profile] == nil { order.append(profile) }
-                byProfile[profile, default: []] += found
-            } catch BrowserCookieError.accessDenied {
-                throw ChromeStoreError.permissionNeeded
-            } catch BrowserCookieError.notFound {
-                continue
-            } catch {
-                // One unreadable profile must not hide a usable sign-in in another.
-                unreadable = true
-            }
+        var byProfile: [String: [ChromeCookie]] = [:]
+        for (profile, cookies) in read.profiles {
+            // One profile can have more than one cookie database; its cookies are judged together.
+            let folder = profile.folder.path
+            if byProfile[folder] == nil { order.append(folder) }
+            byProfile[folder, default: []] += cookies
         }
         var sessions: [SiteCookieSession] = []
         for profile in order {
-            guard let session = Self.session(for: host, required: required, only: only,
-                                             records: byProfile[profile] ?? [], now: now),
+            guard let session = session(for: host, required: required, only: only,
+                                        records: byProfile[profile] ?? [], now: now),
                   !sessions.contains(session) else { continue }
             sessions.append(session)
         }
-        if sessions.isEmpty, unreadable { throw ChromeStoreError.unreadable(code: "chrome:load_failed") }
+        if sessions.isEmpty, read.unreadable {
+            throw ChromeStoreError.unreadable(code: ChromeCookieReader.loadFailedCode)
+        }
+        // Chrome holds a cookie of the sign-in and the key of this read decrypts none of it: not a missing sign-in.
+        let lowercased = host.lowercased()
+        let undecrypted = read.profiles.flatMap(\.cookies).contains { cookie in
+            cookie.value == nil && carries(cookie, to: lowercased, only: only, now: now)
+                && (required.map { cookie.name == $0 } ?? true)
+        }
+        if sessions.isEmpty, undecrypted { throw ChromeStoreError.unreadable(code: ChromeCookieReader.decryptCode) }
         return sessions
     }
 
@@ -180,8 +168,7 @@ struct ChromeSiteCookieStore: SiteCookieStore {
 
     /// Picks, from one profile's records, the cookies a request to `https://<host>/` would carry.
     ///
-    /// A record counts when it is set for exactly this host, or for this host or a parent of it as a domain
-    /// cookie; when its path is `/`; and when it has a value and has not expired. Of two records with one name
+    /// A record counts when ``carries(_:to:only:now:)`` says so and it has a value. Of two records with one name
     /// the one set for the host itself wins, then the one that lasts longer.
     ///
     /// - Parameters:
@@ -192,34 +179,49 @@ struct ChromeSiteCookieStore: SiteCookieStore {
     ///   - now: The moment expiry is judged against.
     /// - Returns: The session, with its cookies in name order, or `nil` when the profile holds nothing usable.
     static func session(for host: String, required: String?, only: Set<String>?,
-                        records: [BrowserCookieRecord], now: Date) -> SiteCookieSession? {
+                        records: [ChromeCookie], now: Date) -> SiteCookieSession? {
         let host = host.lowercased()
-        var chosen: [String: BrowserCookieRecord] = [:]
+        var chosen: [String: (record: ChromeCookie, value: String)] = [:]
         for record in records {
-            guard !record.value.isEmpty, record.path.isEmpty || record.path == "/" else { continue }
-            if let expires = record.expires, expires <= now { continue }
-            let domain = record.domain.lowercased()
-            let applies = record.scope == .hostOnly
-                ? domain == host
-                : domain == host || host.hasSuffix("." + domain)
-            guard applies else { continue }
-            if let only, !only.contains(record.name) { continue }
-            if let existing = chosen[record.name] {
+            guard let value = record.value, !value.isEmpty, carries(record, to: host, only: only, now: now) else {
+                continue
+            }
+            if let existing = chosen[record.name]?.record {
                 let existingIsHost = existing.domain.lowercased() == host
-                let recordIsHost = domain == host
+                let recordIsHost = record.domain.lowercased() == host
                 // The cookie of the host itself is the more specific one.
                 if existingIsHost, !recordIsHost { continue }
                 if existingIsHost == recordIsHost,
                    (existing.expires ?? .distantFuture) >= (record.expires ?? .distantFuture) { continue }
             }
-            chosen[record.name] = record
+            chosen[record.name] = (record, value)
         }
         if let required, chosen[required] == nil { return nil }
         guard !chosen.isEmpty else { return nil }
         let cookies = chosen.keys.sorted().compactMap { name in
-            chosen[name].map { SiteCookie(name: name, value: $0.value, expires: $0.expires) }
+            chosen[name].map { SiteCookie(name: name, value: $0.value, expires: $0.record.expires) }
         }
         return SiteCookieSession(cookies: cookies)
+    }
+
+    /// Whether a request to `https://<host>/` would carry `cookie`, its value left aside.
+    ///
+    /// It does when the cookie is set for exactly this host, or for this host or a parent of it as a domain
+    /// cookie; when its path is `/`; when it has not expired; and when it is one of `only`, if that is given.
+    /// ``session(for:required:only:records:now:)`` applies it to the cookies that decrypted, and the read applies it
+    /// to those that did not, to tell a sign-in it cannot decrypt from none.
+    ///
+    /// - Parameter host: The host in lower case.
+    static func carries(_ cookie: ChromeCookie, to host: String, only: Set<String>?, now: Date) -> Bool {
+        guard cookie.path.isEmpty || cookie.path == "/" else { return false }
+        if let expires = cookie.expires, expires <= now { return false }
+        let domain = cookie.domain.lowercased()
+        let applies = cookie.scope == .hostOnly
+            ? domain == host
+            : domain == host || host.hasSuffix("." + domain)
+        guard applies else { return false }
+        if let only, !only.contains(cookie.name) { return false }
+        return true
     }
 }
 

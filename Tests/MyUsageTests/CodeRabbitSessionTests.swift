@@ -1380,6 +1380,10 @@ final class CodeRabbitSessionTests: XCTestCase {
         XCTAssertEqual(chrome.interactiveFlags.count, 2)
     }
 
+    // Value: protects=copies older than a minute are removed, MyUsage's own and those named as SweetCookieKit
+    //   named them, and nothing younger or unrelated is touched; fails_when=one prefix is forgotten or a running
+    //   read's copy is removed; why_new=MyUsage names its copies itself now; seam=a temporary folder;
+    //   no_claim=what other apps put in the temporary directory
     func testOnlyLeftoverCopyFoldersOlderThanAMinuteAreRemoved() throws {
         // Arrange
         let manager = FileManager.default
@@ -1387,21 +1391,22 @@ final class CodeRabbitSessionTests: XCTestCase {
         try manager.createDirectory(at: directory, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let now = Date()
-        let old = directory.appendingPathComponent("sweet-cookie-kit-chrome-cookies-old")
-        let young = directory.appendingPathComponent("sweet-cookie-kit-chrome-cookies-young")
+        let old = directory.appendingPathComponent("myusage-chrome-cookies-old")
+        let young = directory.appendingPathComponent("myusage-chrome-cookies-young")
+        let libraryOld = directory.appendingPathComponent("sweet-cookie-kit-chrome-cookies-old")
+        let libraryYoung = directory.appendingPathComponent("sweet-cookie-kit-chrome-cookies-young")
         let unrelated = directory.appendingPathComponent("some-other-app-cache")
-        for (folder, age) in [(old, 61.0), (young, 10.0), (unrelated, 3600.0)] {
+        for (folder, age) in [(old, 61.0), (young, 10.0), (libraryOld, 61.0), (libraryYoung, 10.0), (unrelated, 3600.0)] {
             try manager.createDirectory(at: folder, withIntermediateDirectories: false)
             try manager.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: folder.path)
         }
 
         // Act
-        ChromeCookieStore.removeLeftoverCopies(in: directory, now: now)
+        ChromeCookieReader.removeLeftoverCopies(in: directory, now: now)
 
         // Assert
-        XCTAssertFalse(manager.fileExists(atPath: old.path))
-        XCTAssertTrue(manager.fileExists(atPath: young.path))
-        XCTAssertTrue(manager.fileExists(atPath: unrelated.path))
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: directory.path).sorted(),
+                       ["myusage-chrome-cookies-young", "some-other-app-cache", "sweet-cookie-kit-chrome-cookies-young"])
     }
 
     // MARK: Vault errors

@@ -1,4 +1,3 @@
-import SweetCookieKit
 import XCTest
 @testable import MyUsage
 
@@ -45,18 +44,11 @@ final class SiteAccessTests: XCTestCase {
     private static let moment = Date(timeIntervalSince1970: 1_796_000_000)
     private let now = SiteAccessTests.moment
 
-    /// One fake cookie record; nothing in it resembles a real session.
+    /// One fake cookie as the reader returns it; nothing in it resembles a real session.
     private static func record(_ name: String, value: String = "fake-value", domain: String, hostOnly: Bool = true,
-                               path: String = "/", expiresIn: TimeInterval? = 3_600) -> BrowserCookieRecord {
-        BrowserCookieRecord(domain: domain, name: name, path: path, value: value,
-                            expires: expiresIn.map { moment.addingTimeInterval($0) },
-                            isSecure: true, isHTTPOnly: true, scope: hostOnly ? .hostOnly : .domain)
-    }
-
-    /// A fake Chrome profile's cookie database.
-    private func profile(_ id: String) -> BrowserCookieStore {
-        BrowserCookieStore(browser: .chrome, profile: BrowserProfile(id: id, name: id), kind: .primary,
-                           label: "Fake \(id)", databaseURL: nil)
+                               path: String = "/", expiresIn: TimeInterval? = 3_600) -> ChromeCookie {
+        ChromeCookie(domain: domain, scope: hostOnly ? .hostOnly : .domain, name: name, path: path, value: value,
+                     expires: expiresIn.map { moment.addingTimeInterval($0) })
     }
 
     // MARK: Which cookies a request would carry
@@ -177,113 +169,122 @@ final class SiteAccessTests: XCTestCase {
 
     // MARK: Reading Chrome
 
-    /// Builds the reader over fake profiles and counts the requests for the Chrome Safe Storage key.
-    private func reader(profiles: [BrowserCookieStore], access: ChromeDataAccess = .open, keyRequests: Counter,
-                        records: @escaping @Sendable (BrowserCookieStore) throws -> [BrowserCookieRecord]) -> ChromeSiteCookieStore {
-        ChromeSiteCookieStore(
-            chrome: ChromeCookieStore(discover: { profiles }, access: { access }, requestKey: { keyRequests.count += 1 }),
-            removeLeftoverCopies: {},
-            records: { store, _, _ in try records(store) })
+    private let password = "fake-safe-storage-password"
+
+    /// The Console's and Muse's store over a fake Chrome.
+    private func store(_ chrome: FakeChrome, access: (@Sendable () -> ChromeDataAccess)? = nil) -> ChromeSiteCookieStore {
+        ChromeSiteCookieStore(reader: chrome.reader(access: access))
     }
 
-    private final class Counter: @unchecked Sendable { var count = 0 }
-
-    // Value: protects=two Chrome profiles signed in to two accounts give two sign-ins in profile order;
-    //   fails_when=only the first profile is read; why_new=new reader; seam=none; no_claim=real Chrome profiles (fake stores)
-    func testTwoChromeProfilesGiveTwoSignInsInProfileOrder() throws {
+    // Value: protects=two Chrome profiles signed in to two accounts give two sign-ins in profile order, with one
+    //   prompt and one key for both; fails_when=only the first profile is read, or the key is read per profile;
+    //   why_new=own reader; seam=ChromeSiteCookieStore over a fake Chrome; no_claim=real Chrome profiles
+    func testTwoChromeProfilesGiveTwoSignInsInProfileOrder() async throws {
         // Arrange
-        let keys = Counter()
-        let store = reader(profiles: [profile("Default"), profile("Profile 1")], keyRequests: keys) { chrome in
-            [Self.record("sessionKey", value: "fake-\(chrome.profile.id)", domain: "platform.claude.com")]
+        let chrome = try makeFakeChrome(password: password)
+        for profile in ["Default", "Profile 1"] {
+            try chrome.setCookie(profile: profile, hostKey: "platform.claude.com", name: "sessionKey",
+                                 value: "fake-\(profile)", expires: now.addingTimeInterval(3_600),
+                                 encryptedWith: password)
         }
 
         // Act
-        let sessions = try store.sessions(host: "platform.claude.com", required: "sessionKey", only: ["sessionKey"],
-                                          interactive: true, now: now)
+        let sessions = try await store(chrome).sessions(host: "platform.claude.com", required: "sessionKey",
+                                                        only: ["sessionKey"], interactive: true, now: now)
 
         // Assert
         XCTAssertEqual(sessions.map { $0.header(now: now) }, ["sessionKey=fake-Default", "sessionKey=fake-Profile 1"])
-        XCTAssertEqual(keys.count, 1)
+        XCTAssertEqual(chrome.keychain.requests, [true, false])
     }
 
-    // Value: protects=a read without a press never asks macOS for the key; fails_when=a silent read raises the
-    //   Keychain prompt; why_new=new reader; seam=none; no_claim=the real Keychain (counted closure)
-    func testAReadThatIsNotAPressDoesNotAskForTheChromeKey() throws {
+    // Value: protects=a read without a press never lets macOS show its prompt; fails_when=a silent read raises
+    //   the Keychain prompt; why_new=own reader; seam=the fake Keychain; no_claim=the real Keychain
+    func testAReadThatIsNotAPressNeverLetsMacOSShowItsPrompt() async throws {
         // Arrange
-        let keys = Counter()
-        let store = reader(profiles: [profile("Default")], keyRequests: keys) { _ in [] }
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.setCookie(hostKey: "muse.ai", name: "hatch_sess", value: "fake-muse",
+                             expires: now.addingTimeInterval(3_600), encryptedWith: password)
 
         // Act
-        let sessions = try store.sessions(host: "muse.ai", required: nil, only: nil, interactive: false, now: now)
+        let sessions = try await store(chrome).sessions(host: "muse.ai", required: nil, only: nil, interactive: false,
+                                                        now: now)
 
         // Assert
-        XCTAssertEqual(sessions, [])
-        XCTAssertEqual(keys.count, 0)
+        XCTAssertEqual(sessions.map { $0.header(now: now) }, ["hatch_sess=fake-muse"])
+        XCTAssertEqual(chrome.keychain.requests, [false])
     }
 
     // Value: protects=a data folder macOS keeps from the app reads as blocked, not as "no sign-in", and the key
-    //   is not asked for; fails_when=the block ends as noSignIn; why_new=new reader; seam=none; no_claim=macOS 27 itself (scripted access)
-    func testChromeDataThatMacOSBlocksIsReportedAsBlockedWithoutAskingForTheKey() {
+    //   is not asked for; fails_when=the block ends as noSignIn; why_new=own reader; seam=the access check;
+    //   no_claim=macOS 27 itself
+    func testChromeDataThatMacOSBlocksIsReportedAsBlockedWithoutAskingForTheKey() async throws {
         // Arrange
-        let keys = Counter()
-        let store = reader(profiles: [], access: .blocked, keyRequests: keys) { _ in [] }
+        let chrome = try makeFakeChrome(password: password)
+        var thrown: Error?
 
         // Act
-        var thrown: Error?
-        do { _ = try store.sessions(host: "muse.ai", required: nil, only: nil, interactive: true, now: now) }
-        catch { thrown = error }
+        do {
+            _ = try await store(chrome, access: { .blocked }).sessions(host: "muse.ai", required: nil, only: nil,
+                                                                       interactive: true, now: now)
+        } catch { thrown = error }
 
         // Assert
         XCTAssertEqual(thrown as? ChromeStoreError, .dataBlocked)
-        XCTAssertEqual(keys.count, 0)
+        XCTAssertEqual(chrome.keychain.requests, [])
     }
 
     // Value: protects=a Chrome without profiles gives no sign-in and a folder that cannot be listed gives its
-    //   own code; fails_when=the two are mixed up; why_new=new reader; seam=none; no_claim=the file system (scripted access)
-    func testAChromeWithoutProfilesGivesNoSignInAndAnUnlistableFolderItsOwnCode() throws {
+    //   own code; fails_when=the two are mixed up; why_new=own reader; seam=the access check;
+    //   no_claim=the file system
+    func testAChromeWithoutProfilesGivesNoSignInAndAnUnlistableFolderItsOwnCode() async throws {
         // Arrange
-        let open = reader(profiles: [], access: .open, keyRequests: Counter()) { _ in [] }
-        let failed = reader(profiles: [], access: .failed, keyRequests: Counter()) { _ in [] }
+        let chrome = try makeFakeChrome(password: password)
 
         // Act
-        let none = try open.sessions(host: "muse.ai", required: nil, only: nil, interactive: true, now: now)
+        let none = try await store(chrome, access: { .open }).sessions(host: "muse.ai", required: nil, only: nil,
+                                                                       interactive: true, now: now)
         var thrown: Error?
-        do { _ = try failed.sessions(host: "muse.ai", required: nil, only: nil, interactive: true, now: now) }
-        catch { thrown = error }
+        do {
+            _ = try await store(chrome, access: { .failed }).sessions(host: "muse.ai", required: nil, only: nil,
+                                                                      interactive: true, now: now)
+        } catch { thrown = error }
 
         // Assert
         XCTAssertEqual(none, [])
         XCTAssertEqual(thrown as? ChromeStoreError, .unreadable(code: "chrome:folder_unreadable"))
     }
 
-    // Value: protects=a key macOS did not release reads as permission needed; fails_when=it ends as an
-    //   unexpected error or as no sign-in; why_new=new reader; seam=none; no_claim=the real Keychain (scripted error)
-    func testAKeyThatMacOSDidNotReleaseIsReportedAsPermissionNeeded() {
+    // Value: protects=a key that macOS did not release reads as permission needed; fails_when=it ends as an
+    //   unexpected error or as no sign-in; why_new=own reader; seam=the fake Keychain; no_claim=the real Keychain
+    func testAKeyThatMacOSDidNotReleaseIsReportedAsPermissionNeeded() async throws {
         // Arrange
-        let store = reader(profiles: [profile("Default")], keyRequests: Counter()) { _ in
-            throw BrowserCookieError.accessDenied(browser: .chrome, details: "fake")
-        }
+        let chrome = try makeFakeChrome(password: password)
+        chrome.keychain.answerSilentRead(with: errSecAuthFailed)
+        try chrome.setCookie(hostKey: "muse.ai", name: "hatch_sess", value: "fake-muse",
+                             expires: now.addingTimeInterval(3_600), encryptedWith: password)
+        var thrown: Error?
 
         // Act
-        var thrown: Error?
-        do { _ = try store.sessions(host: "muse.ai", required: nil, only: nil, interactive: false, now: now) }
-        catch { thrown = error }
+        do {
+            _ = try await store(chrome).sessions(host: "muse.ai", required: nil, only: nil, interactive: false, now: now)
+        } catch { thrown = error }
 
         // Assert
         XCTAssertEqual(thrown as? ChromeStoreError, .permissionNeeded)
     }
 
     // Value: protects=one unreadable profile does not hide the sign-in of another; fails_when=the first
-    //   failure ends the read; why_new=new reader; seam=none; no_claim=real cookie databases (fake stores)
-    func testAnUnreadableProfileDoesNotHideTheSignInOfAnother() throws {
+    //   failure ends the read; why_new=own reader; seam=a fake Chrome with a broken file; no_claim=real disk errors
+    func testAnUnreadableProfileDoesNotHideTheSignInOfAnother() async throws {
         // Arrange
-        let store = reader(profiles: [profile("Broken"), profile("Default")], keyRequests: Counter()) { chrome in
-            if chrome.profile.id == "Broken" { throw BrowserCookieError.loadFailed(browser: .chrome, details: "fake") }
-            return [Self.record("hatch_sess", value: "fake-muse", domain: "muse.ai")]
-        }
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.breakDatabase("Default")
+        try chrome.setCookie(profile: "Profile 1", hostKey: "muse.ai", name: "hatch_sess", value: "fake-muse",
+                             expires: now.addingTimeInterval(3_600), encryptedWith: password)
 
         // Act
-        let sessions = try store.sessions(host: "muse.ai", required: nil, only: nil, interactive: false, now: now)
+        let sessions = try await store(chrome).sessions(host: "muse.ai", required: nil, only: nil, interactive: false,
+                                                        now: now)
 
         // Assert
         XCTAssertEqual(sessions.map { $0.header(now: now) }, ["hatch_sess=fake-muse"])
@@ -291,20 +292,58 @@ final class SiteAccessTests: XCTestCase {
 
     // Value: protects=a Chrome whose every profile fails to load reports that the store could not be read;
     //   fails_when=an empty list comes back and the press says "no sign-in was found"; why_new=the test above
-    //   has one broken profile beside a working one; seam=none; no_claim=real cookie databases (fake stores)
-    func testAChromeWhoseEveryProfileFailsToLoadIsUnreadableAndNotSignedOut() {
+    //   has one broken profile beside a working one; seam=a fake Chrome with broken files; no_claim=real disk errors
+    func testAChromeWhoseEveryProfileFailsToLoadIsUnreadableAndNotSignedOut() async throws {
         // Arrange
-        let store = reader(profiles: [profile("Default"), profile("Profile 1")], keyRequests: Counter()) { _ in
-            throw BrowserCookieError.loadFailed(browser: .chrome, details: "fake")
-        }
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.breakDatabase("Default")
+        try chrome.breakDatabase("Profile 1")
+        var thrown: Error?
 
         // Act
-        var thrown: Error?
-        do { _ = try store.sessions(host: "muse.ai", required: nil, only: nil, interactive: false, now: now) }
-        catch { thrown = error }
+        do {
+            _ = try await store(chrome).sessions(host: "muse.ai", required: nil, only: nil, interactive: false, now: now)
+        } catch { thrown = error }
 
         // Assert
         XCTAssertEqual(thrown as? ChromeStoreError, .unreadable(code: "chrome:load_failed"))
+    }
+
+    // Value: protects=a Console sign-in Chrome holds that the key of the press cannot decrypt ends as chrome:decrypt,
+    //   not as "no sign-in was found"; fails_when=undecryptable cookies are skipped in silence; why_new=issue #6;
+    //   seam=a fake Chrome whose cookie was encrypted with another password; no_claim=why a real key differs
+    func testAConsoleSignInTheKeyCannotDecryptIsChromeDecryptAndNotAMissingSignIn() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.setCookie(hostKey: "platform.claude.com", name: "sessionKey", value: "fake-session",
+                             expires: now.addingTimeInterval(3_600), encryptedWith: "fake-earlier-password")
+        var thrown: Error?
+
+        // Act
+        do {
+            _ = try await store(chrome).sessions(host: "platform.claude.com", required: "sessionKey",
+                                                 only: ["sessionKey"], interactive: true, now: now)
+        } catch { thrown = error }
+
+        // Assert
+        XCTAssertEqual(thrown as? ChromeStoreError, .unreadable(code: "chrome:decrypt"))
+    }
+
+    // Value: protects=an undecryptable cookie the Console does not use does not turn "no sign-in" into a decrypt
+    //   problem; fails_when=any cookie of the domain that does not decrypt is reported; why_new=new chrome:decrypt
+    //   rule; seam=a fake Chrome; no_claim=the Console's real cookies
+    func testAnUndecryptableCookieTheConsoleDoesNotUseLeavesNoSignIn() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.setCookie(hostKey: ".claude.com", name: "device-id", value: "fake-device",
+                             expires: now.addingTimeInterval(3_600), encryptedWith: "fake-earlier-password")
+
+        // Act
+        let sessions = try await store(chrome).sessions(host: "platform.claude.com", required: "sessionKey",
+                                                        only: ["sessionKey"], interactive: true, now: now)
+
+        // Assert
+        XCTAssertEqual(sessions, [])
     }
 
     // MARK: Which requests may leave the app

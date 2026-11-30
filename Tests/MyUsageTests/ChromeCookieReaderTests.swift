@@ -1,0 +1,537 @@
+import LocalAuthentication
+import SQLite3
+import XCTest
+@testable import MyUsage
+
+/// Covers MyUsage's own reader of Chrome's cookie store, mostly through CodeRabbit's store over it.
+///
+/// Every test builds databases of Chrome's shape in a temporary folder, encrypts values with a fake Safe Storage
+/// password and gives the reader a fake Keychain, so no test reads the real Chrome or the real Keychain.
+final class ChromeCookieReaderTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_796_000_000)
+    private let password = "fake-safe-storage-password"
+
+    /// When a cookie written now ends: CodeRabbit's 72 hours.
+    private var inThreeDays: Date { now.addingTimeInterval(72 * 3600) }
+
+    /// CodeRabbit's store over a fake Chrome.
+    private func codeRabbitStore(_ chrome: FakeChrome) -> ChromeCookieStore {
+        ChromeCookieStore(reader: chrome.reader())
+    }
+
+    // MARK: Decrypting a value
+
+    // Value: protects=a sign-in Chrome wrote into a database of version 24 is found, its host hash checked and
+    //   dropped; fails_when=the 32-byte prefix is kept or not checked; why_new=MyUsage decrypts Chrome's values
+    //   itself instead of SweetCookieKit; seam=ChromeCookieReader over a fake Chrome; no_claim=a real Chrome's file
+    func testASignInInADatabaseOfVersion24IsFoundWithoutItsHostHash() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.database("Default", version: 24)
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-session-v24",
+                             expires: inThreeDays, encryptedWith: password)
+
+        // Act
+        let sessions = try await codeRabbitStore(chrome).sessions(interactive: false, now: now)
+
+        // Assert
+        XCTAssertEqual(sessions, [SessionCredential(value: "fake-session-v24", expires: inThreeDays)])
+    }
+
+    // Value: protects=a sign-in in an older database, whose values have no host hash, is found whole;
+    //   fails_when=32 bytes are cut from every value whatever the version; why_new=own decryption;
+    //   seam=ChromeCookieReader over a fake Chrome; no_claim=which Chrome versions still write version 23
+    func testASignInInAnOlderDatabaseIsFoundWhole() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.database("Default", version: 23)
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-session-v23",
+                             expires: inThreeDays, encryptedWith: password)
+
+        // Act
+        let sessions = try await codeRabbitStore(chrome).sessions(interactive: false, now: now)
+
+        // Assert
+        XCTAssertEqual(sessions, [SessionCredential(value: "fake-session-v23", expires: inThreeDays)])
+    }
+
+    // Value: protects=a cookie Chrome keeps in the clear is used as it is, without a Keychain read;
+    //   fails_when=the plain value is ignored or the key is read for it; why_new=own reader;
+    //   seam=ChromeCookieReader over a fake Chrome; no_claim=when Chrome writes plain values
+    func testAPlainValueIsUsedAsItIsWithoutReadingTheKey() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-plain-session",
+                             expires: inThreeDays, encryptedWith: nil)
+
+        // Act
+        let sessions = try await codeRabbitStore(chrome).sessions(interactive: false, now: now)
+
+        // Assert
+        XCTAssertEqual(sessions, [SessionCredential(value: "fake-plain-session", expires: inThreeDays)])
+        XCTAssertEqual(chrome.keychain.requests, [])
+    }
+
+    // Value: protects=the key, salt, rounds, cipher, IV and host hash are Chrome's, as two independent tools
+    //   compute them (Python's hashlib for the key, OpenSSL for the cipher text); fails_when=a parameter of the
+    //   scheme drifts in the reader and in the fake together; why_new=own decryption; seam=none;
+    //   no_claim=a value a real Chrome wrote
+    func testTheKeyAndTheDecryptionMatchWhatPythonAndOpenSSLComputeForChromesScheme() throws {
+        // Arrange
+        let cipherText = Self.bytes(fromHex: """
+            c76699e938db4e4e7237f6f646f75d4fe21df7ca7a2a099316f1d1368e9e79bd\
+            a7167fc32bb34027f210ea6b83c9fc83c6f97c16d9ff09938778060f5bd5ae0c
+            """)
+
+        // Act
+        let key = try XCTUnwrap(ChromeCookieReader.derivedKey(password: "fake-chrome-safe-storage-password"))
+        let value = ChromeCookieReader.decrypt(Data("v10".utf8) + cipherText, key: key, hostKey: ".app.coderabbit.ai",
+                                               databaseVersion: 24)
+
+        // Assert
+        XCTAssertEqual(Self.hex(key), "cb4e6f17dfdd31e76da26025494929ba")
+        XCTAssertEqual(value, "fake-cr-session-value")
+    }
+
+    // Value: protects=a value whose host hash names another host is not used; fails_when=the hash is dropped
+    //   without being compared; why_new=own decryption; seam=none; no_claim=how Chrome itself reacts
+    func testAValueWhoseHostHashNamesAnotherHostIsNotUsed() throws {
+        // Arrange
+        let key = try XCTUnwrap(ChromeCookieReader.derivedKey(password: "fake-chrome-safe-storage-password"))
+        let cipherText = Self.bytes(fromHex: """
+            c76699e938db4e4e7237f6f646f75d4fe21df7ca7a2a099316f1d1368e9e79bd\
+            a7167fc32bb34027f210ea6b83c9fc83c6f97c16d9ff09938778060f5bd5ae0c
+            """)
+
+        // Act: the hash was made for ".app.coderabbit.ai", the domain cookie's host_key.
+        let value = ChromeCookieReader.decrypt(Data("v10".utf8) + cipherText, key: key, hostKey: "app.coderabbit.ai",
+                                               databaseVersion: 24)
+
+        // Assert
+        XCTAssertNil(value)
+    }
+
+    // MARK: Which rows count
+
+    // Value: protects=only rows of the exact host count, with or without Chrome's leading dot, and another host's
+    //   encrypted rows read no key; fails_when=a suffix or substring match lets a lookalike host in, or rows of
+    //   other hosts read the Keychain; why_new=own query; seam=ChromeCookieReader.read over a fake Chrome;
+    //   no_claim=Chrome's own matching
+    func testOnlyRowsOfTheExactHostCountAndOtherHostsReadNoKey() throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-exact-host",
+                             expires: inThreeDays, encryptedWith: nil)
+        try chrome.setCookie(hostKey: ".app.coderabbit.ai", name: "cr-session", value: "fake-exact-domain",
+                             expires: inThreeDays, encryptedWith: nil)
+        for host in [".coderabbit.ai", "evil-app.coderabbit.ai", "app.coderabbit.ai.example.com", "example.com"] {
+            try chrome.setCookie(hostKey: host, name: "cr-session", value: "fake-other-host", expires: inThreeDays,
+                                 encryptedWith: password)
+        }
+        let reader = chrome.reader()
+
+        // Act
+        let read = try reader.read(reader.profiles(), hosts: ["app.coderabbit.ai"], now: now)
+
+        // Assert
+        XCTAssertEqual(read.profiles.flatMap(\.cookies).compactMap(\.value).sorted(),
+                       ["fake-exact-domain", "fake-exact-host"])
+        XCTAssertEqual(chrome.keychain.requests, [])
+    }
+
+    // Value: protects=a cookie without an expiry stays and one whose expiry has passed is dropped, as SweetCookieKit
+    //   judged them; fails_when=Chrome's zero is read as 1601 and drops the cookie, or a passed one is kept;
+    //   why_new=own expiry rule; seam=ChromeCookieReader over a fake Chrome; no_claim=Chrome's own clean-up
+    func testACookieWithoutAnExpiryStaysAndOneWhoseExpiryHasPassedIsDropped() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-live", path: "/",
+                             expires: inThreeDays, encryptedWith: password)
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-no-expiry", path: "/a",
+                             expires: nil, encryptedWith: password)
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-expired", path: "/b",
+                             expires: now.addingTimeInterval(-60), encryptedWith: password)
+
+        // Act
+        let sessions = try await codeRabbitStore(chrome).sessions(interactive: false, now: now)
+
+        // Assert
+        XCTAssertEqual(sessions, [SessionCredential(value: "fake-live", expires: inThreeDays),
+                                  SessionCredential(value: "fake-no-expiry", expires: nil)])
+    }
+
+    // Value: protects=Chrome's expires_utc is read as microseconds since 1601, and zero or a moment before 1970 as
+    //   no expiry; fails_when=the epoch or the unit is wrong; why_new=own expiry rule; seam=none;
+    //   no_claim=dates Chrome writes for session cookies today
+    func testChromesExpiryIsMicrosecondsSince1601AndZeroIsNone() {
+        // Arrange
+        let times: [Int64] = [13_440_732_800_000_000, 0, -1, 11_644_473_600_000_000]
+
+        // Act
+        let dates = times.map { ChromeCookieReader.expiry(chromeTime: $0) }
+
+        // Assert
+        XCTAssertEqual(dates, [Date(timeIntervalSince1970: 1_796_259_200), nil, nil, nil])
+    }
+
+    // MARK: Which profiles are read
+
+    // Value: protects=profiles are found by SweetCookieKit's rules: Default, Profile … and user-… folders in name
+    //   order, Network/Cookies before Cookies, other folders and missing databases left out; fails_when=a profile
+    //   or the newer Network/Cookies place is missed, or System Profile is read; why_new=own profile search;
+    //   seam=ChromeCookieReader.profiles over a fake data folder; no_claim=every Chrome's folder names
+    func testProfilesAreDefaultProfileAndUserFoldersInNameOrderWithNetworkCookiesFirst() throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.database("Profile 2")
+        try chrome.database("Profile 2", network: true)
+        try chrome.database("user-fake")
+        try chrome.database("Profile 10")
+        try chrome.database("Default")
+        try chrome.database("System Profile")
+        try chrome.database("Guest Profile")
+        try FileManager.default.createDirectory(at: chrome.dataFolder.appendingPathComponent("Profile 3"),
+                                                withIntermediateDirectories: true)
+        try Data("fake".utf8).write(to: chrome.dataFolder.appendingPathComponent("Profile 4"))
+
+        // Act
+        let profiles = chrome.reader().profiles()
+
+        // Assert
+        XCTAssertEqual(profiles.map { $0.folder.lastPathComponent + $0.database.path.dropFirst($0.folder.path.count) },
+                       ["Default/Cookies", "Profile 10/Cookies", "Profile 2/Network/Cookies", "Profile 2/Cookies",
+                        "user-fake/Cookies"])
+    }
+
+    // Value: protects=every profile's sign-in is read, also from Network/Cookies, newest first; fails_when=only
+    //   the first profile or only Cookies is read; why_new=own reader; seam=ChromeCookieStore over a fake Chrome;
+    //   no_claim=which place a real Chrome uses
+    func testEveryProfileIsReadAlsoOneWhoseDatabaseIsNetworkCookies() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.setCookie(profile: "Default", hostKey: "app.coderabbit.ai", name: "cr-session",
+                             value: "fake-default", expires: inThreeDays.addingTimeInterval(-3600),
+                             encryptedWith: password)
+        try chrome.setCookie(profile: "Profile 1", network: true, hostKey: "app.coderabbit.ai", name: "cr-session",
+                             value: "fake-profile-1", expires: inThreeDays, encryptedWith: password)
+        try chrome.setCookie(profile: "Profile 2", network: true, hostKey: "app.coderabbit.ai", name: "cr-session",
+                             value: "fake-profile-2-network", expires: inThreeDays.addingTimeInterval(-7200),
+                             encryptedWith: password)
+        try chrome.setCookie(profile: "Profile 2", hostKey: "app.coderabbit.ai", name: "cr-session",
+                             value: "fake-profile-2", expires: inThreeDays.addingTimeInterval(-10800),
+                             encryptedWith: password)
+
+        // Act
+        let sessions = try await codeRabbitStore(chrome).sessions(interactive: false, now: now)
+
+        // Assert
+        XCTAssertEqual(sessions.map(\.value), ["fake-profile-1", "fake-default", "fake-profile-2-network",
+                                               "fake-profile-2"])
+    }
+
+    // MARK: The copy
+
+    // Value: protects=a sign-in Chrome wrote to its write-ahead log and not yet to the main file is found;
+    //   fails_when=only the main file is copied; why_new=own copy of the locked database; seam=a fake Chrome
+    //   whose writer keeps the log open; no_claim=Chrome's own checkpoint timing
+    func testASignInThatIsStillOnlyInTheWriteAheadLogIsFound() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        let writer = try chrome.writeAheadLogWriter()
+        defer { sqlite3_close(writer) }
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-session-in-log",
+                             expires: inThreeDays, encryptedWith: password, connection: writer)
+
+        // Act
+        let sessions = try await codeRabbitStore(chrome).sessions(interactive: false, now: now)
+
+        // Assert
+        XCTAssertEqual(sessions, [SessionCredential(value: "fake-session-in-log", expires: inThreeDays)])
+    }
+
+    // Value: protects=a read changes none of Chrome's files, also while Chrome keeps a write-ahead log;
+    //   fails_when=the reader opens Chrome's own database instead of its copy; why_new=own copy;
+    //   seam=a fake Chrome; no_claim=file locks of a running Chrome
+    func testAReadLeavesChromesDatabaseAndItsLogAsTheyWere() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        let writer = try chrome.writeAheadLogWriter()
+        defer { sqlite3_close(writer) }
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-session",
+                             expires: inThreeDays, encryptedWith: password, connection: writer)
+        let folder = chrome.dataFolder.appendingPathComponent("Default")
+        let database = folder.appendingPathComponent("Cookies")
+        let before = [try Data(contentsOf: database), try Data(contentsOf: URL(fileURLWithPath: database.path + "-wal"))]
+        let filesBefore = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+
+        // Act
+        _ = try await codeRabbitStore(chrome).sessions(interactive: false, now: now)
+
+        // Assert
+        let after = [try Data(contentsOf: database), try Data(contentsOf: URL(fileURLWithPath: database.path + "-wal"))]
+        XCTAssertEqual(after, before)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), filesBefore)
+    }
+
+    // Value: protects=the copy of Chrome's database sits in a folder only the owner can open and is gone after
+    //   the read; fails_when=the copy is left behind or readable by other users; why_new=own copy;
+    //   seam=the reader's temporary directory and the fake Keychain, which runs while the copy exists;
+    //   no_claim=what macOS does with the temporary directory
+    func testTheCopyIsInAFolderOnlyTheOwnerCanOpenAndIsGoneAfterTheRead() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-session",
+                             expires: inThreeDays, encryptedWith: password)
+        let copies = chrome.copies
+        let seen = SeenCopies()
+        chrome.keychain.whileAnswering { _ in seen.record(in: copies) }
+
+        // Act
+        _ = try await codeRabbitStore(chrome).sessions(interactive: false, now: now)
+
+        // Assert
+        XCTAssertEqual(seen.folders.map { $0.name.hasPrefix("myusage-chrome-cookies-") }, [true])
+        XCTAssertEqual(seen.folders.map(\.permissions), [0o700])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: copies.path), [])
+    }
+
+    // MARK: The key of each read
+
+    // Value: protects=after Chrome's Safe Storage password was reset, the same reader finds the session Chrome
+    //   wrote with the new password, without a relaunch; fails_when=the key of an earlier read is kept, as
+    //   SweetCookieKit kept it for the life of the process; why_new=issue #6; seam=one ChromeCookieStore over a
+    //   fake Chrome whose Safe Storage item gets a new password; no_claim=how Chrome resets the item
+    func testASignInIsFoundAgainAfterChromesSafeStoragePasswordWasReset() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: "fake-password-before-reset")
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-session-before-reset",
+                             expires: inThreeDays, encryptedWith: "fake-password-before-reset")
+        let store = codeRabbitStore(chrome)
+        let before = try await store.sessions(interactive: false, now: now)
+        chrome.keychain.setPassword("fake-password-after-reset")
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-session-after-reset",
+                             expires: inThreeDays, encryptedWith: "fake-password-after-reset")
+
+        // Act
+        let after = try await store.sessions(interactive: false, now: now)
+
+        // Assert
+        XCTAssertEqual(before.map(\.value), ["fake-session-before-reset"])
+        XCTAssertEqual(after.map(\.value), ["fake-session-after-reset"])
+    }
+
+    // Value: protects=a sign-in Chrome holds that the key decrypts in none of its copies ends as chrome:decrypt,
+    //   not as "no sign-in" or "sign-in ended"; fails_when=rows that do not decrypt are skipped in silence;
+    //   why_new=issue #6; seam=ChromeCookieStore over a fake Chrome; no_claim=why a real key differs
+    func testASignInNoneOfWhoseCopiesDecryptsIsChromeDecryptAndNotAMissingSignIn() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: "fake-password-of-today")
+        try chrome.setCookie(profile: "Default", hostKey: "app.coderabbit.ai", name: "cr-session",
+                             value: "fake-session", expires: inThreeDays, encryptedWith: "fake-password-of-yesterday")
+        try chrome.setCookie(profile: "Profile 1", hostKey: "app.coderabbit.ai", name: "cr-session",
+                             value: "fake-session", expires: inThreeDays, encryptedWith: "fake-password-of-yesterday")
+        var thrown: Error?
+
+        // Act
+        do { _ = try await codeRabbitStore(chrome).sessions(interactive: false, now: now) } catch { thrown = error }
+
+        // Assert
+        XCTAssertEqual(thrown as? ChromeStoreError, .unreadable(code: "chrome:decrypt"))
+    }
+
+    // Value: protects=encrypted cookies while Chrome has no Safe Storage item end as chrome:decrypt, not as a
+    //   permission the owner could grant; fails_when=the missing item is reported as permission_needed, whose
+    //   press shows no prompt; why_new=own key read, decided for issue #6; seam=the fake Keychain without the item;
+    //   no_claim=when Chrome makes its item again
+    func testEncryptedCookiesWhileChromeHasNoSafeStorageItemAreChromeDecrypt() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: nil)
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-session",
+                             expires: inThreeDays, encryptedWith: "fake-password-of-a-deleted-item")
+        var thrown: Error?
+
+        // Act
+        do { _ = try await codeRabbitStore(chrome).sessions(interactive: false, now: now) } catch { thrown = error }
+
+        // Assert
+        XCTAssertEqual(thrown as? ChromeStoreError, .unreadable(code: "chrome:decrypt"))
+    }
+
+    // Value: protects=a profile whose sign-in does not decrypt does not hide the session in another profile;
+    //   fails_when=one undecryptable cookie ends the read as chrome:decrypt; why_new=new chrome:decrypt rule;
+    //   seam=ChromeCookieStore over a fake Chrome; no_claim=real profiles
+    func testAProfileWhoseSignInDoesNotDecryptDoesNotHideTheSessionInAnother() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.setCookie(profile: "Default", hostKey: "app.coderabbit.ai", name: "cr-session",
+                             value: "fake-old-session", expires: inThreeDays, encryptedWith: "fake-older-password")
+        try chrome.setCookie(profile: "Profile 1", hostKey: "app.coderabbit.ai", name: "cr-session",
+                             value: "fake-session", expires: inThreeDays, encryptedWith: password)
+
+        // Act
+        let sessions = try await codeRabbitStore(chrome).sessions(interactive: false, now: now)
+
+        // Assert
+        XCTAssertEqual(sessions, [SessionCredential(value: "fake-session", expires: inThreeDays)])
+    }
+
+    // Value: protects=a profile whose database cannot be read does not hide the session in another profile;
+    //   fails_when=the first broken file ends the read; why_new=own reader; seam=ChromeCookieStore over a fake
+    //   Chrome with a broken file; no_claim=which disk errors happen
+    func testAProfileWhoseDatabaseCannotBeReadDoesNotHideTheSessionInAnother() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.breakDatabase("Default")
+        try chrome.setCookie(profile: "Profile 1", hostKey: "app.coderabbit.ai", name: "cr-session",
+                             value: "fake-session", expires: inThreeDays, encryptedWith: password)
+
+        // Act
+        let sessions = try await codeRabbitStore(chrome).sessions(interactive: false, now: now)
+
+        // Assert
+        XCTAssertEqual(sessions, [SessionCredential(value: "fake-session", expires: inThreeDays)])
+    }
+
+    // Value: protects=a Chrome whose every profile is broken reports chrome:load_failed and not a missing
+    //   sign-in; fails_when=an empty list comes back; why_new=own reader; seam=ChromeCookieStore over a fake
+    //   Chrome with broken files; no_claim=which disk errors happen
+    func testAChromeWhoseEveryDatabaseIsBrokenIsChromeLoadFailed() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.breakDatabase("Default")
+        try chrome.breakDatabase("Profile 1")
+        var thrown: Error?
+
+        // Act
+        do { _ = try await codeRabbitStore(chrome).sessions(interactive: false, now: now) } catch { thrown = error }
+
+        // Assert
+        XCTAssertEqual(thrown as? ChromeStoreError, .unreadable(code: "chrome:load_failed"))
+    }
+
+    // MARK: When the prompt may appear
+
+    // Value: protects=a read that is not a press reads the key with the prompt forbidden, and only once for all
+    //   profiles; fails_when=a background read can raise the macOS prompt; why_new=own Keychain read;
+    //   seam=the fake Keychain; no_claim=the real login keychain
+    func testAReadThatIsNotAPressReadsTheKeyOnceWithThePromptForbidden() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.setCookie(profile: "Default", hostKey: "app.coderabbit.ai", name: "cr-session",
+                             value: "fake-session-one", expires: inThreeDays, encryptedWith: password)
+        try chrome.setCookie(profile: "Profile 1", hostKey: "app.coderabbit.ai", name: "cr-session",
+                             value: "fake-session-two", expires: inThreeDays, encryptedWith: password)
+
+        // Act
+        _ = try await codeRabbitStore(chrome).sessions(interactive: false, now: now)
+
+        // Assert
+        XCTAssertEqual(chrome.keychain.requests, [false])
+    }
+
+    // Value: protects=a press asks for the key with the prompt allowed before it reads any row, and then reads
+    //   the rows with it forbidden (session rule 1); fails_when=the prompt comes during the row read, or the rows
+    //   are read with the prompt allowed; why_new=own reader; seam=the fake Keychain; no_claim=the real prompt
+    func testAPressAsksWithThePromptAllowedBeforeItReadsTheRows() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-session",
+                             expires: inThreeDays, encryptedWith: password)
+        let copies = chrome.copies
+        let seen = SeenCopies()
+        chrome.keychain.whileAnswering { interactive in if interactive { seen.record(in: copies) } }
+
+        // Act
+        _ = try await codeRabbitStore(chrome).sessions(interactive: true, now: now)
+
+        // Assert
+        XCTAssertEqual(chrome.keychain.requests, [true, false])
+        XCTAssertEqual(seen.folders.count, 0)
+    }
+
+    // Value: protects=a key macOS keeps from a read without a prompt reads as permission needed;
+    //   fails_when=it ends as no sign-in or as unexpected; why_new=own Keychain read; seam=the fake Keychain;
+    //   no_claim=which status a real refusal returns
+    func testAKeyMacOSWouldHaveToAskForIsPermissionNeeded() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        chrome.keychain.answerSilentRead(with: errSecInteractionNotAllowed)
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-session",
+                             expires: inThreeDays, encryptedWith: password)
+        var thrown: Error?
+
+        // Act
+        do { _ = try await codeRabbitStore(chrome).sessions(interactive: false, now: now) } catch { thrown = error }
+
+        // Assert
+        XCTAssertEqual(thrown as? ChromeStoreError, .permissionNeeded)
+    }
+
+    // Value: protects=a press whose prompt the owner denies reads as permission needed and reads no row;
+    //   fails_when=the denial is ignored or ends as no sign-in; why_new=own Keychain read; seam=the fake Keychain;
+    //   no_claim=which status a real denial returns
+    func testAPressWhosePromptIsDeniedIsPermissionNeeded() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        chrome.keychain.answerPrompt(with: errSecUserCanceled)
+        try chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-session",
+                             expires: inThreeDays, encryptedWith: password)
+        var thrown: Error?
+
+        // Act
+        do { _ = try await codeRabbitStore(chrome).sessions(interactive: true, now: now) } catch { thrown = error }
+
+        // Assert
+        XCTAssertEqual(thrown as? ChromeStoreError, .permissionNeeded)
+        XCTAssertEqual(chrome.keychain.requests, [true])
+    }
+
+    // Value: protects=the silent query forbids the prompt in both ways the file-based keychain needs, and the
+    //   press's query allows it; fails_when=a background read could raise the prompt; why_new=own Keychain read,
+    //   as SweetCookieKit's; seam=none; no_claim=how securityd treats the keys
+    func testTheSilentQueryForbidsThePromptAndThePressQueryAllowsIt() {
+        // Act
+        let silent = ChromeCookieReader.safeStorageQuery(allowInteraction: false)
+        let press = ChromeCookieReader.safeStorageQuery(allowInteraction: true)
+
+        // Assert
+        XCTAssertEqual(silent[kSecAttrService as String] as? String, "Chrome Safe Storage")
+        XCTAssertEqual(silent[kSecAttrAccount as String] as? String, "Chrome")
+        XCTAssertEqual((silent[kSecUseAuthenticationContext as String] as? LAContext)?.interactionNotAllowed, true)
+        XCTAssertEqual(silent["u_AuthUI"] as? String, "u_AuthUIF")
+        XCTAssertNil(press[kSecUseAuthenticationContext as String])
+        XCTAssertNil(press["u_AuthUI"])
+    }
+
+    // MARK: Helpers
+
+    /// The copies of a database the reader had made at the moments it was looked at.
+    private final class SeenCopies: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seen: [(name: String, permissions: Int)] = []
+
+        var folders: [(name: String, permissions: Int)] { lock.withLock { seen } }
+
+        /// Notes every folder in `directory` with its POSIX permissions.
+        func record(in directory: URL) {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+            let found = names.map { name -> (name: String, permissions: Int) in
+                let path = directory.appendingPathComponent(name).path
+                let mode = (try? FileManager.default.attributesOfItem(atPath: path))?[.posixPermissions] as? NSNumber
+                return (name, mode?.intValue ?? -1)
+            }
+            lock.withLock { seen += found }
+        }
+    }
+
+    /// The bytes a string of hexadecimal digits spells.
+    private static func bytes(fromHex hex: String) -> Data {
+        let digits = Array(hex)
+        return Data(stride(from: 0, to: digits.count, by: 2).map { UInt8(String(digits[$0...$0 + 1]), radix: 16)! })
+    }
+
+    /// Hexadecimal digits for some bytes.
+    private static func hex(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
+    }
+}
