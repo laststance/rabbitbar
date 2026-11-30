@@ -684,10 +684,39 @@ actor ClaudeConsoleAccounts: QuotaSource {
 
     // MARK: The stored list
 
-    private func list() -> [StoredAccount] {
+    /// One entry of the stored list, decoded on its own: the account, or `nil` when this build cannot read it.
+    private struct StoredEntry: Decodable {
+        let account: StoredAccount?
+
+        init(from decoder: Decoder) throws {
+            account = try? StoredAccount(from: decoder)
+        }
+    }
+
+    /// The accounts of the stored list that this build can read, in the stored order.
+    private func list() -> [StoredAccount] { storedList().accounts }
+
+    /// The stored list, read one account at a time.
+    ///
+    /// An entry this build cannot read, such as one that a later version wrote with a kind of card or problem
+    /// this build does not know, leaves out only itself. It comes back as JSON, so that ``update(_:)`` keeps it
+    /// for the version that wrote it.
+    ///
+    /// - Returns: The accounts this build reads, and the entries it cannot read.
+    private func storedList() -> (accounts: [StoredAccount], unreadable: [Any]) {
         guard let data = defaults.data(forKey: Self.listKey),
-              let accounts = try? JSONDecoder().decode([StoredAccount].self, from: data) else { return [] }
-        return accounts
+              let entries = try? JSONDecoder().decode([StoredEntry].self, from: data) else { return ([], []) }
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [Any] ?? []
+        var accounts: [StoredAccount] = []
+        var unreadable: [Any] = []
+        for (index, entry) in entries.enumerated() {
+            if let account = entry.account {
+                accounts.append(account)
+            } else if json.indices.contains(index) {
+                unreadable.append(json[index])
+            }
+        }
+        return (accounts, unreadable)
     }
 
     /// Whether the account is still listed. A read checks it before each further request, so that a removed
@@ -695,14 +724,29 @@ actor ClaudeConsoleAccounts: QuotaSource {
     private func isStored(_ id: String) -> Bool { list().contains { $0.id == id } }
 
     /// Changes the stored list in one step, so that nothing can run between its read and its write.
+    ///
+    /// The entries this build cannot read are written back after its own accounts, as they were, except one whose
+    /// id this build now keeps an account under: that account takes its place.
     private func update(_ change: (inout [StoredAccount]) -> Void) {
-        var accounts = list()
+        let stored = storedList()
+        var accounts = stored.accounts
         change(&accounts)
-        if accounts.isEmpty {
-            defaults.removeObject(forKey: Self.listKey)
-        } else if let data = try? JSONEncoder().encode(accounts) {
-            defaults.set(data, forKey: Self.listKey)
+        let ids = Set(accounts.map(\.id))
+        let kept = stored.unreadable.filter { entry in
+            guard let id = (entry as? [String: Any])?["id"] as? String else { return true }
+            return !ids.contains(id)
         }
+        if accounts.isEmpty, kept.isEmpty {
+            defaults.removeObject(forKey: Self.listKey)
+            return
+        }
+        // Each entry is written as JSON of its own and the list is joined around them: an entry this build cannot
+        // read has no StoredAccount to be encoded from.
+        guard let ours = try? accounts.map({ try JSONEncoder().encode($0) }),
+              let theirs = try? kept.map({ try JSONSerialization.data(withJSONObject: $0, options: .fragmentsAllowed) })
+        else { return }
+        defaults.set(Data("[".utf8) + Data((ours + theirs).joined(separator: Data(",".utf8))) + Data("]".utf8),
+                     forKey: Self.listKey)
     }
 
     /// The cards and problems as the section shows them.

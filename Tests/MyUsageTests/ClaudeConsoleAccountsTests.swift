@@ -403,6 +403,74 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertTrue(keychain.contains("fake-session-a"))
     }
 
+    /// Adds account a through a press, then stores beside it an entry of account b that this build cannot read:
+    /// its problem is a case that a later version might add. Chrome's sign-in b reads organization b.
+    private func accountBesideAnEntryThisBuildCannotRead() async throws -> Fakes {
+        let all = routes(cookieA, orgA, email: "fake-a@example.invalid").merging(routes(cookieB, orgB)) { $1 }
+        let fakes = make(sessions: [session("a")], transport: transport(all))
+        _ = await fakes.accounts.connect(now: fakes.clock.now)
+        let stored = try XCTUnwrap(fakes.defaults.data(forKey: ClaudeConsoleAccounts.listKey))
+        var entries = try XCTUnwrap(JSONSerialization.jsonObject(with: stored) as? [Any])
+        entries.append(["id": orgB, "name": "Fake Org Two", "problem": ["fakeLaterProblem": [String: Any]()]])
+        fakes.defaults.set(try JSONSerialization.data(withJSONObject: entries), forKey: ClaudeConsoleAccounts.listKey)
+        return fakes
+    }
+
+    /// Each entry of the stored list as `<id> <case of its problem>`, or `<id> none`, read as plain JSON.
+    private func storedEntries(_ defaults: UserDefaults) throws -> [String] {
+        let stored = try XCTUnwrap(defaults.data(forKey: ClaudeConsoleAccounts.listKey))
+        let entries = try XCTUnwrap(JSONSerialization.jsonObject(with: stored) as? [[String: Any]])
+        return entries.map { entry in
+            "\(entry["id"] as? String ?? "?") \((entry["problem"] as? [String: Any])?.keys.sorted().first ?? "none")"
+        }
+    }
+
+    // Value: protects=a stored account this build cannot read, as a later version may write one, leaves the other
+    //   accounts on screen; fails_when=one unknown problem or card hides every account until the later version
+    //   runs again; why_new=issue #16; seam=preferences; no_claim=what a later version will really store
+    func testAStoredAccountThisBuildCannotReadHidesOnlyItself() async throws {
+        // Arrange
+        let fakes = try await accountBesideAnEntryThisBuildCannotRead()
+
+        // Act
+        let snapshot = await fakes.accounts.snapshot()
+
+        // Assert
+        XCTAssertEqual(snapshot.cards.map(\.id), [orgA])
+        XCTAssertTrue(snapshot.connected)
+    }
+
+    // Value: protects=an entry this build cannot read is still stored after this build writes the list, so the
+    //   version that wrote it finds its account again; fails_when=a press of an earlier build drops a later
+    //   version's account for good; why_new=issue #16; seam=preferences; no_claim=the later version's own reading
+    func testAStoredAccountThisBuildCannotReadIsKeptWhenTheListIsWritten() async throws {
+        // Arrange
+        let fakes = try await accountBesideAnEntryThisBuildCannotRead()
+
+        // Act: a press renews account a and writes the list.
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .renewed(count: 1, unchecked: 0))
+        XCTAssertEqual(try storedEntries(fakes.defaults), ["\(orgA) none", "\(orgB) fakeLaterProblem"])
+    }
+
+    // Value: protects=an account this build adds under the id of an entry it cannot read takes that entry's place
+    //   and is not listed twice; fails_when=the later version finds two accounts with one id; why_new=issue #16;
+    //   seam=preferences; no_claim=none beyond protects
+    func testAnAccountAddedUnderTheIdOfAnEntryThisBuildCannotReadTakesItsPlace() async throws {
+        // Arrange: Chrome now holds sign-in b as well.
+        let fakes = try await accountBesideAnEntryThisBuildCannotRead()
+        fakes.cookies.hold([session("a"), session("b")])
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .added(count: 1, overLimit: 0, unchecked: 0))
+        XCTAssertEqual(try storedEntries(fakes.defaults), ["\(orgA) none", "\(orgB) none"])
+    }
+
     // Value: protects=two accounts whose organizations share a name can be told apart; fails_when=two cards
     //   carry the same title; why_new=new provider; seam=none; no_claim=the Console's real names
     func testTwoAccountsWithTheSameOrganizationNameGetDifferentTitles() async {

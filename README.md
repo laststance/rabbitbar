@@ -54,7 +54,7 @@ MyUsage shows CodeRabbit numbers only for the account it first saw, in the lasts
 
 - When you press **Add Account** it takes one cookie, `sessionKey` for `platform.claude.com`, from every Chrome profile. This press is the only moment MyUsage looks in Chrome for the Console.
 - Every organization with API access whose billing one of those sign-ins may read becomes an account, up to eight. Each account keeps its sign-in in an item with the account `claude-console:<organization id>`, labelled "MyUsage Claude Console session".
-- Preferences hold the list of accounts: the organization's id and name, the e-mail address of the sign-in, and the last numbers. They hold no cookie.
+- Preferences hold the list of accounts: the organization's id and name, the e-mail address of the sign-in, and the last numbers. They hold no cookie. Each account is read on its own: one that this version cannot read, such as one a later version wrote, is left out of the popover and kept as it is.
 - It sends read-only `GET` requests to `https://platform.claude.com/api/`: `organizations` (which organizations the sign-in can see), `organizations/<id>/prepaid/credits` (the balance and the grants), and `bootstrap` (the e-mail address for the card's title, asked until it is known). The `User-Agent` is `MyUsage/<version>`.
 
 These are the requests the Console's own Billing page sends. Anthropic does not document them and can change them without notice. When that happens the card keeps its last reading and names the rule that broke: see [Rules and statuses of the Console and Muse](#rules-and-statuses-of-the-console-and-muse).
