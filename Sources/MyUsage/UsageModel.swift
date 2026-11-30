@@ -624,9 +624,11 @@ struct UsageReadDiagnostic {
     }
 
     private var isFresh: Bool {
+        // A panel the reading does not have, such as the refill panel of a band CodeRabbit did not name, has no date
+        // and does not count.
         guard verifiedThisRun, state == .ready, cacheFailure == nil,
-              let rateRetrieved, let activityRetrieved else { return false }
-        let elapsed = now().timeIntervalSince(min(rateRetrieved, activityRetrieved))
+              let retrieved = [rateRetrieved, activityRetrieved].compactMap({ $0 }).min() else { return false }
+        let elapsed = now().timeIntervalSince(retrieved)
         return (0...60).contains(elapsed)
     }
 

@@ -1729,6 +1729,34 @@ private final class DiagnosticLog {
         XCTAssertTrue(model.showsReading)
     }
 
+    // Value: protects=a reading whose band CodeRabbit did not name stays fresh for a minute, as every other reading
+    //   does, so opening the popover again asks CodeRabbit nothing; fails_when=every opening sends the three requests
+    //   and shows the footer's progress; why_new=found by the review of #37 (the band decision of #8 left the refill
+    //   panel without a date); seam=none; no_claim=the decoder's rule (CodeRabbitUsageTests)
+    func testAReadingWithoutANamedBandIsNotReadAgainWhenThePopoverOpensWithinAMinute() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let unnamed = CodeRabbitUsage.UsageReading(
+            refill: .bandUnknown,
+            activity: ActivityReading(period: "Nov 21 – Nov 28 (Asia/Tokyo)", timezone: "Asia/Tokyo",
+                                      days: [UsageDay(date: "2026-11-28", within: 3, limited: 0, credits: 0)]))
+        model.willOpen()
+        model.didShow()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.ready(reading: unnamed, account: "github:1001", organization: "laststance"))
+        try await waitUntil { !model.busy }
+        model.willClose()
+        model.didClose()
+
+        // Act
+        model.willOpen()
+
+        // Assert
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(session.triggers, [.popover])
+    }
+
     // Value: protects=day totals that lag behind the events once keep the reading and say CodeRabbit is still
     //   updating, logged as unavailable with the rule's name; fails_when=a lone current_record_date shows the
     //   format change; why_new=decision on #8; seam=none; no_claim=the live server's lag (scripted outcomes)
