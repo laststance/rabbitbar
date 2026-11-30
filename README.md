@@ -221,6 +221,25 @@ After each read of the **CLI reviews** row that got the numbers, MyUsage writes 
 - A read that got no numbers leaves the file as it was, so `retrieved` tells how old it is. **Stop Showing CLI Reviews**, or another repository, removes it.
 - `swift run MyUsage` writes its own file under `~/Library/Application Support/MyUsage.dev/`.
 
+### The wait command
+
+```sh
+./Scripts/wait-for-coderabbit-review.sh --help
+```
+
+It runs `coderabbit usage --agent` in the current folder and exits as soon as the CLI has a review left in that repository. Until then it waits and asks again: never longer than the CLI says its window needs to be full again, at most 60 seconds at a time, and for at most `--timeout` seconds in all (3600 by default; 0 asks once). The timeout is checked between two runs of the CLI. It needs neither MyUsage nor the status file: the CLI is the first `coderabbit` on `PATH`.
+
+When a review is available, standard output is one line, the number of reviews left. Notes and errors go to standard error, and each error ends with `fix:` and what to do next.
+
+| Exit status | Code in the message | What happened |
+|---|---|---|
+| 0 | none | A CLI review is available. |
+| 1 | `TIMED_OUT` | No review became available within the timeout. |
+| 2 | `CLI_NOT_FOUND` | No `coderabbit` command is on `PATH`. |
+| 2 | `REVIEWS_UNAVAILABLE` | The CLI says its reviews are not available here, for example outside a git repository. The message names the CLI's reason. |
+| 2 | `CLI_FAILED` | The CLI failed, or printed no answer the command can read. |
+| 2 | `UNKNOWN_OPTION` | An argument the command does not know. Nothing was run. |
+
 ## The installer
 
 ```sh
@@ -342,6 +361,12 @@ To see the popover in every state without a sign-in, draw them to PNG files:
 
 ```sh
 MYUSAGE_SNAPSHOT_DIR=/tmp/myusage-shots swift test --filter PopoverSnapshotTests
+```
+
+The wait command's contract runs it with a fake `coderabbit`, `sleep` and `date`, so no real CLI runs and no check waits:
+
+```sh
+./.github/scripts/wait-for-review-contract.sh
 ```
 
 CI also fails when the app's first name comes back, in a tracked file, in a path or in the built app. The check reads that name from the history, so it needs a clone with all of it:
