@@ -60,8 +60,12 @@ enum CodeRabbitUsage {
         case bounded(hourly: Double, used: Int, threshold: Int, percent: Int, observed: Date, observedText: String)
         /// A band without an upper bound, such as `80+`: the card shows only the count, with no threshold or percentage.
         case openEnded(hourly: Double, used: Int, observed: Date, observedText: String)
-        /// The window holds neither an event nor a transition: "No review activity in the last 7 days".
+        /// The window holds neither an event nor a transition, and no day counts a decision: "No review activity in
+        /// the last 7 days".
         case noActivity
+        /// The day totals count decisions, and neither an event nor a transition names the band. The card has no
+        /// rate to show, and must not say there was no activity (#8).
+        case bandUnknown
     }
 
     /// A validated reading of `rateLimit.reviewCapacityUserHistory`: the refill card and the daily chart.
@@ -198,7 +202,9 @@ enum CodeRabbitUsage {
     ///
     /// Rules, in the order they are checked:
     /// - The current record is `events[0]`, unless there is no event or the last transition's `changed_at` is
-    ///   later than its `created_at`; then it is the last transition. With neither, the refill is ``Refill/noActivity``.
+    ///   later than its `created_at`; then it is the last transition. With neither, the refill is
+    ///   ``Refill/noActivity``, or ``Refill/bandUnknown`` when a day counts a decision.
+    /// - A day missing between two days of the history is drawn as a day without reviews.
     /// - When there is an event, its `created_at` as a calendar date in `bucketTimeZone` must be the newest day
     ///   whose `total_decisions` is above zero (`current_record_date`), whichever record wins. A transition is never
     ///   held to this check and is dated by `changed_at`.
@@ -218,11 +224,11 @@ enum CodeRabbitUsage {
         let windowEnd = try timestamp(payload.windowEnd)
 
         let days = try payload.days.map(usageDay)
-        let activity = ActivityReading(
-            period: "\(format(windowStart, in: zone, locale: locale)) – \(format(windowEnd, in: zone, locale: locale)) (\(payload.bucketTimeZone))",
-            timezone: payload.bucketTimeZone,
-            days: days)
-        guard activity.isValid else { throw FormatError(rule: "activity") }
+        let period = "\(format(windowStart, in: zone, locale: locale)) – \(format(windowEnd, in: zone, locale: locale)) (\(payload.bucketTimeZone))"
+        guard ActivityReading(period: period, timezone: payload.bucketTimeZone, days: days).isValid else {
+            throw FormatError(rule: "activity")
+        }
+        let activity = ActivityReading(period: period, timezone: payload.bucketTimeZone, days: try withMissingDays(days))
 
         // The event is held to the order check even when a newer transition becomes the current record.
         let newestEvent = payload.events.first
@@ -250,7 +256,11 @@ enum CodeRabbitUsage {
             current = nil
         }
 
-        guard let current else { return UsageReading(refill: .noActivity, activity: activity) }
+        guard let current else {
+            // Day totals that count decisions are activity, whether or not a record names the band (#8).
+            let decided = payload.days.contains { $0.totalDecisions > 0 }
+            return UsageReading(refill: decided ? .bandUnknown : .noActivity, activity: activity)
+        }
         guard current.hourly.isFinite, current.hourly >= 0, current.used >= 0 else {
             throw FormatError(rule: "refill_value")
         }
@@ -334,6 +344,34 @@ enum CodeRabbitUsage {
         return UsageDay(date: day.day, within: within, limited: day.blockedDecisions, credits: day.creditContinuations)
     }
 
+    /// Inserts a day without reviews for every calendar day that the history leaves out between two days it names.
+    ///
+    /// The live shape of a missing day is unknown (#8). A gap would move every later bar to the wrong date, so the
+    /// missing day is drawn empty instead of failing the read. Called by ``reading(from:locale:)`` once the days
+    /// passed ``ActivityReading/isValid``, so their labels are real dates in increasing order.
+    /// - Throws: ``FormatError`` `activity` when the days would then pass 366.
+    private static func withMissingDays(_ days: [UsageDay]) throws -> [UsageDay] {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        func date(_ label: String) -> Date? {
+            let parts = label.split(separator: "-").compactMap { Int($0) }
+            guard parts.count == 3 else { return nil }
+            return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+        }
+        guard let first = days.first.flatMap({ date($0.date) }), let last = days.last.flatMap({ date($0.date) }) else {
+            return days
+        }
+        let span = calendar.dateComponents([.day], from: first, to: last).day ?? 0
+        guard span < 366 else { throw FormatError(rule: "activity") }
+        let named = Dictionary(uniqueKeysWithValues: days.map { ($0.date, $0) })
+        return (0...span).compactMap { offset in
+            guard let moment = calendar.date(byAdding: .day, value: offset, to: first) else { return nil }
+            let parts = calendar.dateComponents([.year, .month, .day], from: moment)
+            let label = String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+            return named[label] ?? UsageDay(date: label, within: 0, limited: 0, credits: 0)
+        }
+    }
+
     /// Parses an ISO 8601 timestamp, with or without fractional seconds.
     private static func timestamp(_ text: String) throws -> Date {
         let parser = ISO8601DateFormatter()
@@ -376,7 +414,7 @@ extension CodeRabbitUsage.Refill {
         case .openEnded(let hourly, let used, _, let observedText):
             // No upper bound: the card shows the count alone.
             return RateReading(hourly: hourly, used: used, threshold: nil, percent: nil, observed: observedText)
-        case .noActivity:
+        case .noActivity, .bandUnknown:
             return nil
         }
     }

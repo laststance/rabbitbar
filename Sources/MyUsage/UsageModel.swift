@@ -598,11 +598,13 @@ struct UsageReadDiagnostic {
         if !same { visitAnchor = nil; displayedRate = nil }
         let timestamp = now()
         let rate = reading.refill.rate
+        // A band CodeRabbit did not name leaves the refill panel out; only an empty week is "no activity" (#8).
+        let noActivity = reading.refill == .noActivity
         let snapshot = SavedUsage(account: account, organization: organization,
-                                  rate: rate, rateRetrieved: timestamp,
+                                  rate: rate, rateRetrieved: rate != nil || noActivity ? timestamp : nil,
                                   activity: reading.activity, activityRetrieved: timestamp,
                                   previousVisitRate: same ? record?.previousVisitRate : nil,
-                                  noActivity: rate == nil ? true : nil)
+                                  noActivity: noActivity ? true : nil)
         record = snapshot
         verifiedThisRun = true
         hiddenForOtherAccount = false

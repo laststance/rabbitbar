@@ -1702,6 +1702,33 @@ private final class DiagnosticLog {
 
     // MARK: Follow-ups of the 1.2.0 review (#8)
 
+    // Value: protects=a reading whose band CodeRabbit did not name shows the chart and no rate, and does not say
+    //   there was no activity; fails_when=the card reads "No review activity" beside a busy chart;
+    //   why_new=decision on #8; seam=none; no_claim=the decoder's rule (CodeRabbitUsageTests)
+    func testAReadingWithoutANamedBandShowsTheChartAndNoRateWithoutClaimingNoActivity() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let unnamed = CodeRabbitUsage.UsageReading(
+            refill: .bandUnknown,
+            activity: ActivityReading(period: "Nov 21 – Nov 28 (Asia/Tokyo)", timezone: "Asia/Tokyo",
+                                      days: [UsageDay(date: "2026-11-28", within: 3, limited: 0, credits: 0)]))
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.ready(reading: unnamed, account: "github:1001", organization: "laststance"))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertFalse(model.noActivity)
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.rateRetrieved)
+        XCTAssertEqual(model.activityRetrieved, Self.launchDate)
+        XCTAssertTrue(model.showsReading)
+    }
+
     // Value: protects=day totals that lag behind the events once keep the reading and say CodeRabbit is still
     //   updating, logged as unavailable with the rule's name; fails_when=a lone current_record_date shows the
     //   format change; why_new=decision on #8; seam=none; no_claim=the live server's lag (scripted outcomes)
