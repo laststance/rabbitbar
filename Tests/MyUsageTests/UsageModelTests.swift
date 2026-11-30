@@ -586,7 +586,7 @@ private final class DiagnosticLog {
         XCTAssertTrue(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.rateRetrieved, Self.launchDate)
-        XCTAssertEqual(model.message, "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome.")
+        XCTAssertEqual(model.message, "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome. If you chose Allow before, that let it in for one read only.")
     }
 
     func testAnotherAccountOrOrganizationHidesTheReadingAndOffersOpenCodeRabbit() async throws {
@@ -1701,6 +1701,45 @@ private final class DiagnosticLog {
     }
 
     // MARK: Follow-ups of the 1.2.0 review (#8)
+
+    // Value: protects=before the first Use Chrome Sign-In got through, an unexpected error names the button that
+    //   reads, Use Chrome Sign-In, and not the Refresh that is off; fails_when=the sentence says "Press Refresh";
+    //   why_new=finding of #8; seam=none; no_claim=the enrolled sentence, which the state tests above pin
+    func testAnUnexpectedErrorBeforeTheFirstSignInNamesUseChromeSignInNotTheDisabledRefresh() async throws {
+        // Arrange
+        let notEnrolled = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)
+        let session = ControlledSession(launchStatus: notEnrolled)
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let press = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.unexpected(code: "chrome:load_failed"), status: notEnrolled)
+        await press.value
+
+        // Assert
+        XCTAssertFalse(model.enrolled)
+        XCTAssertEqual(model.message, "MyUsage hit an unexpected error. The log has the details. Press Use Chrome Sign-In to try again.")
+    }
+
+    // Value: protects=the permission sentence says why it came back after Allow, as the README does;
+    //   fails_when=the popover asks again without the reason; why_new=finding of #8; seam=none;
+    //   no_claim=what macOS shows at the prompt
+    func testPermissionNeededSaysThatAllowLetMyUsageInForOneReadOnly() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.permissionNeeded)
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.message, "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome. If you chose Allow before, that let it in for one read only.")
+        XCTAssertEqual(model.action, .useChromeSignIn)
+    }
 
     // Value: protects=after an unexpected error the earlier numbers are dimmed and called the last saved reading,
     //   as in the other states that keep them; fails_when=they stay at full strength with no word that they are

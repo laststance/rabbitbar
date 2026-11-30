@@ -137,8 +137,10 @@ enum UsageState: Equatable {
     /// - Parameters:
     ///   - showsReading: Whether a saved reading is on screen below the sentence.
     ///   - savedThisSession: Whether that reading could not be written to disk, so it lasts only until MyUsage quits.
+    ///   - enrolled: Whether the owner completed Use Chrome Sign-In. Until then Refresh is off, and the sentence
+    ///     names Use Chrome Sign-In instead.
     /// - Returns: The text, or an empty string when the state needs none.
-    func message(showsReading: Bool, savedThisSession: Bool = false) -> String {
+    func message(showsReading: Bool, savedThisSession: Bool = false, enrolled: Bool = true) -> String {
         switch self {
         case .ready:
             return ""
@@ -149,7 +151,9 @@ enum UsageState: Equatable {
         case .signInExpired:
             return "Your CodeRabbit sign-in has ended. Sign in again in Chrome."
         case .permissionNeeded:
-            return "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome."
+            // Allow instead of Always Allow brings this state back at the next read; the README said why, now the
+            // popover does too (#8).
+            return "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome. If you chose Allow before, that let it in for one read only."
         case .chromeDataBlocked:
             // Open System Settings opens Files & Folders itself, so the sentence starts there.
             return "macOS blocked MyUsage from Google Chrome’s data. In Files & Folders, turn on Google Chrome under MyUsage."
@@ -183,7 +187,10 @@ enum UsageState: Equatable {
                 ? "Offline · Showing the last reading from this session. Refresh to retry."
                 : "Offline · Showing the last saved reading. Refresh to retry."
         case .unexpected:
-            return "MyUsage hit an unexpected error. The log has the details. Press Refresh to try again."
+            // Before the first read got through, Refresh is off and Use Chrome Sign-In is the button that reads (#8).
+            return enrolled
+                ? "MyUsage hit an unexpected error. The log has the details. Press Refresh to try again."
+                : "MyUsage hit an unexpected error. The log has the details. Press Use Chrome Sign-In to try again."
         }
     }
 

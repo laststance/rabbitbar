@@ -166,7 +166,8 @@ struct UsageReadDiagnostic {
     /// The sentence for the current state, or the waiting line while MyUsage looks for a new sign-in.
     var message: String {
         if waitingForSignIn, state.awaitsSignIn { return UsageState.waitingText }
-        return state.message(showsReading: showsReading, savedThisSession: cacheFailure != nil)
+        return state.message(showsReading: showsReading, savedThisSession: cacheFailure != nil,
+                             enrolled: sessionStatus.enrolled)
     }
 
     /// Whether a reading is on screen.
