@@ -42,9 +42,15 @@ private final class FaultyStores: CarryOverStores {
     var failsFrom: Int?
     /// The sign-ins macOS would have to ask for, as `identifier + name`: another signature wrote them.
     var locked: Set<String> = []
+    /// No sign-in can be removed, while everything else can be changed.
+    var refusesRemovals = false
+    /// The changes in their order: what was settled and what was removed.
+    private(set) var log: [String] = []
     /// Called before each sign-in is removed, with the number of removals so far, and while macOS asks for one.
     var beforeRemoval: ((Int) -> Void)?
     var whileAsking: ((String) -> Void)?
+    /// Called while the preferences are being written to the disk.
+    var onSettle: (() -> Void)?
     private var removals = 0
     private var readings: [String: SavedUsage] = [:]
     private var stamps: [String: Int] = [:]
@@ -75,6 +81,7 @@ private final class FaultyStores: CarryOverStores {
     /// A new process: it starts counting its calls at 0, and nothing has ended.
     func restart(faults: [Int: Fault] = [:]) {
         calls = 0
+        log = []
         hasEnded = false
         failsFrom = nil
         self.faults = faults
@@ -111,7 +118,11 @@ private final class FaultyStores: CarryOverStores {
         }
     }
 
-    func settle(_ identifier: String) throws { try change { onDisk[identifier] = holdings[identifier] } }
+    func settle(_ identifier: String) throws {
+        log.append("settle")
+        onSettle?()
+        try change { onDisk[identifier] = holdings[identifier] }
+    }
 
     func isRunning(_ identifier: String) -> Bool { running.contains(identifier) }
 
@@ -188,6 +199,8 @@ private final class FaultyStores: CarryOverStores {
     func removeSignIn(_ name: String, _ identifier: String) throws {
         beforeRemoval?(removals)
         removals += 1
+        log.append("remove")
+        if refusesRemovals { throw Refused() }
         try change { holdings[identifier]?.signIns[name] = nil }
     }
 
@@ -257,7 +270,8 @@ final class CarryOverTests: XCTestCase {
 
     /// Runs one step of the command with nothing of the system behind it.
     private func run(_ step: String, _ stores: FaultyStores, as bundle: String? = CodeRabbitSession.installedBundleIdentifier,
-                     stablySigned: Bool = true, begins: Bool = true, say: (String) -> Void = { _ in }) throws -> Int32 {
+                     stablySigned: Bool = true, begins: MoveLock.Outcome = .held,
+                     say: (String) -> Void = { _ in }) throws -> Int32 {
         try XCTUnwrap(CarryOver.Command(arguments: ["MyUsage", step, previous]))
             .run(bundleIdentifier: bundle, stores: stores, isStablySigned: { stablySigned }, begin: { begins }, say: say)
     }
@@ -651,6 +665,22 @@ final class CarryOverTests: XCTestCase {
         XCTAssertTrue(holds(original, current, stores))
     }
 
+    func testAnAccountRemovedInTheEarlierAppBetweenTwoRunsDoesNotComeAlong() throws {
+        // Arrange: the copy was complete, the swap failed, and the owner disconnected Muse in the earlier app.
+        let stores = ownersStores()
+        _ = try move(stores).copy()
+        stores.holdings[previous]?.signIns["muse"] = nil
+        stores.holdings[previous]?.settings[MuseSession.connectedKey] = nil
+
+        // Act
+        let summary = try move(stores).copy()
+
+        // Assert
+        XCTAssertEqual(summary.signIns, 2)
+        XCTAssertEqual(stores.holdings[current]?.signIns.keys.sorted(), ["claude-console:org-fake", "cr-session"])
+        XCTAssertEqual(try move(stores).erase(), 0)
+    }
+
     func testDeletingTheEarlierItemsByHandNeverCostsTheOnlyCopies() throws {
         // Arrange: the copy was complete, the owner saw two sets of items in Keychain Access and deleted the earlier
         // ones, and the earlier app then changed a setting.
@@ -765,6 +795,65 @@ final class CarryOverTests: XCTestCase {
         }
     }
 
+    func testEveryRunOfTheEraseWaitsForTheDiskBeforeItRemovesAnything() throws {
+        for state in [CarryOver.Mark.State.complete, .erasing, .used] {
+            // Arrange
+            let stores = ownersStores()
+            _ = try move(stores).copy()
+            var mark = try XCTUnwrap(try move(stores).mark())
+            mark.state = state
+            stores.holdings[current]?.mark = try JSONEncoder().encode(mark)
+            stores.restart()
+
+            // Act
+            _ = try move(stores).erase()
+
+            // Assert
+            XCTAssertEqual(stores.log, ["settle", "remove", "remove", "remove"], "\(state)")
+        }
+    }
+
+    func testCopiesThatCannotBeTakenBackKeepTheMarkThatLetsTheNextRunFinish() throws {
+        // Arrange: the third sign-in cannot be saved, and the two copies cannot be removed either.
+        let stores = ownersStores()
+        let original = try XCTUnwrap(stores.holdings[previous])
+        stores.refusesRemovals = true
+        stores.whileAsking = { if $0 == "muse" { stores.failsFrom = stores.calls; stores.faults = [:] } }
+        XCTAssertThrowsError(try move(stores).copy())
+        let copies = stores.holdings[current]?.signIns.count
+        let leftState = state(stores)
+
+        // Act: there is room again.
+        stores.whileAsking = nil
+        stores.refusesRemovals = false
+        stores.restart()
+        let summary = try move(stores).copy()
+
+        // Assert
+        XCTAssertEqual(copies, 2)
+        XCTAssertEqual(leftState, .copying)
+        XCTAssertEqual(summary.signIns, 3)
+        XCTAssertEqual(try move(stores).erase(), 0)
+        XCTAssertTrue(holds(original, current, stores))
+    }
+
+    func testAFailedCopyWhoseCopiesStayKeepsItsMarkEvenWhenThePreferencesCouldGo() throws {
+        // Arrange: only the sign-ins cannot be removed, as when the Keychain refuses and the disk does not.
+        let stores = ownersStores()
+        stores.refusesRemovals = true
+        stores.whileAsking = { name in
+            guard name == "muse" else { return }
+            stores.holdings[self.previous]?.signIns["muse"] = nil
+        }
+
+        // Act
+        XCTAssertThrowsError(try move(stores).copy())
+
+        // Assert
+        XCTAssertEqual(stores.holdings[current]?.signIns.count, 2)
+        XCTAssertEqual(state(stores), .copying)
+    }
+
     func testTheSettingsNameTheSignInsTheyBelongTo() {
         // Arrange
         let listed: [String: Any] = [CodeRabbitSession.ownerKey: "github:1001", MuseSession.connectedKey: true,
@@ -840,8 +929,43 @@ final class CarryOverTests: XCTestCase {
         }
     }
 
-    func testASignInTheOwnerRemovedInMyUsageStaysUnderTheEarlierIdentifierAndIsReported() throws {
-        // Arrange: MyUsage was opened before anything was erased, and the owner removed an account in it.
+    func testASignInTheOwnerRemovedInMyUsageGoesUnderTheEarlierIdentifierToo() throws {
+        // Arrange: MyUsage was opened before anything was erased, and the owner disconnected Muse in it.
+        let stores = ownersStores()
+        _ = try move(stores).copy()
+        var mark = try XCTUnwrap(try move(stores).mark())
+        mark.state = .used
+        stores.holdings[current]?.mark = try JSONEncoder().encode(mark)
+        stores.holdings[current]?.signIns["muse"] = nil
+        stores.holdings[current]?.settings[MuseSession.connectedKey] = nil
+
+        // Act
+        let left = try move(stores).erase()
+
+        // Assert
+        XCTAssertEqual(left, 0)
+        XCTAssertEqual(stores.holdings[previous], FaultyStores.Holdings())
+    }
+
+    func testASignInTheOwnerRemovedIsNotTakenForOneThatCannotBeRead() throws {
+        // Arrange: the settings no longer name it, and an item is there that macOS would have to ask for.
+        let stores = ownersStores()
+        _ = try move(stores).copy()
+        var mark = try XCTUnwrap(try move(stores).mark())
+        mark.state = .used
+        stores.holdings[current]?.mark = try JSONEncoder().encode(mark)
+        stores.holdings[current]?.settings[MuseSession.connectedKey] = nil
+        stores.locked = [current + "muse"]
+
+        // Act
+        _ = try move(stores).erase()
+
+        // Assert
+        XCTAssertEqual(stores.holdings[previous]?.signIns, ["muse": Data("muse-fake".utf8)])
+    }
+
+    func testASignInWhoseCopyIsGoneWhileTheSettingsNameItStaysUnderTheEarlierIdentifier() throws {
+        // Arrange: MyUsage was opened before anything was erased, and the copy of a connected account is gone.
         let stores = ownersStores()
         _ = try move(stores).copy()
         var mark = try XCTUnwrap(try move(stores).mark())
@@ -894,6 +1018,71 @@ final class CarryOverTests: XCTestCase {
         stores.running = [previous]
         XCTAssertThrowsError(try move(stores).erase()) { XCTAssertEqual($0 as? CarryOver.Failure, .stillRunning) }
         XCTAssertEqual(stores.holdings[previous], original)
+    }
+
+    func testNothingIsCopiedTakenBackOrErasedWhileMyUsageIsOpen() throws {
+        // Arrange: the lock's file is gone, so nothing but this keeps an open MyUsage and the move apart.
+        let stores = ownersStores()
+        let original = try XCTUnwrap(stores.holdings[previous])
+        stores.running = [current]
+
+        // Act and assert: before the copy, while macOS asks, and before the erasing.
+        XCTAssertThrowsError(try move(stores).copy()) { XCTAssertEqual($0 as? CarryOver.Failure, .open) }
+        XCTAssertNil(stores.holdings[current])
+        stores.running = []
+        stores.whileAsking = { _ in
+            stores.running = [self.current]
+            stores.renew("muse", Data("newer-fake".utf8), under: self.current)
+        }
+        XCTAssertThrowsError(try move(stores).copy()) { XCTAssertEqual($0 as? CarryOver.Failure, .open) }
+        XCTAssertEqual(stores.holdings[current]?.signIns, ["muse": Data("newer-fake".utf8)])
+        XCTAssertEqual(stores.holdings[previous], original)
+        stores.whileAsking = nil
+        stores.running = []
+        stores.holdings[current] = nil
+        _ = try move(stores).copy()
+        stores.running = [current]
+        XCTAssertThrowsError(try move(stores).erase()) { XCTAssertEqual($0 as? CarryOver.Failure, .open) }
+        XCTAssertEqual(stores.holdings[previous], original)
+    }
+
+    func testMyUsageOpenedBeforeTheFirstPromptLosesNoSignInToTheStaleOnes() throws {
+        // Arrange: an unfinished copy left a sign-in the earlier app no longer has, and MyUsage opens while the mark is
+        // being written to the disk.
+        let stores = ownersStores()
+        stores.restart(faults: [17: .endingAfter])
+        XCTAssertThrowsError(try move(stores).copy())
+        XCTAssertFalse(try XCTUnwrap(stores.holdings[current]).signIns.isEmpty)
+        let name = try XCTUnwrap(stores.holdings[current]?.signIns.keys.first)
+        stores.restart()
+        stores.holdings[previous]?.signIns[name] = nil
+        stores.holdings[previous]?.settings[ClaudeConsoleAccounts.listKey] = nil
+        stores.holdings[previous]?.settings[CodeRabbitSession.ownerKey] = nil
+        stores.onSettle = { stores.running = [self.current] }
+
+        // Act and assert
+        XCTAssertThrowsError(try move(stores).copy()) { XCTAssertEqual($0 as? CarryOver.Failure, .open) }
+        XCTAssertNotNil(stores.holdings[current]?.signIns[name])
+    }
+
+    func testAnEraseThatRemovedNothingYetLetsTheEarlierAppGoBack() throws {
+        // Arrange: the earlier app starts while the mark is being written to the disk, and saves a sign-in.
+        let stores = ownersStores()
+        _ = try move(stores).copy()
+        stores.onSettle = {
+            stores.onSettle = nil
+            stores.renew("muse", Data("renewed-fake".utf8), under: self.previous)
+        }
+
+        // Act
+        let status = try run("--erase-previous", stores)
+        let summary = try move(stores).copy()
+
+        // Assert: the installer puts the earlier app back, and the next run copies what it holds now.
+        XCTAssertEqual(status, 3)
+        XCTAssertEqual(summary.signIns, 3)
+        XCTAssertEqual(stores.holdings[current]?.signIns["muse"], Data("renewed-fake".utf8))
+        XCTAssertEqual(try move(stores).erase(), 0)
     }
 
     func testAnEraseStopsAtTheMomentTheEarlierAppSavesASignInAnew() throws {
@@ -965,7 +1154,7 @@ final class CarryOverTests: XCTestCase {
 
             // Act
             let status = command.run(bundleIdentifier: identifier, stores: stores, isStablySigned: { true },
-                                     begin: { true }) { lines.append($0) }
+                                     begin: { .held }) { lines.append($0) }
 
             // Assert
             XCTAssertEqual(status, 1)
@@ -983,7 +1172,7 @@ final class CarryOverTests: XCTestCase {
             let command = try XCTUnwrap(CarryOver.Command(arguments: ["MyUsage", "--erase-previous", text]))
 
             // Act
-            let status = command.run(bundleIdentifier: current, stores: stores, isStablySigned: { true }, begin: { true }) { _ in }
+            let status = command.run(bundleIdentifier: current, stores: stores, isStablySigned: { true }, begin: { .held }) { _ in }
 
             // Assert
             XCTAssertEqual(status, 2, text)
@@ -992,17 +1181,22 @@ final class CarryOverTests: XCTestCase {
     }
 
     func testASecondInstallAtTheSameTimeReadsNothing() throws {
-        // Arrange
-        let stores = ownersStores()
-        var lines: [String] = []
+        // Arrange: another step holds the lock, or the lock's file cannot be opened.
+        for (outcome, sentence) in [
+            (MoveLock.Outcome.taken, "MyUsage is open, or another install is moving data right now; nothing was read. Quit MyUsage and run this again"),
+            (.unavailable, "the file \(MoveLock().path) cannot be opened; nothing was read. Remove it and run this again")
+        ] {
+            let stores = ownersStores()
+            var lines: [String] = []
 
-        // Act
-        let status = try run("--carry-over-from", stores, begins: false) { lines.append($0) }
+            // Act
+            let status = try run("--carry-over-from", stores, begins: outcome) { lines.append($0) }
 
-        // Assert
-        XCTAssertEqual(status, 1)
-        XCTAssertEqual(stores.calls, 0)
-        XCTAssertEqual(lines, ["MyUsage is open, or another install is moving data right now; nothing was read. Quit MyUsage"])
+            // Assert
+            XCTAssertEqual(status, 1)
+            XCTAssertEqual(stores.calls, 0)
+            XCTAssertEqual(lines, [sentence])
+        }
     }
 
     func testABuildTheNextOneCannotFollowMovesNothing() throws {
@@ -1071,7 +1265,7 @@ final class CarryOverTests: XCTestCase {
         // Assert
         XCTAssertEqual(statuses, [1, 0, 0, 0])
         XCTAssertEqual(lines, [
-            "nothing was erased, because no copy is complete",
+            "nothing was erased, because no copy is complete. Run this again",
             "macOS asks once for each stored sign-in (3). Enter your login password and choose Allow",
             "copied and read back: 4 settings, 1 saved reading, 3 sign-ins",
             "everything was already copied",
@@ -1083,7 +1277,7 @@ final class CarryOverTests: XCTestCase {
     }
 
     func testAnEraseThatLeavesSomethingEndsWithAStatusTheInstallerCanWarnAbout() throws {
-        // Arrange: MyUsage was opened before anything was erased, and the owner removed an account in it.
+        // Arrange: MyUsage was opened before anything was erased, and the copy of a connected account is gone.
         let stores = ownersStores()
         _ = try move(stores).copy()
         var mark = try XCTUnwrap(try move(stores).mark())
@@ -1097,21 +1291,22 @@ final class CarryOverTests: XCTestCase {
 
         // Assert: the sign-in, and the settings without which the earlier app would delete it.
         XCTAssertEqual(status, 1)
-        XCTAssertEqual(lines, ["still stored under io.laststance.Before: 2"])
+        XCTAssertEqual(lines, ["still stored under io.laststance.Before: 2. Run this again, and allow the change if macOS asks. "
+                               + "What stays even then can be deleted in Keychain Access"])
     }
 
     func testEveryFailureOfTheCommandHasItsOwnSentence() {
         // Arrange
         let errors: [Error] = [CarryOver.Failure.nothingFound, CarryOver.Failure.alreadyInUse, CarryOver.Failure.notTheSame,
                                CarryOver.Failure.notComplete, CarryOver.Failure.changedSince,
-                               CarryOver.Failure.stillRunning, VaultError.locked,
+                               CarryOver.Failure.stillRunning, CarryOver.Failure.open, VaultError.locked,
                                VaultError.failed(code: "keychain:add:-25299")]
 
         // Act
         let sentences = errors.map { CarryOver.Command.sentence(for: $0, previous: previous) }
 
         // Assert
-        XCTAssertEqual(Set(sentences).count, 8)
+        XCTAssertEqual(Set(sentences).count, 9)
         XCTAssertEqual(sentences.last, "stopped with error=keychain:add:-25299")
         XCTAssertFalse(sentences.contains(""))
     }

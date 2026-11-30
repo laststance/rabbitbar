@@ -64,6 +64,8 @@ struct CarryOver {
         case changedSince
         /// The earlier app runs, so what it stores may change at any moment.
         case stillRunning
+        /// MyUsage itself is open, so what it stores may change at any moment.
+        case open
     }
 
     /// How far the move got, kept in the current identifier's preferences. Absent when none was ever started.
@@ -123,6 +125,7 @@ struct CarryOver {
     ///   owner for each.
     func copy(willAsk: (Int) -> Void = { _ in }) throws -> Summary {
         guard !stores.isRunning(previous) else { throw Failure.stillRunning }
+        guard !stores.isRunning(current) else { throw Failure.open }
         let mark = try mark()
         switch mark?.state {
         case .erasing, .used:
@@ -184,6 +187,7 @@ struct CarryOver {
         // without it, and the next run would take them for the owner's own.
         try stores.settle(current)
         for name in try stores.signIns(current).keys.sorted() where !copy.names.contains(name) {
+            try checkAlone()
             try stores.removeSignIn(name, current)
         }
         if let reading = copy.reading { try stores.saveReading(reading, current) }
@@ -192,8 +196,8 @@ struct CarryOver {
         for name in copy.signIns.keys.sorted() {
             // The one moment macOS may ask: the item still belongs to the earlier identifier.
             guard let data = try stores.signIn(name, previous, asking: true) else { throw Failure.notTheSame }
-            // The prompt may have waited for a long time. What was opened meanwhile holds the owner's data.
-            guard try mark()?.state == .copying else { throw Failure.alreadyInUse }
+            // The prompt may have waited for a long time.
+            try checkAlone()
             try stores.saveSignIn(data, name, current)
             written[name] = data
         }
@@ -203,15 +207,22 @@ struct CarryOver {
         for (name, data) in written {
             guard try stores.signIn(name, current, asking: false) == data else { throw Failure.notTheSame }
         }
-        guard try mark()?.state == .copying else { throw Failure.alreadyInUse }
+        try checkAlone()
         try put(copy.mark)
         guard try holds(copy) else { throw Failure.notTheSame }
+    }
+
+    /// Stops a copy once MyUsage was opened, or is open. ``MoveLock`` keeps that from happening, and this is for the day
+    /// the lock's file is gone: what MyUsage stored meanwhile is the owner's.
+    private func checkAlone() throws {
+        guard !stores.isRunning(current) else { throw Failure.open }
+        guard try mark()?.state == .copying else { throw Failure.alreadyInUse }
     }
 
     /// Leaves no copy of a sign-in behind a failed attempt. The earlier identifier still holds everything.
     private func takeBack() {
         // What was opened meanwhile holds the owner's data, and nobody takes that back.
-        guard let state = try? mark()?.state, [.copying, .complete].contains(state) else { return }
+        guard !stores.isRunning(current), let state = try? mark()?.state, [.copying, .complete].contains(state) else { return }
         // The mark goes back first, so that no power failure can bring a complete one back over what is removed here.
         guard (try? put(Mark(state: .copying))) != nil, let originals = try? stores.signIns(previous),
               let copies = try? stores.signIns(current) else { return }
@@ -243,6 +254,13 @@ struct CarryOver {
         ((try? stores.signIn(name, current, asking: false)) ?? Data()).isEmpty == false
     }
 
+    /// Whether the owner removed this account in MyUsage: there is no such sign-in, and the settings no longer name it.
+    /// One that merely cannot be read is not gone.
+    private func wasRemoved(_ name: String, _ settings: [String: Any]) -> Bool {
+        guard !Self.isNamed(name, by: settings), let copies = try? stores.signIns(current) else { return false }
+        return copies[name] == nil
+    }
+
     /// Removes what is stored under the earlier identifier, after a copy was complete.
     ///
     /// Only what that copy read is removed. A sign-in goes only while the current identifier can read one of the same
@@ -251,9 +269,11 @@ struct CarryOver {
     ///
     /// - Returns: How many things are still stored under the earlier identifier.
     func erase() throws -> Int {
+        guard !stores.isRunning(current) else { throw Failure.open }
         guard var mark = try mark(), ![.copying, .opened].contains(mark.state) else { throw Failure.notComplete }
         try checkEarlier(mark)
-        if mark.state == .complete {
+        let isFirst = mark.state == .complete
+        if isFirst {
             // Nobody has opened MyUsage since the copy, so everything has to be there as it was written.
             let names = try stores.signIns(current).keys
             guard Self.fingerprint(Self.settings(in: try stores.domain(current))) == mark.settings,
@@ -268,9 +288,21 @@ struct CarryOver {
             try stores.settle(current)
         }
         // Without its counterpart a sign-in is the only one there is, so it is not for this step to remove.
-        for name in try stores.signIns(previous).keys.sorted() where isReadable(name) {
+        let settings = Self.settings(in: try stores.domain(current))
+        var hasRemoved = false
+        for name in try stores.signIns(previous).keys.sorted() where isReadable(name) || wasRemoved(name, settings) {
             // Looked at again right before each removal: the earlier app may have saved it anew a moment ago.
-            try checkEarlier(mark)
+            do {
+                try checkEarlier(mark)
+            } catch {
+                // Nothing is gone yet, so the earlier app can still go back and the next run copies what it finds.
+                if isFirst, !hasRemoved {
+                    mark.state = .complete
+                    try? put(mark)
+                }
+                throw error
+            }
+            hasRemoved = true
             try? stores.removeSignIn(name, previous)
         }
         // The earlier app would delete a sign-in whose settings are gone.
@@ -387,9 +419,9 @@ extension CarryOver {
 
         /// Keeps the step from being cut off in the middle, and lets one run at a time on this Mac, whichever folder the
         /// installer works in, and only while MyUsage is closed.
-        static func begin() -> Bool {
+        static func begin() -> MoveLock.Outcome {
             for interruption in [SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE] { signal(interruption, SIG_IGN) }
-            return MoveLock().hold(LOCK_EX) == .held
+            return MoveLock().hold(LOCK_EX)
         }
 
         /// Whether the next build can read what this one writes to the Keychain. An ad hoc signature names one build
@@ -417,7 +449,7 @@ extension CarryOver {
         ///   - say: Prints one line. By default it goes to standard error, where a closed terminal changes nothing.
         /// - Returns: One of ``Status``.
         func run(bundleIdentifier: String? = Bundle.main.bundleIdentifier, stores: CarryOverStores? = nil,
-                 isStablySigned: () -> Bool = Command.isStablySigned, begin: () -> Bool = Command.begin,
+                 isStablySigned: () -> Bool = Command.isStablySigned, begin: () -> MoveLock.Outcome = Command.begin,
                  say: (String) -> Void = { fputs("carry-over: " + $0 + "\n", stderr) }) -> Int32 {
             guard CodeRabbitSession.stores(forBundleIdentifier: bundleIdentifier) == .installed else {
                 say("DEV_STORES: this is not the installed MyUsage.app, so nothing was read")
@@ -431,8 +463,13 @@ extension CarryOver {
                 say("this build is signed ad hoc, so the next one could not read the sign-ins it copies; nothing was read")
                 return Status.stopped
             }
-            guard begin() else {
-                say("MyUsage is open, or another install is moving data right now; nothing was read. Quit MyUsage")
+            switch begin() {
+            case .held: break
+            case .taken:
+                say("MyUsage is open, or another install is moving data right now; nothing was read. Quit MyUsage and run this again")
+                return Status.stopped
+            case .unavailable:
+                say("the file \(MoveLock().path) cannot be opened; nothing was read. Remove it and run this again")
                 return Status.stopped
             }
             let current = CodeRabbitSession.installedBundleIdentifier
@@ -450,7 +487,9 @@ extension CarryOver {
                     return Status.done
                 case .erase:
                     let left = try move.erase()
-                    say(left == 0 ? "nothing is left under \(previous)" : "still stored under \(previous): \(left)")
+                    say(left == 0 ? "nothing is left under \(previous)"
+                        : "still stored under \(previous): \(left). Run this again, and allow the change if macOS asks. What stays "
+                            + "even then can be deleted in Keychain Access")
                     return left == 0 ? Status.done : Status.stopped
                 }
             } catch {
@@ -463,15 +502,19 @@ extension CarryOver {
 
         static func sentence(for error: Error, previous: String) -> String {
             switch error {
-            case Failure.nothingFound: return "nothing is stored under \(previous)"
+            case Failure.nothingFound: return "MyUsage was never used under \(previous). Run this with its earlier identifier"
             case Failure.alreadyInUse:
-                return "MyUsage was already used under its current identifier; its data was not replaced"
-            case Failure.notTheSame: return "what was copied did not read back the same"
-            case Failure.notComplete: return "nothing was erased, because no copy is complete"
+                return "MyUsage was already used under its current identifier, and its data was not replaced. "
+                    + "To copy over it, remove its accounts in its … menu, quit it, run "
+                    + "'defaults delete \(CodeRabbitSession.installedBundleIdentifier)' and then this again"
+            case Failure.notTheSame: return "what was copied did not read back the same. Run this again"
+            case Failure.notComplete: return "nothing was erased, because no copy is complete. Run this again"
             case Failure.changedSince:
-                return "what is stored under \(previous) is not what was copied; nothing of it was changed"
-            case Failure.stillRunning: return "the app with the identifier \(previous) is running. Quit it"
-            case VaultError.locked: return "macOS did not release a stored sign-in"
+                return "what is stored under \(previous) is not what was copied, and nothing of it was changed. Run this again. "
+                    + "If it stays, both apps keep newer data that cannot be brought together: use one of them"
+            case Failure.stillRunning: return "the app with the identifier \(previous) is running. Quit it and run this again"
+            case Failure.open: return "MyUsage is open. Quit it and run this again"
+            case VaultError.locked: return "macOS did not release a stored sign-in. Run this again and choose Allow"
             default: return "stopped with error=\(storeErrorCode(error))"
             }
         }

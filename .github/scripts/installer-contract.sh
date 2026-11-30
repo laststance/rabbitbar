@@ -347,6 +347,18 @@ for erase in 0 3; do
     rm -f "$FAKE_ARCH_LOG"
 done
 
+echo "check: a move whose terminal is gone by the end still starts the new build" >&2
+dir="$(mktemp -d "$work/noterminal.XXXXXX")"
+make_standin_bundle "$dir" io.laststance.Before
+"$dir/MyUsage.app/Contents/MacOS/MyUsage" &
+standin_pid=$!
+export FAKE_OPEN_LOG="$work/open-noterminal.log"
+# Standard output is closed, so the line with the installed path cannot be written.
+MYUSAGE_INSTALL_DIR="$dir" ./Scripts/install.sh --carry-over-from io.laststance.Before >&- 2>"$work/err" || true
+[[ "$(cat "$FAKE_OPEN_LOG" 2>/dev/null)" == "$dir/MyUsage.app" ]] || fail "the new build was not started without a terminal"
+standin_pid=""
+rm -f "$FAKE_ARCH_LOG"
+
 echo "check: the same command finishes a move that was interrupted after the swap" >&2
 dir="$(mktemp -d "$work/resume.XXXXXX")"
 make_standin_bundle "$dir"

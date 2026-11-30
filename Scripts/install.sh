@@ -226,7 +226,7 @@ carry_over() {
     arch -arm64 "$app/Contents/MacOS/MyUsage" --carry-over-from "$previous" >&2 && return 0
     # The earlier app was quit for the copy, so it comes back. The message is last: writing to a closed terminal fails.
     if (( was_running )); then open "$dest" >&2 || true; fi
-    echo "install: the data of $previous was not copied; nothing of it was changed and nothing was replaced (CARRY_OVER_FAILED). fix: follow the line above, then rerun ./Scripts/install.sh with the same options" >&2
+    echo "install: the data of $previous was not copied; nothing of it was changed and nothing was replaced (CARRY_OVER_FAILED). fix: do what the line above says; 'this' is ./Scripts/install.sh with the same options" >&2
     exit 1
 }
 
@@ -240,10 +240,10 @@ erase_previous() {
         mv "$dest" "$app"
         if [[ -e "$stage/previous.app" ]]; then mv "$stage/previous.app" "$dest"; fi
         if (( was_running )); then open "$dest" >&2 || true; fi
-        echo "install: the data of $previous could not be moved; nothing of it was changed and what was installed before is back in place (CARRY_OVER_FAILED). fix: follow the line above, then rerun ./Scripts/install.sh with the same options" >&2
+        echo "install: the data of $previous could not be moved; nothing of it was changed and what was installed before is back in place (CARRY_OVER_FAILED). fix: do what the line above says; 'this' is ./Scripts/install.sh with the same options" >&2
         exit 1
     elif (( status )); then
-        echo "warning: some data is still stored under $previous (PREVIOUS_LEFT_BEHIND). fix: follow the line above, then rerun ./Scripts/install.sh with the same options" >&2
+        echo "warning: some data is still stored under $previous (PREVIOUS_LEFT_BEHIND). fix: do what the line above says; 'this' is ./Scripts/install.sh with the same options" >&2
     fi
 }
 
@@ -263,7 +263,8 @@ if [[ -n "$previous" ]]; then
     erase_previous
     trap - HUP INT QUIT TERM PIPE
 fi
-echo "$dest"
+# A terminal that was closed meanwhile takes no line, and what was running is started again all the same.
+echo "$dest" || true
 # Start the new build only when one was running before or the owner asked for it.
 if (( was_running || open_after )); then
     relaunch
