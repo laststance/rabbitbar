@@ -34,10 +34,8 @@ import SwiftUI
         button.setAccessibilityLabel("MyUsage")
         button.action = #selector(togglePopover)
         button.target = self
-        let content = NSHostingController(rootView: PopoverView(model: model, hub: hub, appearance: appearance,
-                                                                cliReviews: cliReviews))
-        content.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = content
+        popover.contentViewController = Self.popoverContent(model: model, hub: hub, appearance: appearance,
+                                                            cliReviews: cliReviews)
         popover.behavior = .transient
         popover.delegate = self
         // Light or Dark as the owner chose, or as macOS is set; the popover's frame follows along with its content.
@@ -56,6 +54,19 @@ import SwiftUI
 
         // Only an explicit interactive launch brings the popover forward. Login launches remain quiet.
         if ProcessInfo.processInfo.arguments.contains("--show") { showPopoverOnceTheItemIsPlaced() }
+    }
+
+    /// The popover's content: ``PopoverView`` in a hosting controller that sizes the popover by SwiftUI's preferred
+    /// content size.
+    ///
+    /// ``applicationDidFinishLaunching(_:)`` hands it to the real popover, and the size tests measure through it, so
+    /// that they read the size the popover is given and not only a drawing off screen (issue #16).
+    static func popoverContent(model: UsageModel, hub: ProviderHub, appearance: PopoverAppearance,
+                               cliReviews: CLIReviews) -> NSHostingController<PopoverView> {
+        let content = NSHostingController(rootView: PopoverView(model: model, hub: hub, appearance: appearance,
+                                                                cliReviews: cliReviews))
+        content.sizingOptions = [.preferredContentSize]
+        return content
     }
 
     /// Builds the model for the stores this process may use (session rule 2).
