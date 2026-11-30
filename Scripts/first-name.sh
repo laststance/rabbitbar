@@ -97,11 +97,10 @@ names_on_this_mac() {
 # Whether the path is something a build or a test left, judged by its place and its whole name. Anything else is only
 # reported. The data that has to be moved first is never a leftover: only the app itself may remove it, with
 # install.sh --carry-over-from.
+lower_name="$(tr '[:upper:]' '[:lower:]' <<<"$name")"
 is_leftover() {
-    local folder file lower
-    folder="$(dirname "$1")"
-    file="$(basename "$1")"
-    lower="$(tr '[:upper:]' '[:lower:]' <<<"$name")"
+    # There can be many thousands of names, so nothing here starts another program for an ordinary file.
+    local folder="${1%/*}" file="${1##*/}"
     case "$folder" in
         "$HOME/Library/Preferences")
             # The suites of tests and drafts end in a random id; the two others belong to development runs.
@@ -110,7 +109,7 @@ is_leftover() {
             [[ "$file" =~ ^($name|independent\.$name|${identifier//./\\.})[A-Za-z0-9._-]*[.-]([0-9A-F]{8}|[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12})\.plist$ ]] ;;
         "$HOME/Library/Application Support") [[ -d "$1" && ! -L "$1" && "$file" == "$identifier.dev" ]] ;;
         "$HOME/Applications" | /Applications)
-            [[ -f "$1" && ! -L "$1" && "$file" == ".$lower-install.lock" ]] && return 0
+            [[ -f "$1" && ! -L "$1" && "$file" == ".$lower_name-install.lock" ]] && return 0
             # An app has to be the first app itself.
             [[ -d "$1" && ! -L "$1" && "$file" == "$name.app" ]] \
                 && [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null)" == "$identifier" ]] ;;
