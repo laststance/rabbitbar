@@ -30,11 +30,16 @@ run_install() {
     ./Scripts/install.sh "$@" >"$work/out" 2>"$work/err" || status=$?
 }
 
-# A fake `open` that only records its arguments, placed first on PATH.
+# A fake `open`, placed first on PATH, that starts nothing. For each call it records what is at the path it was given,
+# a stand-in or the new build, then each argument on a line of its own, so that "--args --show" passed as one argument
+# and as two differ.
 mkdir -p "$work/bin"
 cat >"$work/bin/open" <<'EOF'
 #!/bin/sh
-echo "$*" >>"$FAKE_OPEN_LOG"
+if [ ! -e "$1/Contents/MacOS/MyUsage" ]; then found=nothing
+elif cmp -s "$1/Contents/MacOS/MyUsage" "$STANDIN_EXE"; then found=stand-in
+else found="new build"; fi
+{ echo "open: $found"; for argument in "$@"; do printf '%s\n' "$argument"; done; } >>"$FAKE_OPEN_LOG"
 exit 0
 EOF
 chmod +x "$work/bin/open"
@@ -61,6 +66,7 @@ esac
 EOF
 chmod +x "$work/bin/arch"
 export FAKE_ARCH_LOG="$work/arch.log" STANDIN_PID="" FAKE_INTERRUPT=""
+export STANDIN_EXE="$work/standin"
 export PATH="$work/bin:$PATH"
 
 # A stand-in for the app: "ignore-term" ignores SIGTERM, otherwise SIGTERM ends it.
@@ -92,6 +98,11 @@ identifier_in() {
 # Prints a checksum list of every file in the bundle at $1.
 bundle_fingerprint() {
     (cd "$1" && find . -type f -exec shasum {} + | sort)
+}
+
+# Whether the fake open's log holds exactly the given lines: for each call, what was at the path, then its arguments.
+open_log_is() {
+    printf '%s\n' "$@" | diff - "$FAKE_OPEN_LOG" >&2
 }
 
 echo "check: an unknown flag exits 2 with the usage line" >&2
@@ -193,7 +204,7 @@ MYUSAGE_INSTALL_DIR="$dir" run_install
 [[ "$status" -eq 1 ]] || fail "RELAUNCH_FAILED case exited $status, expected 1"
 grep -q "(RELAUNCH_FAILED)" "$work/err" || fail "stderr does not report RELAUNCH_FAILED"
 [[ "$(cat "$work/out")" == "$dir/MyUsage.app" ]] || fail "RELAUNCH_FAILED case did not print the installed path"
-[[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app" ]] || fail "open was not called once with the installed path"
+open_log_is "open: new build" "$dir/MyUsage.app" || fail "open was not called once with the installed path"
 codesign --verify --strict "$dir/MyUsage.app" || fail "the new build is not in place"
 # A reaped process has no state and an unreaped one shows "Z"; anything else is still alive.
 state="$(ps -o stat= -p "$standin_pid" || true)"
@@ -208,7 +219,8 @@ MYUSAGE_INSTALL_DIR="$dir" run_install --open
 [[ "$status" -eq 1 ]] || fail "--open case exited $status, expected 1 from RELAUNCH_FAILED"
 grep -q "(RELAUNCH_FAILED)" "$work/err" || fail "--open did not try to start the new build"
 [[ "$(cat "$work/out")" == "$dir/MyUsage.app" ]] || fail "--open case did not print the installed path"
-[[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app --args --show" ]] || fail "open was not asked to show the popover"
+# One line for each argument: "--args --show" as one argument would not show the popover.
+open_log_is "open: new build" "$dir/MyUsage.app" --args --show || fail "open was not asked to show the popover"
 
 echo "check: --carry-over-from takes one bundle identifier that is not the app's own" >&2
 export FAKE_OPEN_LOG="$work/open-badmove.log"
@@ -253,7 +265,7 @@ MYUSAGE_INSTALL_DIR="$dir" run_install --carry-over-from io.laststance.Before --
 [[ "$status" -eq 1 ]] || fail "a move exited $status, expected 1 from RELAUNCH_FAILED"
 grep -q "(RELAUNCH_FAILED)" "$work/err" || fail "a move did not try to start the new build"
 [[ "$(cat "$work/out")" == "$dir/MyUsage.app" ]] || fail "a move did not print exactly the installed path"
-[[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app --args --show" ]] || fail "open was not asked to show the popover"
+open_log_is "open: new build" "$dir/MyUsage.app" --args --show || fail "open was not asked to show the popover"
 printf '%s\n' "--carry-over-from io.laststance.Before installed=io.laststance.Before running=no" \
     "--erase-previous io.laststance.Before installed=io.laststance.MyUsage running=no" >"$work/expected"
 diff "$work/expected" "$FAKE_ARCH_LOG" >&2 || fail "the steps of the move or their order changed"
@@ -283,7 +295,7 @@ for was_running in yes no; do
     [[ "$before" == "$(bundle_fingerprint "$dir/MyUsage.app")" ]] || fail "the earlier bundle was changed"
     [[ "$(wc -l <"$FAKE_ARCH_LOG" | tr -d ' ')" -eq 1 ]] || fail "something was erased after a failed copy"
     if [[ "$was_running" == yes ]]; then
-        [[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app" ]] || fail "the earlier app was not started again"
+        open_log_is "open: stand-in" "$dir/MyUsage.app" || fail "the earlier app was not started again"
     else
         [[ ! -e "$FAKE_OPEN_LOG" ]] || fail "an app that was not running was started"
     fi
@@ -321,7 +333,7 @@ for was_running in yes no; do
     [[ "$before" == "$(bundle_fingerprint "$dir/MyUsage.app")" ]] || fail "the earlier app is not back in place"
     [[ "$(ls -1 "$dir")" == "MyUsage.app" ]] || fail "the install folder holds something besides MyUsage.app"
     if [[ "$was_running" == yes ]]; then
-        [[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app" ]] || fail "the earlier app was not started again"
+        open_log_is "open: stand-in" "$dir/MyUsage.app" || fail "the earlier app was not started again"
     else
         [[ ! -e "$FAKE_OPEN_LOG" ]] || fail "an app that was not running was started"
     fi
@@ -370,7 +382,7 @@ standin_pid=$!
 export FAKE_OPEN_LOG="$work/open-noterminal.log"
 # Standard output is closed, so the line with the installed path cannot be written.
 MYUSAGE_INSTALL_DIR="$dir" ./Scripts/install.sh --carry-over-from io.laststance.Before >&- 2>"$work/err" || true
-[[ "$(cat "$FAKE_OPEN_LOG" 2>/dev/null)" == "$dir/MyUsage.app" ]] || fail "the new build was not started without a terminal"
+open_log_is "open: new build" "$dir/MyUsage.app" || fail "the new build was not started without a terminal"
 standin_pid=""
 rm -f "$FAKE_ARCH_LOG"
 
