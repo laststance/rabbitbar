@@ -193,7 +193,7 @@ With `unexpected` the line adds `error=<name>` as in the table above. `keychain:
 | 0 | the warning `PREVIOUS_LEFT_BEHIND` | Installed, and everything was copied. Some data is still stored under the earlier identifier. |
 | 1 | `DESTINATION_OCCUPIED` | Something that is not MyUsage is at the install path. Nothing was replaced. |
 | 1 | `STILL_RUNNING` | MyUsage did not quit within 5 seconds. Nothing was replaced. |
-| 1 | `PROCESS_CHECK_FAILED` | `pgrep` or `lsof` failed, so the installer cannot tell whether MyUsage runs. Nothing was replaced. Quit MyUsage, check that both run in Terminal, then rerun. |
+| 1 | `PROCESS_CHECK_FAILED` | `pgrep` or `lsof` failed, so the installer cannot tell whether MyUsage runs. Before the swap nothing was replaced: quit MyUsage, check that both run in Terminal, then rerun. After it the new build stays, and the message says where the MyUsage it replaced is kept: open the new build, and if it does not start, put the kept one in its place. |
 | 1 | `CARRY_OVER_FAILED` | The data of the earlier identifier was not moved. Nothing of it was changed and the earlier app is in place. |
 | 1 | `RELAUNCH_FAILED` | The new build is installed but did not start. Nothing was installed before it, or `--carry-over-from` moved the earlier app's data to it, so it stays. |
 | 1 | `PREVIOUS_RESTORED` | The new build did not start within 5 seconds, so the MyUsage it replaced is back in place, and was opened again if it was running. |

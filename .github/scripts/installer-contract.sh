@@ -169,6 +169,28 @@ grep -q "(PROCESS_CHECK_FAILED)" "$work/err" || fail "stderr does not report PRO
 [[ "$(bundle_fingerprint "$dir/MyUsage.app")" == "$before" ]] || fail "the bundle was replaced although pgrep failed"
 [[ ! -s "$work/out" ]] || fail "PROCESS_CHECK_FAILED case printed on stdout"
 
+# Value: protects=a pgrep that fails after the swap neither deletes the MyUsage the new build replaced nor says that
+#   nothing was replaced; fails_when=the earlier app goes with the staging folder, or the message is the one of the
+#   first check; why_new=a failed check ended the launch wait with the first check's message, then the cleanup deleted
+#   the earlier app; seam=pgrep (it fails once open was called); no_claim=a real pgrep error
+echo "check: a pgrep that fails after the swap keeps the MyUsage it replaced and says where" >&2
+dir="$(mktemp -d "$work/pgreplate.XXXXXX")"
+make_standin_bundle "$dir"
+before="$(bundle_fingerprint "$dir/MyUsage.app")"
+export FAKE_OPEN_LOG="$work/open-pgrep-late.log"
+# No MyUsage runs before the new build is opened; from then on pgrep fails with its own error.
+printf '#!/bin/sh\n[ -e "$FAKE_OPEN_LOG" ] && exit 3\nexit 1\n' >"$work/bin/pgrep"
+chmod +x "$work/bin/pgrep"
+MYUSAGE_INSTALL_DIR="$dir" run_install --open
+rm -f "$work/bin/pgrep"
+[[ "$status" -eq 1 ]] || fail "a check that failed after the swap exited $status, expected 1"
+grep -q "(PROCESS_CHECK_FAILED)" "$work/err" || fail "stderr does not report PROCESS_CHECK_FAILED after the swap"
+grep -q "nothing was replaced" "$work/err" && fail "after the swap the message says that nothing was replaced"
+kept="$(echo "$dir"/.myusage-install.*/previous.app)"
+[[ -d "$kept" && "$before" == "$(bundle_fingerprint "$kept")" ]] || fail "the MyUsage it replaced was deleted"
+grep -qF "kept at $kept." "$work/err" || fail "the message does not say where the MyUsage it replaced is kept"
+codesign --verify --strict "$dir/MyUsage.app" || fail "the new build is not where the install left it"
+
 echo "check: a MyUsage that ignores SIGTERM stops the install with STILL_RUNNING" >&2
 dir="$(mktemp -d "$work/still.XXXXXX")"
 make_standin_bundle "$dir"
