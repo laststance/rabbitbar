@@ -389,6 +389,27 @@ enum MenuBarIcon {
             confirm: "Disconnect", destructive: true)
     }
 
+    /// Asks for a `cr-session` value in a secure field, for Paste CodeRabbit Session….
+    ///
+    /// - Returns: What the owner pasted, or `nil` when they cancelled. The field is emptied before it returns.
+    static func pastedSession() -> String? {
+        let field = PastingSecureField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        field.placeholderString = "Value of cr-session"
+        let alert = NSAlert()
+        alert.messageText = "Paste a CodeRabbit session"
+        alert.informativeText = "For a day MyUsage cannot read Chrome’s cookies. In the browser, open app.coderabbit.ai, then the developer tools (Option-Command-I in Chrome). Under Application, choose Cookies and https://app.coderabbit.ai, and copy the value of cr-session. Like any sign-in, it ends 72 hours after you signed in."
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Use Session")
+        alert.addButton(withTitle: "Cancel")
+        alert.layout()
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        let answer = alert.runModal()
+        let text = field.stringValue
+        field.stringValue = ""
+        return answer == .alertFirstButtonReturn ? text : nil
+    }
+
     /// Shows one alert with a confirming button and Cancel, in front of other apps.
     private static func ask(_ title: String, text: String, confirm: String, destructive: Bool = false) -> Bool {
         let alert = NSAlert()
@@ -398,6 +419,24 @@ enum MenuBarIcon {
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         return alert.runModal() == .alertFirstButtonReturn
+    }
+}
+
+/// The secure field of Paste CodeRabbit Session…, which also takes Command-V and Command-A.
+///
+/// A menu bar app has no Edit menu, and macOS routes those keys to a text field through that menu, so the field
+/// sends paste and select-all itself. Used by ``CodeRabbitQuestions/pastedSession()``.
+private final class PastingSecureField: NSSecureTextField {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // Only Command alone: other combinations keep their usual meaning.
+        guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else {
+            return super.performKeyEquivalent(with: event)
+        }
+        switch event.charactersIgnoringModifiers {
+        case "v": return NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self)
+        case "a": return NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: self)
+        default: return super.performKeyEquivalent(with: event)
+        }
     }
 }
 

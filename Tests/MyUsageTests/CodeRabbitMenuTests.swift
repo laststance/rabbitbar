@@ -511,3 +511,273 @@ final class CodeRabbitMenuSessionTests: XCTestCase {
         XCTAssertTrue(model.offersDisconnect)
     }
 }
+
+// MARK: - Paste CodeRabbit Session…
+
+/// ``ControlledSession`` scripts reads only. The tests of Paste CodeRabbit Session… use the real session with fakes.
+extension ControlledSession {
+    func paste(_ text: String) async -> PasteOutcome { .malformed }
+}
+
+/// A clipboard in memory in place of the general pasteboard, counting how often it was emptied.
+private final class FakeClipboard: SessionClipboard {
+    var text: String?
+    private(set) var clears = 0
+
+    init(_ text: String?) { self.text = text }
+
+    func clear() {
+        clears += 1
+        text = nil
+    }
+}
+
+/// A transport that answers the owner's fixtures for the session `accepted` and 401 for every other session.
+private func transport(accepting accepted: String, _ test: XCTestCase) throws -> ScriptedSiteTransport {
+    let session = try test.fixtureData("session")
+    let user = try test.fixtureData("user")
+    let history = try test.fixtureData("history_bounded")
+    let unauthorized = try test.fixtureData("error_unauthorized")
+    return ScriptedSiteTransport { request in
+        guard request.value(forHTTPHeaderField: "Cookie") == "cr-session=\(accepted)" else {
+            return HTTPReply(status: 401, body: unauthorized)
+        }
+        switch request.url?.lastPathComponent {
+        case "session.getSession": return HTTPReply(status: 200, body: session)
+        case "session.getUser": return HTTPReply(status: 200, body: user)
+        case "rateLimit.reviewCapacityUserHistory": return HTTPReply(status: 200, body: history)
+        default: return HTTPReply(status: 404)
+        }
+    }
+}
+
+/// What Paste CodeRabbit Session… does inside the session (issue #4).
+final class CodeRabbitPasteSessionTests: XCTestCase {
+    private let oldEnd = Date(timeIntervalSince1970: 1_795_900_000)
+
+    // Value: protects=a pasted session of the owner gives numbers without reading Chrome, stored as an import would
+    //   be; fails_when=the paste reads Chrome, skips the session requests or is not stored; why_new=the paste is new
+    //   (#4); seam=the real session on fakes; no_claim=CodeRabbit's real answers
+    func testAPastedSessionOfTheOwnerIsCheckedStoredAndReadWithoutChrome() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let vault = MemorySessionVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
+        let chrome = FakeChrome()
+        let transport = try fixtureTransport(self)
+        let session = makeSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport)
+
+        // Act
+        let pasted = await session.paste("sess_fake_pasted")
+
+        // Assert
+        guard case .stored(let result) = pasted, case .ready(_, let account, _) = result.outcome else {
+            return XCTFail("Expected a stored session and a reading, got \(pasted)")
+        }
+        XCTAssertEqual(account, "github:1000001")
+        XCTAssertEqual(try vault.load(), SessionCredential(value: "sess_fake_pasted", expires: nil))
+        XCTAssertEqual(transport.paths, ["/trpc/session.getSession", "/trpc/session.getUser",
+                                         "/trpc/rateLimit.reviewCapacityUserHistory"])
+        XCTAssertEqual(chrome.readCount, 0)
+    }
+
+    // Value: protects=a paste works on a new installation: it binds the account and enrolls, so later reads use it;
+    //   fails_when=the owner stays unbound or not enrolled; why_new=the paste is new (#4); seam=the preferences;
+    //   no_claim=a second account
+    func testAPastedSessionAtTheFirstLaunchBindsItsAccountAndEnrolls() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: FakeChrome(),
+                                  transport: try fixtureTransport(self))
+
+        // Act
+        let pasted = await session.paste("sess_fake_pasted")
+
+        // Assert
+        guard case .stored(let result) = pasted else { return XCTFail("Expected a stored session, got \(pasted)") }
+        XCTAssertEqual(result.status, SessionStatus(enrolled: true, owner: "github:1000001", signedInUntil: nil))
+        XCTAssertEqual(defaults.string(forKey: CodeRabbitSession.ownerKey), "github:1000001")
+        XCTAssertTrue(defaults.bool(forKey: CodeRabbitSession.enrollmentKey))
+    }
+
+    // Value: protects=a session CodeRabbit refuses never replaces the stored sign-in; fails_when=the refused value
+    //   is stored or the history is asked for; why_new=the paste is new (#4); seam=a transport answering 401;
+    //   no_claim=how CodeRabbit words its refusal
+    func testAPastedSessionThatCodeRabbitRefusesIsNotStored() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let vault = MemorySessionVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
+        let transport = try transport(accepting: "sess_fake_old", self)
+        let session = makeSession(defaults: defaults, vault: vault, chrome: FakeChrome(), transport: transport)
+
+        // Act
+        let pasted = await session.paste("sess_fake_refused")
+
+        // Assert
+        XCTAssertEqual(pasted, .refused(.signInExpired))
+        XCTAssertEqual(try vault.load(), SessionCredential(value: "sess_fake_old", expires: oldEnd))
+        XCTAssertEqual(transport.paths, ["/trpc/session.getSession"])
+    }
+
+    // Value: protects=a pasted session of another account neither binds it nor replaces the owner's sign-in;
+    //   fails_when=the account rules are skipped for a paste; why_new=the paste is new (#4); seam=a transport that
+    //   names another account; no_claim=other organizations' data
+    func testAPastedSessionOfAnotherAccountIsNotStoredAndBindsNothing() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let vault = MemorySessionVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
+        let sessionBody = try fixtureData("session")
+        let otherUser = Data("""
+        {"result":{"data":{"data":{"user":{"id":"user_inline","user_name":"other-fake-user","provider":"github",\
+        "provider_user_id":"2000002"},"currentOrganization":{"id":"org_test_1","organization_name":"laststance",\
+        "provider":"github"}},"isSuccess":true}}}
+        """.utf8)
+        let transport = ScriptedSiteTransport { request in
+            request.url?.lastPathComponent == "session.getUser" ? HTTPReply(status: 200, body: otherUser)
+                : HTTPReply(status: 200, body: sessionBody)
+        }
+        let session = makeSession(defaults: defaults, vault: vault, chrome: FakeChrome(), transport: transport)
+
+        // Act
+        let pasted = await session.paste("sess_fake_other_account")
+
+        // Assert
+        XCTAssertEqual(pasted, .refused(.differentAccount(.anotherAccount)))
+        XCTAssertEqual(try vault.load(), SessionCredential(value: "sess_fake_old", expires: oldEnd))
+        XCTAssertEqual(defaults.string(forKey: CodeRabbitSession.ownerKey), "github:1000001")
+    }
+
+    // Value: protects=text that holds no cookie value is never sent; fails_when=a value with spaces or a line break
+    //   inside reaches the Cookie header; why_new=the paste is new (#4); seam=the transport's record; no_claim=other
+    //   kinds of wrong values
+    func testAPastedTextWithoutASessionValueSendsNothing() async throws {
+        // Arrange
+        let transport = try fixtureTransport(self)
+        let session = makeSession(defaults: isolatedDefaults(), vault: MemorySessionVault(), chrome: FakeChrome(),
+                                  transport: transport)
+
+        // Act
+        let pasted = await session.paste("not a\nsession")
+
+        // Assert
+        XCTAssertEqual(pasted, .malformed)
+        XCTAssertEqual(transport.requests.count, 0)
+    }
+
+    // Value: protects=the value is found whether the owner copied it alone or with its name and spaces around it;
+    //   fails_when=`cr-session=…` or a trailing line break is refused or sent as part of the value; why_new=the paste
+    //   is new (#4); seam=none; no_claim=whole Cookie headers
+    func testThePastedValueMayCarryItsCookieNameAndSurroundingSpace() {
+        // Arrange
+        let text = "  cr-session=sess_fake_pasted\n"
+
+        // Act
+        let value = CodeRabbitSession.sessionValue(pasted: text)
+
+        // Assert
+        XCTAssertEqual(value, "sess_fake_pasted")
+    }
+}
+
+/// What the owner sees of Paste CodeRabbit Session… (issue #4).
+@MainActor final class CodeRabbitPasteModelTests: XCTestCase {
+    private let oldEnd = Date(timeIntervalSince1970: 1_795_900_000)
+
+    /// A model on the real session with fakes, its clipboard and its log.
+    private func makeModel(_ session: UsageSession, defaults: UserDefaults, clipboard: FakeClipboard,
+                           log: DiagnosticRecorder = DiagnosticRecorder()) -> UsageModel {
+        UsageModel(session: session, defaults: defaults, now: { Date(timeIntervalSince1970: 1_795_860_000) },
+                   loginItem: NoLoginItem(), cacheFailureDirectory: testCacheDirectory(for: defaults),
+                   openInChrome: { _ in .opened }, openSettings: { _ in true }, clipboard: clipboard,
+                   version: "9.9.9", recordDiagnostic: { log.entries.append($0) })
+    }
+
+    // Value: protects=a paste on a new installation shows the numbers and makes Refresh work; fails_when=the
+    //   popover stays at the first launch after a session that passed; why_new=the paste is new (#4); seam=the real
+    //   session on fakes; no_claim=the alert that takes the value
+    func testPastingASessionThatPassesShowsTheReadingAtTheFirstLaunch() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: FakeChrome(),
+                                  transport: try fixtureTransport(self))
+        let model = makeModel(session, defaults: defaults, clipboard: FakeClipboard(nil))
+
+        // Act
+        await model.pasteSession("sess_fake_pasted").value
+
+        // Assert
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertTrue(model.enrolled)
+        XCTAssertEqual(model.notice, "")
+    }
+
+    // Value: protects=a refused paste leaves the reading and its state alone, says why and is logged as a paste;
+    //   fails_when=the popover turns to an ended sign-in, or the refusal is silent; why_new=the paste is new (#4);
+    //   seam=the real session on a transport answering 401; no_claim=the log's unified store
+    func testAPasteThatCodeRabbitRefusesKeepsTheStateAndSaysWhy() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let vault = MemorySessionVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
+        let log = DiagnosticRecorder()
+        let session = makeSession(defaults: defaults, vault: vault, chrome: FakeChrome(),
+                                  transport: try transport(accepting: "sess_fake_old", self))
+        let model = makeModel(session, defaults: defaults, clipboard: FakeClipboard(nil), log: log)
+        await model.refresh().value
+        XCTAssertEqual(model.state, .ready, "premise: the stored sign-in read")
+
+        // Act
+        await model.pasteSession("sess_fake_refused").value
+
+        // Assert
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.notice, "CodeRabbit didn’t accept this session. Copy the value of cr-session again, then paste it.")
+        XCTAssertEqual(log.entries.last?.line.split(separator: " ").prefix(3).joined(separator: " "),
+                       "provider=coderabbit trigger=paste outcome=sign_in_expired")
+    }
+
+    // Value: protects=the session does not stay on the clipboard after it was pasted; fails_when=the clipboard still
+    //   holds the value afterwards; why_new=the paste is new (#4); seam=a fake clipboard; no_claim=other apps'
+    //   clipboard history
+    func testThePasteEmptiesTheClipboardThatStillHoldsTheValue() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let clipboard = FakeClipboard("sess_fake_pasted\n")
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: FakeChrome(),
+                                  transport: try fixtureTransport(self))
+        let model = makeModel(session, defaults: defaults, clipboard: clipboard)
+
+        // Act
+        await model.pasteSession("sess_fake_pasted").value
+
+        // Assert
+        XCTAssertEqual(clipboard.clears, 1)
+        XCTAssertNil(clipboard.text)
+    }
+
+    // Value: protects=something the owner copied after the session is left alone; fails_when=the paste empties a
+    //   clipboard that holds other text; why_new=the paste is new (#4); seam=a fake clipboard; no_claim=none
+    func testThePasteLeavesAClipboardThatHoldsSomethingElse() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let clipboard = FakeClipboard("a note copied afterwards")
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: FakeChrome(),
+                                  transport: try fixtureTransport(self))
+        let model = makeModel(session, defaults: defaults, clipboard: clipboard)
+
+        // Act
+        await model.pasteSession("sess_fake_pasted").value
+
+        // Assert
+        XCTAssertEqual(clipboard.clears, 0)
+        XCTAssertEqual(clipboard.text, "a note copied afterwards")
+    }
+}

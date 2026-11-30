@@ -90,13 +90,16 @@ struct PopoverView: View {
                         Task { if CodeRabbitQuestions.confirmsRenewal() { model.renewSignIn() } }
                     }
                 }
-                // A stored sign-in implies an enrollment or an owner, so this group always ends with the divider.
+                // The way in for a day MyUsage cannot read Chrome's cookie store (issue #4).
+                Button("Paste CodeRabbit Session…") {
+                    Task { if let text = CodeRabbitQuestions.pastedSession() { model.pasteSession(text) } }
+                }
                 if model.offersDisconnect {
                     Button("Disconnect CodeRabbit…") {
                         Task { if CodeRabbitQuestions.confirmsDisconnect() { model.disconnect() } }
                     }
-                    Divider()
                 }
+                Divider()
                 Picker("Theme", selection: $appearance.theme) {
                     ForEach(PopoverAppearance.Theme.allCases) { Text($0.title).tag($0) }
                 }

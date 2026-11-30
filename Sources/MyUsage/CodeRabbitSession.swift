@@ -18,6 +18,8 @@ enum ReadTrigger: String, Sendable {
     case refresh
     /// The owner pressed Use Chrome Sign-In. The only trigger that may show a Keychain prompt.
     case signIn = "sign_in"
+    /// The owner pasted a session with Paste CodeRabbit Session…. Chrome is not read.
+    case paste
     /// The owner chose Remove or Disconnect in the … menu. Only a removal whose sign-in the Keychain kept
     /// writes a line.
     case remove
@@ -90,6 +92,17 @@ struct SessionRead: Equatable, Sendable {
     let status: SessionStatus
 }
 
+/// What became of a session the owner pasted with Paste CodeRabbit Session…. ``UsageSession/paste(_:)`` returns it.
+enum PasteOutcome: Equatable, Sendable {
+    /// The text holds no value a cookie can carry, so nothing was sent.
+    case malformed
+    /// The session passed the account rules and was stored; the read with it ended as this says.
+    case stored(SessionRead)
+    /// Nothing was stored, because the check ended in this outcome. The stored sign-in, the owner binding and the
+    /// enrollment are as they were.
+    case refused(UsageOutcome)
+}
+
 /// What `UsageModel` needs from the owner of the session.
 ///
 /// ``CodeRabbitSession`` is the only conformer in the app. The protocol exists so that the model's tests can script
@@ -103,6 +116,9 @@ protocol UsageSession: AnyObject, Sendable {
     ///
     /// - Throws: The Keychain's failure when it kept the stored session; then nothing was forgotten.
     func disconnect() async throws
+    /// Checks a `cr-session` value the owner pasted and, when it passes the account rules, stores it and reads with
+    /// it, for Paste CodeRabbit Session….
+    func paste(_ text: String) async -> PasteOutcome
 }
 
 // MARK: - The three seams
@@ -698,6 +714,76 @@ actor CodeRabbitSession: UsageSession {
         rejected.removeAll()
         idleStamp = nil
         renewalStamp = nil
+    }
+
+    // MARK: A pasted session
+
+    /// Paste CodeRabbit Session…: checks a session the owner copied from a browser's developer tools and, when it
+    /// passes, stores it and reads with it, as a session taken from Chrome would be (issue #4).
+    ///
+    /// The value goes through the validation of an import: `session.getSession`, `session.getUser`, the account
+    /// rules and the owner binding. Chrome is not read. A paste is the owner's own action, so a 429 wait does not hold
+    /// it back, and a session that passes enrolls the owner as Use Chrome Sign-In does. The value lives in memory
+    /// during the check and afterwards only in the vault. Called by `UsageModel`, which lets a running read end first.
+    ///
+    /// - Parameter text: What the owner pasted.
+    /// - Returns: What became of it. A session pasted this way has no known expiry unless CodeRabbit sends one.
+    func paste(_ text: String) async -> PasteOutcome {
+        guard let value = Self.sessionValue(pasted: text) else { return .malformed }
+        retryAfter = nil
+        var pass = Pass(number: number, deadline: now().addingTimeInterval(Self.readLimit))
+        var credential = SessionCredential(value: value, expires: nil)
+        switch await identify(&credential, deadline: pass.deadline) {
+        case .stopped(let outcome):
+            return .refused(outcome)
+        case .unauthorized:
+            // As in a scan: the server may have replaced the cookie before it rejected the session.
+            rejected.insert(value)
+            rejected.insert(credential.value)
+            return .refused(nothingUsable)
+        case .user(let user, let organizationMatches):
+            // The account rules of an import: laststance selected, and the bound owner when there is one.
+            guard owner == nil || user.account == owner else { return .refused(.differentAccount(.anotherAccount)) }
+            guard organizationMatches else { return .refused(.differentAccount(.anotherOrganization)) }
+            if let failure = store(credential, pass: &pass) { return .refused(failure) }
+            enroll()
+            if owner == nil { bind(user.account) }
+            let outcome: UsageOutcome
+            switch await history(with: credential, user: user, pass: &pass) {
+            case .finished(let finished):
+                outcome = finished
+            case .unauthorized:
+                // The session ended between its check and the usage query.
+                rejected.insert(credential.value)
+                outcome = forget(&pass) ?? nothingUsable
+            }
+            return .stored(SessionRead(outcome: outcome,
+                                       status: SessionStatus(enrolled: enrolled, owner: owner, signedInUntil: expiry)))
+        }
+    }
+
+    /// The `cr-session` value in what the owner pasted, or `nil` when it holds none.
+    ///
+    /// It takes the bare value, as the Application panel of Chrome's developer tools shows it, or
+    /// `cr-session=<value>`, as a `Cookie` header shows it, without the spaces and line breaks around it. The value
+    /// has to be one a cookie can carry: printable ASCII without spaces, quotes, commas, semicolons or backslashes,
+    /// at most 4096 bytes. ``paste(_:)`` uses it, and `UsageModel` to recognise the value on the clipboard.
+    static func sessionValue(pasted text: String) -> String? {
+        var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = CodeRabbitUsage.sessionCookieName + "="
+        if value.hasPrefix(name) { value = String(value.dropFirst(name.count)) }
+        guard !value.isEmpty, value.utf8.count <= 4096, value.unicodeScalars.allSatisfy(isCookieOctet) else {
+            return nil
+        }
+        return value
+    }
+
+    /// Whether a character may stand in a cookie's value: RFC 6265's `cookie-octet`.
+    private static func isCookieOctet(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x21, 0x23...0x2B, 0x2D...0x3A, 0x3C...0x5B, 0x5D...0x7E: return true
+        default: return false
+        }
     }
 
     // MARK: Helpers
