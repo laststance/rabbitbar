@@ -12,6 +12,8 @@ import SwiftUI
     private lazy var appearance = PopoverAppearance(defaults: AppDelegate.appearancePreferences())
     /// Gives the popover the owner's Light or Dark choice while the app runs.
     private var appearanceSink: AnyCancellable?
+    /// Keeps the menu bar item's look in step with the sign-ins and the owner's choice, as ``MenuBarIcon`` decides.
+    private var itemLookSink: AnyCancellable?
     private var terminationSignal: DispatchSourceSignal?
     /// The global monitor that closes the popover on a click outside MyUsage. It exists only while the popover
     /// is shown.
@@ -45,6 +47,7 @@ import SwiftUI
         quitOnTerminationSignal()
         model.activate()
         hub.activate()
+        showEndedSignInsOnTheItem()
 
         // Only an explicit interactive launch brings the popover forward. Login launches remain quiet.
         if ProcessInfo.processInfo.arguments.contains("--show") { showPopoverOnceTheItemIsPlaced() }
@@ -125,6 +128,32 @@ import SwiftUI
         source.setEventHandler { NSApp.terminate(nil) }
         source.resume()
         terminationSignal = source
+    }
+
+    /// Dims the gauge while a sign-in has ended and names which in its tooltip, as ``MenuBarIcon`` decides (issue
+    /// #3). Called once by ``applicationDidFinishLaunching(_:)``.
+    ///
+    /// The models announce a change before they make it, so the look is decided on the next turn of the main queue,
+    /// once the change is in place.
+    private func showEndedSignInsOnTheItem() {
+        applyItemLook()
+        itemLookSink = Publishers.Merge3(model.objectWillChange, hub.objectWillChange, appearance.objectWillChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyItemLook() }
+    }
+
+    /// Gives the menu bar item the look ``MenuBarIcon`` decides for what the models hold now.
+    private func applyItemLook() {
+        guard let button = item?.button else { return }
+        let providers = hub.models.map { provider in
+            (name: provider.text.name,
+             snapshot: ProviderSnapshot(cards: provider.cards, problems: provider.problems, connected: provider.connected))
+        }
+        let look = MenuBarIcon.look(codeRabbit: model.state, providers: providers,
+                                    dimsWhenASignInEnds: appearance.dimsIcon)
+        // AppKit's own dimming of a status item: the gauge stays a button that opens the popover.
+        button.appearsDisabled = look.dimmed
+        button.toolTip = look.toolTip
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -280,6 +309,59 @@ enum PopoverDismissal {
         guard let itemFrame else { return true }
         // A two-point margin keeps a click on the item's edge with the item.
         return !itemFrame.insetBy(dx: -2, dy: -2).contains(location)
+    }
+}
+
+/// Decides how MyUsage's menu bar item looks: the gauge, dimmed while a sign-in has ended, and a tooltip that names
+/// the sign-ins that ended.
+///
+/// It exists for issue #3: the owner sees without opening the popover that a sign-in needs them, and nothing is
+/// posted as a notification. `AppDelegate` asks it whenever the CodeRabbit model, a further provider or the … menu's
+/// Dim Icon When a Sign-In Ends changes, and only applies the answer.
+enum MenuBarIcon {
+    /// What the item shows.
+    struct Look: Equatable {
+        /// Whether the gauge is drawn dimmed.
+        let dimmed: Bool
+        /// The item's tooltip.
+        let toolTip: String
+    }
+
+    /// The look of the item for what the models hold.
+    ///
+    /// A sign-in has ended while CodeRabbit is in ``UsageState/signInExpired``, and while a card of the Claude Console
+    /// or of Muse has ``QuotaProblem/signInEnded``, which only the provider's button repairs. A sign-in that was never
+    /// found, a Keychain that kept a sign-in back and every other problem leave the item as it is.
+    ///
+    /// - Parameters:
+    ///   - codeRabbit: The CodeRabbit model's state.
+    ///   - providers: Each further provider's name and what it has on record, in the popover's order.
+    ///   - dimsWhenASignInEnds: The owner's choice in the … menu. When it is off the item always looks the same.
+    /// - Returns: The plain gauge with the tooltip "MyUsage" when no sign-in ended or the choice is off. Otherwise the
+    ///   dimmed gauge, with a second tooltip line such as "Sign-in ended: CodeRabbit and Muse"; a provider with
+    ///   several cards names each account whose sign-in ended by its card's title.
+    static func look(codeRabbit: UsageState, providers: [(name: String, snapshot: ProviderSnapshot)],
+                     dimsWhenASignInEnds: Bool) -> Look {
+        let plain = Look(dimmed: false, toolTip: "MyUsage")
+        guard dimsWhenASignInEnds else { return plain }
+        var ended = codeRabbit == .signInExpired ? ["CodeRabbit"] : []
+        for (name, snapshot) in providers {
+            let endedCards = snapshot.cards.filter { snapshot.problems[$0.id] == .signInEnded }
+            // With several accounts the tooltip says which one ended; with one, the service's name says it.
+            if snapshot.cards.count > 1 {
+                ended += endedCards.map { "\(name) (\($0.title))" }
+            } else if !endedCards.isEmpty {
+                ended.append(name)
+            }
+        }
+        guard !ended.isEmpty else { return plain }
+        return Look(dimmed: true, toolTip: "MyUsage\nSign-in ended: \(list(ended))")
+    }
+
+    /// Joins names as an English sentence does: "A", "A and B", "A, B and C".
+    private static func list(_ names: [String]) -> String {
+        guard let last = names.last, names.count > 1 else { return names.first ?? "" }
+        return names.dropLast().joined(separator: ", ") + " and " + last
     }
 }
 
