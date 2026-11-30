@@ -105,7 +105,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 ### Cards that could not be refreshed, and the menu
 
 - A card that could not be refreshed stays, dimmed, with one sentence that says what to do and the date of its last reading. One account's failure does not change another account's card.
-- The **…** menu has **Launch at Login**, one **Remove …** item for each Console account, **Disconnect Muse**, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
+- The **…** menu has **Launch at Login**, one **Remove …** item for each Console account, **Disconnect Muse**, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
 
 ## States and log codes
 

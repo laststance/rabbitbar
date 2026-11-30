@@ -631,6 +631,42 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .ready, detail: nil)])
     }
 
+    // Value: protects=once an account is removed, the read that is on its way sends nothing more with its
+    //   sign-in: no organization list after refused credits, and no label request after readable ones;
+    //   fails_when=a removed account's sign-in still goes to the Console; why_new=issue #22, found by the
+    //   review of #15; seam=none; no_claim=real timing (the removal runs inside the scripted request)
+    func testAnAccountRemovedDuringItsReadSendsNothingMoreWithItsSignIn() async {
+        // Arrange: a's credits are refused, so its read would ask for the organization list next; b has no known
+        // address, so its read would ask for its label next. Each is removed while its credits request is on its way.
+        let all = routes(cookieA, orgA).merging(routes(cookieB, orgB)) { $1 }
+        let scripted = transport(all)
+        let hooked = HookedSiteTransport(scripted)
+        let clock = ManualClock()
+        let accounts = ClaudeConsoleAccounts(defaults: isolatedDefaults(), secrets: CountingSecretStore(),
+                                             cookies: ScriptedSiteCookieStore([session("a"), session("b")]),
+                                             transport: hooked, userAgent: "MyUsage/9.9.9", clock: { clock.now })
+        _ = await accounts.connect(now: clock.now)
+        scripted.answer(routeHandler(all.merging(
+            ["\(cookieA) /api/organizations/\(orgA)/prepaid/credits": json(#"{"type": "error"}"#, status: 403)]) { $1 }))
+        let removing = [orgA, orgB]
+        hooked.beforeAnswering { [accounts] request in
+            for id in removing where request.url?.path == "/api/organizations/\(id)/prepaid/credits" {
+                _ = await accounts.remove(id)
+            }
+        }
+        let sentByThePress = scripted.requests.count
+
+        // Act
+        let outcome = await accounts.refresh(.refresh, now: clock.now)
+
+        // Assert
+        let sent = scripted.requests.dropFirst(sentByThePress)
+            .map { "\($0.value(forHTTPHeaderField: "Cookie") ?? "") \($0.url?.path ?? "")" }
+        XCTAssertEqual(sent, ["\(cookieA) /api/organizations/\(orgA)/prepaid/credits",
+                              "\(cookieB) /api/organizations/\(orgB)/prepaid/credits"])
+        XCTAssertEqual(outcome.snapshot, ProviderSnapshot())
+    }
+
     // MARK: The press rule
 
     // Value: protects=with no account, launching, opening, Refresh and the schedule touch neither Chrome nor

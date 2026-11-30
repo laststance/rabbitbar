@@ -527,9 +527,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
                 }
                 continue
             }
-            let outcome = await read(account)
-            // The account may have been removed while its request was on the way; then its result is dropped.
-            guard let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
+            // The account may have been removed while a request was on its way; then the read stopped and its
+            // result is dropped.
+            guard let outcome = await read(account),
+                  let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
             update { accounts in
                 guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
                 switch outcome {
@@ -576,7 +577,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
     }
 
     /// Reads one stored account with its stored sign-in.
-    private func read(_ account: StoredAccount) async -> Reading {
+    ///
+    /// - Returns: The reading, or `nil` when the owner removed the account while a request was on its way. Its
+    ///   sign-in is then not sent again.
+    private func read(_ account: StoredAccount) async -> Reading? {
         let stored: Data?
         do { stored = try secrets.load(Self.secretName(account.id)) }
         // Only Add Account stores the sign-in anew; Refresh cannot get past a Keychain that would have to ask.
@@ -595,6 +599,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
             return .problem(problem)
         case .forbidden:
             // A 403 can mean an ended sign-in or a sign-in without billing access; the list tells them apart.
+            guard isStored(account.id) else { return nil }
             switch await get(ClaudeConsole.organizationsRequest(cookie: cookie, userAgent: userAgent),
                              limit: Self.requestLimit) {
             case .body: return .problem(.accessDenied)
@@ -605,6 +610,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
             let reading: ClaudeConsole.Credits
             do { reading = try ClaudeConsole.credits(from: body, now: clock()) }
             catch { return .problem(.formatChanged(rule: Self.rule(of: error))) }
+            guard isStored(account.id) else { return nil }
             retryAfter[account.id] = nil
             // The label is asked for until it is known.
             let email = account.email == nil ? await label(cookie: cookie, limit: Self.requestLimit) : nil
@@ -665,6 +671,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
               let accounts = try? JSONDecoder().decode([StoredAccount].self, from: data) else { return [] }
         return accounts
     }
+
+    /// Whether the account is still listed. A read checks it before each further request, so that a removed
+    /// account's sign-in is not sent again.
+    private func isStored(_ id: String) -> Bool { list().contains { $0.id == id } }
 
     /// Changes the stored list in one step, so that nothing can run between its read and its write.
     private func update(_ change: (inout [StoredAccount]) -> Void) {

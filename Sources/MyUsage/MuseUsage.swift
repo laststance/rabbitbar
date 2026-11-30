@@ -273,6 +273,9 @@ actor MuseSession: QuotaSource {
     private let clock: @Sendable () -> Date
     /// End of a 429 wait. Reads the owner did not ask for wait until then.
     private var retryAfter: Date?
+    /// Counts the Disconnects. A read remembers the count it began with and sends nothing more once it moved on,
+    /// so a forgotten sign-in is not used by a read that was already on its way.
+    private var generation = 0
 
     /// - Parameters:
     ///   - defaults: Preferences holding the last card, the action id and the marks.
@@ -304,12 +307,16 @@ actor MuseSession: QuotaSource {
         } catch {
             return ended(.unexpected(code: storeErrorCode(error)))
         }
+        let started = generation
         // Each profile's sign-in is tried in turn; a signed-out one does not hide a working one.
         for session in sessions {
             guard let cookie = session.header(now: clock()) else { continue }
-            switch await read(cookie: cookie, mayDiscover: true) {
+            switch await read(cookie: cookie, mayDiscover: true, since: started) {
             case .signedOut:
                 continue
+            case .stopped:
+                // Disconnect Muse ran while the press read: nothing is stored.
+                return ProviderOutcome(snapshot: current())
             case .problem(let problem):
                 return ended(.problem(problem))
             case .subscription(let subscription):
@@ -346,10 +353,11 @@ actor MuseSession: QuotaSource {
         // An item that is gone, cannot be understood or holds only expired cookies is a sign-in that ended.
         guard let stored, let session = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
               let cookie = session.header(now: clock()) else { return finished(.signInEnded) }
+        let started = generation
         // After a failed search the schedule and the popover wait; Refresh always may search.
-        let outcome = await read(cookie: cookie, mayDiscover: trigger == .refresh || searchIsDue())
-        // Disconnect may have run while the request was on the way; then its result is dropped.
-        guard defaults.bool(forKey: Self.connectedKey) else { return ProviderOutcome(snapshot: current()) }
+        let outcome = await read(cookie: cookie, mayDiscover: trigger == .refresh || searchIsDue(), since: started)
+        // Disconnect may have run while a request was on its way; then the read stopped and its result is dropped.
+        guard generation == started else { return ProviderOutcome(snapshot: current()) }
         switch outcome {
         case .subscription(let subscription):
             store(StoredReading(card: MuseUsage.card(subscription, now: clock()), problem: nil))
@@ -358,6 +366,8 @@ actor MuseSession: QuotaSource {
             return finished(.signInEnded)
         case .problem(let problem):
             return finished(problem)
+        case .stopped:
+            return ProviderOutcome(snapshot: current())
         }
     }
 
@@ -377,6 +387,8 @@ actor MuseSession: QuotaSource {
         case subscription(MuseUsage.Subscription)
         case signedOut
         case problem(QuotaProblem)
+        /// Muse was disconnected while the read was on its way, and the read sent nothing more.
+        case stopped
     }
 
     /// Asks for the subscription with the stored action id, and finds the action again when that id is stale.
@@ -384,12 +396,13 @@ actor MuseSession: QuotaSource {
     /// - Parameters:
     ///   - cookie: The `Cookie` header of the sign-in.
     ///   - mayDiscover: Whether a search for the action may run when the stored id is refused or missing.
-    private func read(cookie: String, mayDiscover: Bool) async -> Reading {
+    ///   - started: The count of Disconnects when the read began. Once it moved on, the read sends nothing more.
+    private func read(cookie: String, mayDiscover: Bool, since started: Int) async -> Reading {
         let changed = QuotaProblem.formatChanged(rule: ProviderRule.museAction.rawValue)
         // While a failed search holds the next one back, a read repeats what that search ended with.
         let cannotSearch = Reading.problem(reading().problem ?? changed)
         if let action = defaults.string(forKey: Self.actionKey) {
-            switch await ask(action: action, cookie: cookie) {
+            switch await ask(action: action, cookie: cookie, since: started) {
             case .stale: break
             case .settled(let reading): return reading
             }
@@ -399,9 +412,11 @@ actor MuseSession: QuotaSource {
             // No id is known yet. A visitor muse.ai does not know gets its public page with status 200, in which
             // a search finds nothing and would end as "changed its data". So the sign-in is checked first, with
             // an id no build has: only a sign-in muse.ai accepts gets past the 401.
-            switch await ask(action: MuseUsage.unknownAction, cookie: cookie) {
+            switch await ask(action: MuseUsage.unknownAction, cookie: cookie, since: started) {
             case .settled(.signedOut):
                 return .signedOut
+            case .settled(.stopped):
+                return .stopped
             case .settled(.problem(.offline)):
                 return .problem(.offline)
             case .settled(.problem(.unavailable(let status))) where status == "challenge" || status == "429":
@@ -411,17 +426,20 @@ actor MuseSession: QuotaSource {
                 break
             }
         }
+        // Disconnect may have run while the request was on its way: the search would go on with a forgotten sign-in.
+        guard generation == started else { return .stopped }
         defaults.removeObject(forKey: Self.actionKey)
         let action: String
-        switch await discover(cookie: cookie) {
+        switch await discover(cookie: cookie, since: started) {
         case .signedOut: return .signedOut
+        case .stopped: return .stopped
         case .problem(let problem):
             // A search that failed holds the next one back, whatever made it fail.
             holdSearch(after: problem)
             return .problem(problem)
         case .action(let found): action = found
         }
-        switch await ask(action: action, cookie: cookie) {
+        switch await ask(action: action, cookie: cookie, since: started) {
         case .stale, .settled(.problem(.unavailable(status: "403"))):
             // The action that was just found is refused as well: the site changed more than its id.
             holdSearch(after: changed)
@@ -435,7 +453,7 @@ actor MuseSession: QuotaSource {
             case .problem(let problem):
                 // The id was found and its answer was not: without a kept id the next read would search again.
                 holdSearch(after: problem)
-            case .signedOut:
+            case .signedOut, .stopped:
                 break
             }
             return reading
@@ -466,7 +484,10 @@ actor MuseSession: QuotaSource {
     }
 
     /// Sends the subscription request with one action id and sorts its reply.
-    private func ask(action: String, cookie: String) async -> Asked {
+    ///
+    /// - Parameter started: The count of Disconnects when the read began; a Disconnect since then sends nothing.
+    private func ask(action: String, cookie: String, since started: Int) async -> Asked {
+        guard generation == started else { return .settled(.stopped) }
         let reply: HTTPReply
         do { reply = try await transport.send(MuseUsage.subscriptionRequest(action: action, cookie: cookie),
                                               timeout: Self.requestLimit) }
@@ -492,6 +513,8 @@ actor MuseSession: QuotaSource {
         case action(String)
         case signedOut
         case problem(QuotaProblem)
+        /// Muse was disconnected during the search, which then fetched nothing more.
+        case stopped
     }
 
     /// Finds the action id of muse.ai's current deploy in the site's script files.
@@ -504,8 +527,9 @@ actor MuseSession: QuotaSource {
     ///
     /// A search that read every file and found no action ends as `muse_action`. A search that the network kept
     /// a file from ends as that network problem: it says nothing about muse.ai's build. Either way
-    /// ``read(cookie:mayDiscover:)`` holds the next search back for a while.
-    private func discover(cookie: String) async -> Discovery {
+    /// ``read(cookie:mayDiscover:since:)`` holds the next search back for a while. A Disconnect during the search
+    /// stops it before its next batch of script files.
+    private func discover(cookie: String, since started: Int) async -> Discovery {
         let failed = Discovery.problem(.formatChanged(rule: ProviderRule.museAction.rawValue))
         let deadline = clock().addingTimeInterval(Self.discoveryLimit)
         let page: HTTPReply
@@ -523,6 +547,7 @@ actor MuseSession: QuotaSource {
         var waitAsked: Date?
         for start in stride(from: 0, to: paths.count, by: MuseUsage.batchSize) {
             guard clock() < deadline else { return .problem(.offline) }
+            guard generation == started else { return .stopped }
             let batch = await chunks(Array(paths[start..<min(start + MuseUsage.batchSize, paths.count)]))
             keptBack = keptBack ?? batch.keptBack
             waitAsked = [waitAsked, batch.retryAfter].compactMap { $0 }.max()
@@ -535,6 +560,7 @@ actor MuseSession: QuotaSource {
             let settings = Array(loader.prefix(MuseUsage.settingsChunkLimit))
             for begin in stride(from: 0, to: settings.count, by: MuseUsage.batchSize) {
                 guard clock() < deadline else { return .problem(.offline) }
+                guard generation == started else { return .stopped }
                 let found = await chunks(Array(settings[begin..<min(begin + MuseUsage.batchSize, settings.count)]))
                 keptBack = keptBack ?? found.keptBack
                 waitAsked = [waitAsked, found.retryAfter].compactMap { $0 }.max()
@@ -622,6 +648,8 @@ actor MuseSession: QuotaSource {
     ///   stays connected and Disconnect Muse is still offered.
     private func forget() throws {
         try secrets.delete(Self.secretName)
+        // A read that is on its way stops at its next request.
+        generation += 1
         // The mark goes before the reading: a stop in between leaves Muse disconnected, not connected without a card.
         defaults.removeObject(forKey: Self.connectedKey)
         defaults.removeObject(forKey: Self.readingKey)

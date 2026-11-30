@@ -738,6 +738,35 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertNil(defaults.data(forKey: MuseSession.readingKey))
     }
 
+    // Value: protects=once Muse is disconnected, the read that is on its way sends nothing more: after muse.ai
+    //   calls the stored id stale it neither loads the page with the forgotten sign-in nor fetches script files
+    //   nor asks again; fails_when=the forgotten sign-in still goes to muse.ai; why_new=issue #22, found by the
+    //   review of #15; seam=none; no_claim=real timing (the disconnect runs inside the scripted request)
+    func testADisconnectDuringAReadStopsItAtItsNextRequest() async {
+        // Arrange: muse.ai deployed, so the stored id is refused, and Muse is disconnected while that request is
+        // on its way.
+        let site = FakeMuse()
+        let hooked = HookedSiteTransport(site.transport)
+        let clock = ManualClock()
+        let muse = MuseSession(defaults: isolatedDefaults(), secrets: CountingSecretStore(),
+                               cookies: ScriptedSiteCookieStore([session()]), transport: hooked, clock: { clock.now })
+        _ = await muse.connect(now: clock.now)
+        site.deploy(secondAction)
+        let before = (posts: site.postedActions.count, pages: site.pageRequests, files: site.cookiesSentWithChunks.count)
+        hooked.beforeAnswering { [muse] request in
+            if request.httpMethod == "POST" { _ = await muse.remove("muse") }
+        }
+
+        // Act
+        let outcome = await muse.refresh(.refresh, now: clock.now)
+
+        // Assert
+        XCTAssertEqual(site.postedActions.count - before.posts, 1)
+        XCTAssertEqual(site.pageRequests - before.pages, 0)
+        XCTAssertEqual(site.cookiesSentWithChunks.count - before.files, 0)
+        XCTAssertEqual(outcome.snapshot, ProviderSnapshot())
+    }
+
     // MARK: The press rule
 
     // Value: protects=while Muse is not connected, launching, opening, Refresh and the schedule touch neither
