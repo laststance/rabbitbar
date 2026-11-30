@@ -485,7 +485,8 @@ enum ProviderOffer: Equatable {
         case .offline:
             return "Couldn’t reach \(provider). Showing the last reading. Check the connection, then press Refresh."
         case .keychainLocked:
-            return "The Keychain didn’t release this sign-in. Showing the last reading. Press Refresh, or press \(button) to read it from Chrome again."
+            // Refresh helps only once the login keychain is unlocked, so the sentence says that step first.
+            return "The Keychain didn’t release this sign-in. Showing the last reading. Unlock the login keychain and press Refresh, or press \(button) to read it from Chrome again."
         case .unexpected:
             return "Unexpected error. The log has the details. Press Refresh to try again."
         }

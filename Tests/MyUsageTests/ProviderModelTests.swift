@@ -566,8 +566,10 @@ private final class DiagnosticSink {
         XCTAssertEqual(Set(log.entries.map(\.requestID)).count, 1)
     }
 
-    // Value: protects=a card that could not be refreshed says what to do next; fails_when=a problem shows no
-    //   next step, as the access-denied caption first did; why_new=found by the DX review; seam=none; no_claim=popover layout
+    // Value: protects=a card that could not be refreshed says what to do next, and a Keychain that kept the sign-in
+    //   back says to unlock the login keychain before Refresh; fails_when=a problem shows no next step, as the
+    //   access-denied caption first did, or the Keychain row sends the owner to a Refresh that cannot help yet;
+    //   why_new=found by the DX review; the unlock step by issue #16; seam=none; no_claim=popover layout
     func testACardThatCouldNotBeRefreshedSaysWhatToDoNext() {
         // Arrange
         let problems: [QuotaProblem] = [.signInEnded, .accessDenied, .formatChanged(rule: "muse_action"),
@@ -584,7 +586,7 @@ private final class DiagnosticSink {
             "Muse changed its data. MyUsage needs an update. Rule: muse_action",
             "Muse couldn’t be read right now. Showing the last reading. Press Refresh to try again later.",
             "Couldn’t reach Muse. Showing the last reading. Check the connection, then press Refresh.",
-            "The Keychain didn’t release this sign-in. Showing the last reading. Press Refresh, or press Connect Muse to read it from Chrome again.",
+            "The Keychain didn’t release this sign-in. Showing the last reading. Unlock the login keychain and press Refresh, or press Connect Muse to read it from Chrome again.",
             "Unexpected error. The log has the details. Press Refresh to try again."
         ])
     }
