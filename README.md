@@ -62,7 +62,8 @@ These are the requests the Console's own Billing page sends. Anthropic does not 
 
 ### For Muse
 
-- When you press **Connect Muse** it takes the cookies Chrome holds for `muse.ai` from each Chrome profile in turn, and keeps the first sign-in that muse.ai accepts in an item with the account `muse`, labelled "MyUsage Muse session". This press is the only moment MyUsage looks in Chrome for Muse. If two profiles are signed in to different Muse accounts, the first one that answers is shown.
+- When you press **Connect Muse** it takes the cookies Chrome holds for `muse.ai` from every Chrome profile and asks muse.ai with each. Every account muse.ai accepts gets a card, up to eight. Two profiles signed in to one account give one card, because muse.ai answers both alike; two accounts that happen to answer exactly alike would share one card too. Each account keeps its sign-in in its own item, labelled "MyUsage Muse session": the account `muse` for the first, as before, and `muse:2` to `muse:8` for the others. This press is the only moment MyUsage looks in Chrome for Muse.
+- A press renews an account whose stored cookies a profile holds, or whose stored sign-in muse.ai still answers alike. A new sign-in otherwise takes the place of an account whose sign-in ended, so signing in again adds no second card, and then a free place. An account that no profile holds any more stays as it is.
 - The sign-in of the Muse app for macOS is not used and not read. MyUsage reads the numbers of the account that is signed in at `muse.ai` in Chrome.
 - Preferences hold the last numbers and no cookie.
 - muse.ai has no usage API, so MyUsage sends the request that the site's own Settings dialog sends: one `POST https://muse.ai/` with the sign-in and the id of that request. muse.ai answers only requests that look like its own page's, so this request carries a desktop Chrome `User-Agent` and not MyUsage's name.
@@ -100,7 +101,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 
 ### The Muse section
 
-- The card is titled with your plan, for example "Free plan".
+- There is one card per account, titled with its plan, for example "Free plan". Two cards of one plan carry their place as well, for example "Free plan · 2".
 - **Weekly** shows the share of the weekly allowance that is used and the time until it resets, for example "9% used · 3d 2h". The bar turns orange from 70 % and red from 90 %.
 - **Tokens left** appears for plans for which muse.ai names that number.
 - **Additional tokens**, or muse.ai's own name for them, appears when you bought tokens on top of the plan: what is left, for example "1.5B tokens left", and a bar for the share that is used. muse.ai keeps them apart from the weekly allowance, so the row has no countdown. When muse.ai words no amount, the row shows the balance in dollars. MyUsage reads these numbers as CodexBar does; no answer of an account with such tokens has been compared yet, and without them the card has no such row.
@@ -109,7 +110,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 
 - A card that could not be refreshed stays, dimmed, with **Not refreshed** beside its title and, under the title, one sentence that says what to do and the date of its last reading, so that VoiceOver reads them before the amounts. One account's failure does not change another account's card.
 - The **…** menu sets the look first. **Theme** is **Liquid Glass** (each section on a translucent card, the default) or **Classic** (the flat look and background up to 1.4). **Appearance** is the same as macOS, Light or Dark. **Frosted Background** blurs what lies behind the popover, and **Background Opacity** sets how much of it shows, from 100 % to 40 %; both belong to Liquid Glass, which also keeps the Console's line on adding another account in the tooltip of **Add Account**. Each meter has a gauge as wide as its card, blue for the Console and violet for Muse. Muse's weekly gauge turns orange from 70 % used and red from 90 %, and a credit's countdown turns orange in its last 72 hours.
-- The **…** menu also has **Launch at Login**, one **Remove …** item for each Console account, **Disconnect Muse**, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. While a press of **Add Account** or **Connect Muse** runs, its section's items are off, because the press could store the account again. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
+- The **…** menu also has **Launch at Login**, one **Remove …** item for each Console account, one **Disconnect Muse (…)** item for each Muse account and **Disconnect All Muse Accounts** while there are several, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. While a press of **Add Account** or **Connect Muse** runs, its section's items are off, because the press could store the account again. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
 
 ## States and log codes
 
@@ -123,8 +124,8 @@ The full path matters in zsh, where `log` alone is a command of the shell itself
 
 A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.3.0`.
 
-- `provider` is `coderabbit`, `claude_console` or `muse`. A Console line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
-- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove` and `waiting`. `sign_in` is a press of one of the three buttons. `remove` is a **Remove …** or **Disconnect Muse** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`.
+- `provider` is `coderabbit`, `claude_console` or `muse`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
+- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove` and `waiting`. `sign_in` is a press of one of the three buttons. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`.
 - `outcome` is one of the log codes below. The Console and Muse write `ready`, `no_sign_in`, `sign_in_expired`, `permission_needed`, `chrome_data_blocked`, `format_changed`, `unavailable`, `offline` and `unexpected`.
 
 The table describes CodeRabbit's section. For the Console and Muse the same code means the same thing, the card or its section says what to do, and their rule names and statuses have [their own tables](#rules-and-statuses-of-the-console-and-muse).
@@ -274,7 +275,7 @@ A press never removes an account. To drop one, choose **Remove …** in the **�
 
 ### Another Muse account
 
-Choose **Disconnect Muse** in the **…** menu, sign in to the other account at `muse.ai` in Chrome, then press **Connect Muse**.
+Sign in to the other account at `muse.ai` in another Chrome profile, then press **Connect Muse**: it reads every profile and adds the account beside the first. To drop one, choose its **Disconnect Muse (…)** in the **…** menu.
 
 ## Develop and verify
 

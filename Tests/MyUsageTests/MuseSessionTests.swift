@@ -23,6 +23,7 @@ private final class FakeMuse: @unchecked Sendable {
     private var pageIsOversized = false
     private var settingsPadding = (files: 0, bytesEach: 0)
     private var renewal: String?
+    private var shares: [String: Int] = [:]
 
     /// The used share and the reset time the subscription answers with.
     var percentUsed = 9
@@ -37,6 +38,13 @@ private final class FakeMuse: @unchecked Sendable {
     /// muse.ai renews the sign-in in its next answer with a subscription: the reply sets `hatch_sess` to this value,
     /// and from then on only the new value is signed in.
     func renewTheSignIn(to value: String) { lock.withLock { renewal = value } }
+    /// Another account is signed in with this cookie, and muse.ai answers it with this used share.
+    func signIn(_ cookie: String, percentUsed: Int) {
+        lock.withLock {
+            signedIn.insert(cookie)
+            shares[cookie] = percentUsed
+        }
+    }
     /// muse.ai deploys: the action id changes.
     func deploy(_ newAction: String) { lock.withLock { action = newAction } }
     func signOut(_ cookie: String) { lock.withLock { _ = signedIn.remove(cookie) } }
@@ -94,7 +102,8 @@ private final class FakeMuse: @unchecked Sendable {
             if let reply { return reply }
             guard known else { return HTTPReply(status: 401, body: Data(#"{"error":"Authentication required"}"#.utf8)) }
             guard sent == valid, !stale else { return HTTPReply(status: 404, body: Data("Server action not found.".utf8)) }
-            let body = "0:{\"b\":\"fake-build\"}\n1:{\"success\":true,\"subscription\":{\"tier\":{\"name\":\"Muse Free\"},\"usage\":{\"percentUsed\":\(percentUsed),\"resetsAt\":\(resetsAt)},\"usageRowValueLabel\":\"\(percentUsed)% used\"}}\n"
+            let percent = lock.withLock { shares[cookie ?? ""] } ?? percentUsed
+            let body = "0:{\"b\":\"fake-build\"}\n1:{\"success\":true,\"subscription\":{\"tier\":{\"name\":\"Muse Free\"},\"usage\":{\"percentUsed\":\(percent),\"resetsAt\":\(resetsAt)},\"usageRowValueLabel\":\"\(percent)% used\"}}\n"
             let renewed = lock.withLock { () -> String? in
                 guard let value = renewal else { return nil }
                 renewal = nil
@@ -189,6 +198,15 @@ final class MuseSessionTests: XCTestCase {
         return fakes
     }
 
+    /// Connects two Muse accounts through one press: the first profile's at 9 %, a second profile's at 40 %.
+    private func twoAccounts() async -> Fakes {
+        let site = FakeMuse()
+        site.signIn("hatch_sess=fake-muse-second", percentUsed: 40)
+        let fakes = make(sessions: [session(), session("fake-muse-second")], site: site)
+        _ = await fakes.muse.connect(now: fakes.clock.now)
+        return fakes
+    }
+
     // MARK: Connect Muse
 
     // Value: protects=a signed-out Chrome profile does not hide the profile that is signed in; the card shows
@@ -210,7 +228,7 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertTrue(outcome.snapshot.connected)
         XCTAssertEqual(fakes.secrets.accounts, ["muse"])
         XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), firstAction)
-        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .ready, detail: nil)])
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .ready, detail: nil)])
         // Only the profile muse.ai accepted had the site's scripts searched.
         XCTAssertEqual(fakes.site.pageRequests, 1)
     }
@@ -285,7 +303,7 @@ final class MuseSessionTests: XCTestCase {
         // Assert
         XCTAssertEqual(outcome.result, .unexpected(code: "keychain:delete:-25244"))
         XCTAssertEqual(outcome.snapshot.cards, before.cards)
-        XCTAssertEqual(outcome.snapshot.problems, ["muse": .signInEnded])
+        XCTAssertEqual(outcome.snapshot.problems, ["muse:1": .signInEnded])
         XCTAssertTrue(outcome.snapshot.connected)
     }
 
@@ -323,13 +341,167 @@ final class MuseSessionTests: XCTestCase {
         let fakes = await connected()
 
         // Act
-        let preferences = String(decoding: try XCTUnwrap(fakes.defaults.data(forKey: MuseSession.readingKey)), as: UTF8.self)
+        let accounts = try XCTUnwrap(fakes.defaults.array(forKey: MuseSession.accountsKey) as? [Data])
+        let preferences = String(decoding: accounts.reduce(Data(), +), as: UTF8.self)
         let keychain = String(decoding: fakes.secrets.allBytes, as: UTF8.self)
 
         // Assert
         XCTAssertTrue(preferences.contains("Weekly"))
         XCTAssertFalse(preferences.contains("fake-muse"))
         XCTAssertTrue(keychain.contains("fake-muse"))
+    }
+
+    // MARK: Several accounts
+
+    // Value: protects=one press shows a card for every Muse account that a Chrome profile is signed in to, each
+    //   with its own Keychain item; fails_when=only the first profile's account is shown, as before; why_new=issue
+    //   #16 ("Several Muse accounts"); seam=none; no_claim=real Chrome profiles and the real muse.ai (scripted)
+    func testOnePressShowsTheAccountOfEveryChromeProfileThatMuseAccepts() async {
+        // Arrange
+        let site = FakeMuse()
+        site.signIn("hatch_sess=fake-muse-second", percentUsed: 40)
+        let fakes = make(sessions: [session(), session("fake-muse-second")], site: site)
+
+        // Act
+        let outcome = await fakes.muse.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .connected)
+        XCTAssertEqual(outcome.snapshot.cards.map(\.id), ["muse:1", "muse:2"])
+        XCTAssertEqual(outcome.snapshot.cards.map(\.title), ["Free plan · 1", "Free plan · 2"])
+        XCTAssertEqual(outcome.snapshot.cards.map { $0.lines.first }, [
+            .meter(label: "Weekly", usedPercent: 9, value: "9% used", ends: Date(timeIntervalSince1970: 1_796_266_400),
+                   kind: .allowance),
+            .meter(label: "Weekly", usedPercent: 40, value: "40% used", ends: Date(timeIntervalSince1970: 1_796_266_400),
+                   kind: .allowance)])
+        XCTAssertEqual(fakes.secrets.accounts, ["muse", "muse:2"])
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .ready, detail: nil),
+                                        ProviderEvent(account: 2, code: .ready, detail: nil)])
+    }
+
+    // Value: protects=two Chrome profiles signed in to one Muse account give one card; fails_when=the same
+    //   account is shown twice; why_new=issue #16 ("Several Muse accounts"); seam=none; no_claim=that muse.ai
+    //   answers two accounts differently (scripted)
+    func testTwoProfilesSignedInToOneMuseAccountGiveOneCard() async {
+        // Arrange: the second profile's sign-in is another session of the same account, answered alike.
+        let site = FakeMuse()
+        site.signIn("hatch_sess=fake-muse-other-profile", percentUsed: 9)
+        let fakes = make(sessions: [session(), session("fake-muse-other-profile")], site: site)
+
+        // Act
+        let outcome = await fakes.muse.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.cards.map(\.id), ["muse:1"])
+        XCTAssertEqual(outcome.snapshot.cards.map(\.title), ["Free plan"])
+        XCTAssertEqual(fakes.secrets.accounts, ["muse"])
+    }
+
+    // Value: protects=a Muse account stored by a version with one account is shown, read and renewed after the
+    //   update, from its old reading and its old Keychain item; fails_when=the owner has to press Connect Muse
+    //   again, or a press adds the same account a second time; why_new=issue #16 ("Several Muse accounts");
+    //   seam=none; no_claim=preferences written by the real earlier build (encoded in the same shape)
+    func testAMuseAccountStoredBeforeTheUpdateIsShownReadAndRenewedAfterIt() async throws {
+        // Arrange: what a version with one Muse account left behind.
+        struct EarlierReading: Codable {
+            var card: QuotaCard?
+            var problem: QuotaProblem?
+        }
+        let clock = ManualClock()
+        let earlierCard = MuseUsage.card(MuseUsage.Subscription(percentUsed: 5, resetsAt: nil, plan: "Free", tokensLeft: nil),
+                                         now: clock.now)
+        let defaults = isolatedDefaults()
+        defaults.set(true, forKey: MuseSession.connectedKey)
+        defaults.set(try JSONEncoder().encode(EarlierReading(card: earlierCard, problem: nil)), forKey: MuseSession.readingKey)
+        defaults.set(firstAction, forKey: MuseSession.actionKey)
+        let secrets = CountingSecretStore()
+        try secrets.save(try JSONEncoder().encode(session()), account: "muse", label: "MyUsage Muse session")
+        let muse = MuseSession(defaults: defaults, secrets: secrets, cookies: ScriptedSiteCookieStore([session()]),
+                               transport: FakeMuse().transport, clock: { clock.now })
+
+        // Act
+        let shown = await muse.snapshot()
+        let refreshed = await muse.refresh(.scheduled, now: clock.now)
+        let pressed = await muse.connect(now: clock.now)
+
+        // Assert
+        XCTAssertEqual(shown.cards.map(\.id), ["muse:1"])
+        XCTAssertEqual(shown.cards.first?.lines, earlierCard.lines)
+        XCTAssertEqual(refreshed.snapshot.cards.first?.lines.first,
+                       .meter(label: "Weekly", usedPercent: 9, value: "9% used",
+                              ends: Date(timeIntervalSince1970: 1_796_266_400), kind: .allowance))
+        XCTAssertEqual(pressed.snapshot.cards.map(\.id), ["muse:1"])
+        XCTAssertEqual(secrets.accounts, ["muse"])
+    }
+
+    // Value: protects=a press after an account's sign-in ended renews that account in its place and adds no second
+    //   card, as the single account was renewed before; fails_when=the ended card stays beside a new one of the
+    //   same account; why_new=issue #16 ("Several Muse accounts"); seam=none; no_claim=the real muse.ai (scripted)
+    func testAPressAfterTheSignInEndedRenewsTheAccountInsteadOfAddingOne() async throws {
+        // Arrange: the stored sign-in ended, and the owner signed in again in Chrome.
+        let fakes = await connected()
+        fakes.site.signOut("hatch_sess=fake-muse")
+        fakes.site.signIn("hatch_sess=fake-muse-again", percentUsed: 9)
+        fakes.cookies.hold([session("fake-muse-again")])
+
+        // Act
+        let outcome = await fakes.muse.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .connected)
+        XCTAssertEqual(outcome.snapshot.cards.map(\.id), ["muse:1"])
+        XCTAssertEqual(outcome.snapshot.problems, [:])
+        let stored = try XCTUnwrap(fakes.secrets.load("muse"))
+        XCTAssertEqual(try JSONDecoder().decode(SiteCookieSession.self, from: stored).header(now: fakes.clock.now),
+                       "hatch_sess=fake-muse-again")
+    }
+
+    // Value: protects=disconnecting one Muse account deletes its sign-in and card and keeps the other account;
+    //   fails_when=Disconnect forgets every account, or leaves the item behind; why_new=issue #16 ("Several Muse
+    //   accounts"); seam=none; no_claim=the real Keychain (memory store)
+    func testDisconnectingOneMuseAccountKeepsTheOther() async {
+        // Arrange
+        let fakes = await twoAccounts()
+
+        // Act
+        let removal = await fakes.muse.remove("muse:2")
+
+        // Assert
+        XCTAssertEqual(removal.snapshot.cards.map(\.id), ["muse:1"])
+        XCTAssertEqual(removal.snapshot.cards.map(\.title), ["Free plan"])
+        XCTAssertEqual(fakes.secrets.accounts, ["muse"])
+    }
+
+    // Value: protects=Disconnect All Muse Accounts deletes every Muse sign-in and card; fails_when=an account or
+    //   an item stays behind; why_new=issue #16 ("Several Muse accounts"); seam=none; no_claim=the real Keychain
+    func testDisconnectingAllMuseAccountsForgetsEveryOne() async {
+        // Arrange
+        let fakes = await twoAccounts()
+
+        // Act
+        let removal = await fakes.muse.remove("muse")
+
+        // Assert
+        XCTAssertEqual(removal.snapshot, ProviderSnapshot())
+        XCTAssertEqual(fakes.secrets.accounts, [])
+    }
+
+    // Value: protects=the … menu offers one Disconnect per Muse account, each naming its card, and one for all;
+    //   fails_when=the items read alike or the owner cannot forget one account; why_new=issue #16 ("Several Muse
+    //   accounts"); seam=none; no_claim=the drawn menu
+    @MainActor func testTheMenuOffersADisconnectForEachMuseAccountAndOneForAll() async {
+        // Arrange
+        let fakes = await twoAccounts()
+        let model = ProviderModel(source: fakes.muse, text: MuseUsage.text, openInChrome: { _ in .opened },
+                                  openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in })
+
+        // Act
+        await model.restore().value
+
+        // Assert
+        XCTAssertEqual(model.removals.map(\.title), ["Disconnect Muse (Free plan · 1)", "Disconnect Muse (Free plan · 2)",
+                                                      "Disconnect All Muse Accounts"])
+        XCTAssertTrue(model.offersButton)
     }
 
     // MARK: Finding the action again
@@ -345,7 +517,7 @@ final class MuseSessionTests: XCTestCase {
         let outcome = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .ready, detail: nil)])
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .ready, detail: nil)])
         XCTAssertEqual(fakes.site.pageRequests, pagesAfterConnect)
         XCTAssertEqual(fakes.site.postedActions.last, firstAction)
     }
@@ -387,9 +559,9 @@ final class MuseSessionTests: XCTestCase {
         let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(outcome.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+        XCTAssertEqual(outcome.snapshot.problems, ["muse:1": .formatChanged(rule: "muse_action")])
         XCTAssertEqual(outcome.snapshot.cards.count, 1)
-        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .formatChanged, detail: "rule=muse_action")])
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .formatChanged, detail: "rule=muse_action")])
         XCTAssertEqual(fakes.site.pageRequests - pagesBefore, 1)
         XCTAssertNil(fakes.defaults.string(forKey: MuseSession.actionKey))
     }
@@ -436,9 +608,9 @@ final class MuseSessionTests: XCTestCase {
         let scheduled = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(afterTheSearch.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+        XCTAssertEqual(afterTheSearch.snapshot.problems, ["muse:1": .formatChanged(rule: "muse_action")])
         XCTAssertEqual(afterTheSearch.snapshot.cards.count, 1)
-        XCTAssertEqual(scheduled.events, [ProviderEvent(account: nil, code: .formatChanged, detail: "rule=muse_action")])
+        XCTAssertEqual(scheduled.events, [ProviderEvent(account: 1, code: .formatChanged, detail: "rule=muse_action")])
         XCTAssertEqual(fakes.site.pageRequests - pagesAfterTheSearch, 0)
     }
 
@@ -503,9 +675,9 @@ final class MuseSessionTests: XCTestCase {
         let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(outcome.snapshot.problems, ["muse": .signInEnded])
+        XCTAssertEqual(outcome.snapshot.problems, ["muse:1": .signInEnded])
         XCTAssertEqual(outcome.snapshot.cards.count, 1)
-        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .signInExpired, detail: nil)])
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .signInExpired, detail: nil)])
         XCTAssertEqual(fakes.site.pageRequests, pagesBefore)
     }
 
@@ -526,7 +698,7 @@ final class MuseSessionTests: XCTestCase {
             let pagesBefore = fakes.site.pageRequests
             fakes.site.answerPosts(with: reply)
             let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
-            problems.append(outcome.snapshot.problems["muse"])
+            problems.append(outcome.snapshot.problems["muse:1"])
             searches.append(fakes.site.pageRequests - pagesBefore)
             keptActions.append(fakes.defaults.string(forKey: MuseSession.actionKey))
         }
@@ -555,7 +727,7 @@ final class MuseSessionTests: XCTestCase {
         let afterRefresh = fakes.site.postedActions.count - postsBefore
 
         // Assert
-        XCTAssertEqual(scheduled.events, [ProviderEvent(account: nil, code: .unavailable, detail: "status=429")])
+        XCTAssertEqual(scheduled.events, [ProviderEvent(account: 1, code: .unavailable, detail: "status=429")])
         XCTAssertEqual([afterSchedule, afterRefresh], [0, 1])
     }
 
@@ -577,8 +749,8 @@ final class MuseSessionTests: XCTestCase {
         let afterSilence = await silentTransportMuse.refresh(.scheduled, now: silent.clock.now)
 
         // Assert
-        XCTAssertEqual(afterLoss.snapshot.problems, ["muse": .signInEnded])
-        XCTAssertEqual(afterSilence.snapshot.problems, ["muse": .offline])
+        XCTAssertEqual(afterLoss.snapshot.problems, ["muse:1": .signInEnded])
+        XCTAssertEqual(afterSilence.snapshot.problems, ["muse:1": .offline])
         XCTAssertEqual(afterLoss.snapshot.cards.count + afterSilence.snapshot.cards.count, 2)
     }
 
@@ -597,9 +769,9 @@ final class MuseSessionTests: XCTestCase {
         let outcome = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(outcome.snapshot.problems, ["muse": .keychainLocked])
+        XCTAssertEqual(outcome.snapshot.problems, ["muse:1": .keychainLocked])
         XCTAssertEqual(outcome.snapshot.cards.count, 1)
-        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .unexpected, detail: "error=keychain:locked")])
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .unexpected, detail: "error=keychain:locked")])
         XCTAssertEqual(fakes.site.postedActions.count - postsBefore, 0)
     }
 
@@ -617,9 +789,9 @@ final class MuseSessionTests: XCTestCase {
         let outcome = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(outcome.snapshot.problems, ["muse": .unavailable(status: "403")])
+        XCTAssertEqual(outcome.snapshot.problems, ["muse:1": .unavailable(status: "403")])
         XCTAssertEqual(outcome.snapshot.cards.count, 1)
-        XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .unavailable, detail: "status=403")])
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .unavailable, detail: "status=403")])
         // A refused request is not a stale action: nothing is searched for.
         XCTAssertEqual(fakes.site.pageRequests - pagesBefore, 0)
         XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), firstAction)
@@ -665,8 +837,8 @@ final class MuseSessionTests: XCTestCase {
         _ = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(first.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
-        XCTAssertEqual(held.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+        XCTAssertEqual(first.snapshot.problems, ["muse:1": .formatChanged(rule: "muse_action")])
+        XCTAssertEqual(held.snapshot.problems, ["muse:1": .formatChanged(rule: "muse_action")])
         XCTAssertEqual(pagesWhileHeld - pagesAfterTheSearch, 0)
         XCTAssertEqual(fakes.site.pageRequests - pagesWhileHeld, 1)
     }
@@ -698,8 +870,8 @@ final class MuseSessionTests: XCTestCase {
         let afterwards = await dropped.muse.refresh(.scheduled, now: dropped.clock.now)
 
         // Assert
-        XCTAssertEqual(outcomes.map(\.snapshot.problems), [["muse": .offline], ["muse": .unavailable(status: "503")]])
-        XCTAssertEqual(tooEarly.snapshot.problems, ["muse": .offline])
+        XCTAssertEqual(outcomes.map(\.snapshot.problems), [["muse:1": .offline], ["muse:1": .unavailable(status: "503")]])
+        XCTAssertEqual(tooEarly.snapshot.problems, ["muse:1": .offline])
         XCTAssertEqual(requestsTooEarly - requestsAfterTheSearch, 0)
         XCTAssertEqual(afterwards.snapshot.problems, [:])
         XCTAssertEqual(dropped.defaults.string(forKey: MuseSession.actionKey), secondAction)
@@ -722,7 +894,7 @@ final class MuseSessionTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(press.result, .problem(.offline))
-        XCTAssertEqual(scheduled.snapshot.problems, ["muse": .offline])
+        XCTAssertEqual(scheduled.snapshot.problems, ["muse:1": .offline])
     }
 
     // Value: protects=a Keychain problem seen while a failed search is held back is not repeated once the Keychain
@@ -745,8 +917,8 @@ final class MuseSessionTests: XCTestCase {
         let released = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(locked.snapshot.problems, ["muse": .keychainLocked])
-        XCTAssertEqual(released.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+        XCTAssertEqual(locked.snapshot.problems, ["muse:1": .keychainLocked])
+        XCTAssertEqual(released.snapshot.problems, ["muse:1": .formatChanged(rule: "muse_action")])
     }
 
     // Value: protects=a 429 on a script file holds back the reads the owner did not ask for as long as muse.ai
@@ -771,8 +943,8 @@ final class MuseSessionTests: XCTestCase {
         let afterwards = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(limited.snapshot.problems, ["muse": .unavailable(status: "429")])
-        XCTAssertEqual(waiting.snapshot.problems, ["muse": .unavailable(status: "429")])
+        XCTAssertEqual(limited.snapshot.problems, ["muse:1": .unavailable(status: "429")])
+        XCTAssertEqual(waiting.snapshot.problems, ["muse:1": .unavailable(status: "429")])
         XCTAssertEqual(requestsWhileWaiting - requestsAfterTheSearch, 0)
         XCTAssertEqual(afterwards.snapshot.problems, [:])
         XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), secondAction)
@@ -799,8 +971,8 @@ final class MuseSessionTests: XCTestCase {
         let afterwards = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(limited.snapshot.problems, ["muse": .unavailable(status: "429")])
-        XCTAssertEqual(waiting.snapshot.problems, ["muse": .unavailable(status: "429")])
+        XCTAssertEqual(limited.snapshot.problems, ["muse:1": .unavailable(status: "429")])
+        XCTAssertEqual(waiting.snapshot.problems, ["muse:1": .unavailable(status: "429")])
         XCTAssertEqual(requestsWhileWaiting - requestsAfterTheSearch, 0)
         XCTAssertEqual(afterwards.snapshot.problems, [:])
         XCTAssertEqual(fakes.defaults.string(forKey: MuseSession.actionKey), secondAction)
@@ -821,7 +993,7 @@ final class MuseSessionTests: XCTestCase {
         let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(outcome.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+        XCTAssertEqual(outcome.snapshot.problems, ["muse:1": .formatChanged(rule: "muse_action")])
         XCTAssertEqual(fakes.site.cookiesSentWithChunks.count - filesBefore, 0)
     }
 
@@ -841,7 +1013,7 @@ final class MuseSessionTests: XCTestCase {
         let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(outcome.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+        XCTAssertEqual(outcome.snapshot.problems, ["muse:1": .formatChanged(rule: "muse_action")])
         XCTAssertNil(fakes.defaults.string(forKey: MuseSession.actionKey))
     }
 
@@ -934,9 +1106,9 @@ final class MuseSessionTests: XCTestCase {
         let removal = await fakes.muse.remove("muse")
 
         // Assert
-        XCTAssertEqual(removal.snapshot.cards.map(\.id), ["muse"])
+        XCTAssertEqual(removal.snapshot.cards.map(\.id), ["muse:1"])
         XCTAssertTrue(removal.snapshot.connected)
-        XCTAssertEqual(removal.kept, ProviderEvent(account: nil, code: .unexpected, detail: "error=keychain:delete:-25244"))
+        XCTAssertEqual(removal.kept, ProviderEvent(account: 1, code: .unexpected, detail: "error=keychain:delete:-25244"))
         XCTAssertEqual(fakes.secrets.accounts, ["muse"])
     }
 

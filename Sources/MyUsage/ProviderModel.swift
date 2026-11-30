@@ -150,6 +150,9 @@ struct ProviderText: Sendable {
     var dashboardURL: URL?
     /// The colour of the section's gauges and of the dot before its title.
     var accent: ProviderAccent = .blue
+    /// The menu item that forgets every account at once, offered beside the others while there are several; `nil`
+    /// for a provider without one.
+    var removeAllTitle: String?
 }
 
 /// The colour a further provider's section draws its gauges in: blue for the Claude Console, violet for Muse, as
@@ -275,19 +278,22 @@ enum ProviderOffer: Equatable {
         !connected || cards.isEmpty || text.addHint != nil || problems.values.contains(where: \.needsPress)
     }
 
-    /// The … menu's items that forget an account: one per card, and for a single-account provider that holds a
-    /// sign-in without a card, one that forgets that sign-in, so that nothing stays stored that the popover
-    /// cannot reach. A single-account provider forgets its one account whatever id it is given. While a press runs
-    /// the items are off: a removal chosen then would wait for the press and show nothing until it ended.
+    /// The … menu's items that forget an account: one per card, one that forgets them all while there are several
+    /// and the provider offers it, and for a provider that holds a sign-in without a card, one that forgets that
+    /// sign-in, so that nothing stays stored that the popover cannot reach. The items that are not a card's carry
+    /// the provider's id, which names no account. While a press runs the items are off: a removal chosen then would
+    /// wait for the press and show nothing until it ended.
     var removals: [ProviderRemoval] {
-        if connected, cards.isEmpty, text.addHint == nil {
+        if connected, cards.isEmpty {
             return [ProviderRemoval(id: id, title: text.removeTitle(text.name), enabled: !pressing)]
         }
         // A menu item has one line, so the line that tells two cards apart follows the title there.
-        return cards.map { card in
+        let each = cards.map { card in
             ProviderRemoval(id: card.id, title: text.removeTitle(card.subtitle.map { "\(card.title) · \($0)" } ?? card.title),
                             enabled: !pressing)
         }
+        guard cards.count > 1, let all = text.removeAllTitle else { return each }
+        return each + [ProviderRemoval(id: id, title: all, enabled: !pressing)]
     }
 
     // MARK: Reads
