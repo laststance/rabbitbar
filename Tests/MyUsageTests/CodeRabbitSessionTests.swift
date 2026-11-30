@@ -1565,7 +1565,7 @@ final class CodeRabbitSessionTests: XCTestCase {
 
     func testOnlyTheInstalledBundleGetsTheRealStores() {
         // Arrange
-        let identifiers: [String?] = [nil, "com.apple.dt.xctest.tool", "io.laststance.RabbitBar"]
+        let identifiers: [String?] = [nil, "com.apple.dt.xctest.tool", "io.laststance.MyUsage"]
 
         // Act
         let stores = identifiers.map { CodeRabbitSession.stores(forBundleIdentifier: $0) }

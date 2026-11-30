@@ -681,11 +681,11 @@ extension CodeRabbitSession {
 
     /// The bundle identifier of the installed app, the only process that reads Chrome and the Keychain.
     ///
-    /// It keeps the app's first name, RabbitBar, on purpose. macOS ties the Files & Folders switch, the Keychain
-    /// permissions and the login item to the identifier and the signature, and the preferences domain, the
-    /// Keychain service and the log subsystem are derived from it. Renaming it would make MyUsage a new app to
-    /// macOS and lose all of them.
-    static let installedBundleIdentifier = "io.laststance.RabbitBar"
+    /// Do not change it. macOS ties the Files & Folders switch, the Keychain permissions and the login item to the
+    /// identifier and the signature, and the preferences domain, the Keychain service and the log subsystem are
+    /// derived from it. Another identifier would make MyUsage a new app to macOS; ``CarryOver`` exists for the one
+    /// time that happened.
+    static let installedBundleIdentifier = "io.laststance.MyUsage"
 
     /// Decides which stores a process gets.
     ///
@@ -733,7 +733,7 @@ private struct EmptyChromeStore: ChromeSessionStore {
     func removeLeftoverCopies() {}
 }
 
-/// MyUsage's own Keychain item: a generic password in the login keychain, service `io.laststance.RabbitBar`,
+/// MyUsage's own Keychain item: a generic password in the login keychain, service `io.laststance.MyUsage`,
 /// account `cr-session`, holding the session id and its expiry.
 ///
 /// Only CodeRabbit uses it. The Claude Console and Muse keep their sign-ins through ``KeychainSecretStore``,

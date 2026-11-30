@@ -53,7 +53,7 @@ struct UsageReadDiagnostic {
     /// The account's position in its section, counted from 1, for a provider with several accounts.
     var account: Int?
 
-    private static let logger = Logger(subsystem: "io.laststance.RabbitBar", category: "UsageRead")
+    private static let logger = Logger(subsystem: "io.laststance.MyUsage", category: "UsageRead")
 
     /// The whole log line, for example
     /// `provider=coderabbit trigger=refresh outcome=format_changed rule=band_label duration_ms=412 request_id=… version=1.3.0`.
@@ -297,7 +297,7 @@ struct UsageReadDiagnostic {
     /// The schedule is an `NSBackgroundActivityScheduler`, so macOS may move a run by some minutes. A plain timer
     /// stops during sleep and can be slowed by App Nap.
     func activate() {
-        let background = NSBackgroundActivityScheduler(identifier: "io.laststance.RabbitBar.refresh")
+        let background = NSBackgroundActivityScheduler(identifier: "io.laststance.MyUsage.refresh")
         background.repeats = true
         background.interval = Self.refreshInterval
         background.tolerance = 5 * 60

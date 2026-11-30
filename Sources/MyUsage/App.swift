@@ -52,6 +52,7 @@ import SwiftUI
         let identifier = CodeRabbitSession.installedBundleIdentifier
         switch CodeRabbitSession.stores(forBundleIdentifier: Bundle.main.bundleIdentifier) {
         case .installed:
+            CarryOver.noteLaunch(in: .standard)
             // What the WebKit session of 1.1.1's App Window source left on disk.
             let legacy = [
                 home.appending(path: "Library/WebKit/\(identifier)"),
@@ -142,6 +143,8 @@ import SwiftUI
 
 @main enum MyUsageApp {
     @MainActor static func main() {
+        // The installer runs the app this way, without a menu bar item, when an earlier identifier's data moves in.
+        if let command = CarryOver.Command(arguments: CommandLine.arguments) { exit(command.run()) }
         let application = NSApplication.shared
         let delegate = AppDelegate()
         application.delegate = delegate

@@ -555,7 +555,7 @@ enum ProviderOffer: Equatable {
     /// Shows the stored cards, starts the schedule and the wake observer, and reads once. Called once at launch.
     func activate() {
         guard !models.isEmpty else { return }
-        let background = NSBackgroundActivityScheduler(identifier: "io.laststance.RabbitBar.providers")
+        let background = NSBackgroundActivityScheduler(identifier: "io.laststance.MyUsage.providers")
         background.repeats = true
         background.interval = Self.refreshInterval
         background.tolerance = 5 * 60

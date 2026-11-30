@@ -6,7 +6,7 @@ MyUsage is a personal Apple Silicon menu bar app. Click the gauge in the menu ba
 - **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
 - **Muse**: how much of your weekly allowance is used, and the time until it resets.
 
-It works with Google Chrome closed, and it follows macOS Appearance. Up to version 1.2.1 the app was named RabbitBar: see [Upgrading from RabbitBar](#upgrading-from-rabbitbar).
+It works with Google Chrome closed, and it follows macOS Appearance. Up to version 1.3 it had another bundle identifier: see [Upgrading from 1.3](#upgrading-from-13).
 
 ## Install and open
 
@@ -38,7 +38,7 @@ On macOS 27 one step comes first. macOS keeps other apps away from Chrome's data
 For each service MyUsage does the same three things: it takes a sign-in from Chrome's cookie store, keeps it in its own Keychain item, and sends read-only questions to that service alone.
 
 - To take a sign-in it copies Chrome's cookie database to a folder named `sweet-cookie-kit-chrome-cookies-…` in your temporary directory, decrypts in memory the cookies Chrome holds for that one service, keeps the ones named below, drops the others at once and deletes the copy. The values in that copy stay encrypted. A folder with that name that an interrupted read left behind, MyUsage's or another app's, is removed at the next launch or read, once it is a minute old.
-- Every Keychain item is a generic password in the login keychain with the service `io.laststance.RabbitBar`. Refreshes use these copies, so Chrome can be closed.
+- Every Keychain item is a generic password in the login keychain with the service `io.laststance.MyUsage`. Refreshes use these copies, so Chrome can be closed.
 - Each service has its own connection, which reaches that service's host and no other, follows no redirect and stores no cookie and no response.
 - It never writes a cookie, Chrome's key or a response body to a log, a file or an error message.
 - It sends no Apple event. macOS never asks for permission to control Chrome.
@@ -75,7 +75,7 @@ CodeRabbit ends a web session 72 hours after you signed in, and MyUsage cannot s
 
 When the session has ended, the section shows your last reading dimmed, with its date, and **Sign In to CodeRabbit ↗**. The button opens the sign-in page in Google Chrome. After you signed in, MyUsage finds the new session by itself: it looks every 3 seconds for two minutes, and after that whenever you open the popover and at each background refresh.
 
-To restart the 72 hours at a moment that suits you, sign out of CodeRabbit in Chrome and sign in again. MyUsage picks up the new sign-in the same way. A **Renew Sign-In…** menu item that does this for you is planned ([issue #5](https://github.com/ryota-murakami/rabbitbar/issues/5)).
+To restart the 72 hours at a moment that suits you, sign out of CodeRabbit in Chrome and sign in again. MyUsage picks up the new sign-in the same way. A **Renew Sign-In…** menu item that does this for you is planned ([issue #5](https://github.com/ryota-murakami/my-usage/issues/5)).
 
 The Console and Muse work differently: when one of their sign-ins has ended, the card says so, and MyUsage waits for you. Sign in in Chrome, then press **Add Account** or **Connect Muse**.
 
@@ -112,7 +112,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 Every read writes one line per account to the unified log. Read the last ten minutes with:
 
 ```sh
-/usr/bin/log show --last 10m --info --predicate 'subsystem == "io.laststance.RabbitBar"'
+/usr/bin/log show --last 10m --info --predicate 'subsystem == "io.laststance.MyUsage"'
 ```
 
 The full path matters in zsh, where `log` alone is a command of the shell itself.
@@ -136,11 +136,11 @@ The table describes CodeRabbit's section. For the Console and Muse the same code
 | `format_changed` | The last reading, dimmed, and the rule's name | A response broke a rule. The line adds `rule=<name>`, for example `band_label`, `current_record_date` or `day_total`. | Update MyUsage. Report the rule's name if no update exists. |
 | `unavailable` | The last reading and a warning | CodeRabbit refused or was busy. The line adds `status=<HTTP status or tRPC code>`. After a 429 the background reads pause for as long as CodeRabbit asks, at most 60 minutes. | Press **Refresh** later. |
 | `offline` | The last reading and a warning | The request did not reach CodeRabbit within 20 seconds, or the read took more than 30. | Check the connection, then press **Refresh**. |
-| `unexpected` | "MyUsage hit an unexpected error." | Chrome's cookie store or MyUsage's Keychain item could not be read or written. The line adds `error=<name>`: `chrome:load_failed` means Chrome's cookie store could not be read, `chrome:folder_unreadable` means Chrome's data folder could not be listed for a reason other than a refused read, for example a disk error, and `keychain:<operation>:<number>` names the Keychain operation (`read`, `add` or `delete`) on MyUsage's own item and the macOS status it returned. | Press **Refresh**, or **Use Chrome Sign-In** if the popover shows that button instead. If `chrome:load_failed` stays, update MyUsage. If `chrome:folder_unreadable` stays, check that `~/Library/Application Support/Google/Chrome` opens in Finder. If a `keychain:` error stays, delete the item `io.laststance.RabbitBar` with the account `cr-session` in Keychain Access and press **Refresh**. |
+| `unexpected` | "MyUsage hit an unexpected error." | Chrome's cookie store or MyUsage's Keychain item could not be read or written. The line adds `error=<name>`: `chrome:load_failed` means Chrome's cookie store could not be read, `chrome:folder_unreadable` means Chrome's data folder could not be listed for a reason other than a refused read, for example a disk error, and `keychain:<operation>:<number>` names the Keychain operation (`read`, `add` or `delete`) on MyUsage's own item and the macOS status it returned. | Press **Refresh**, or **Use Chrome Sign-In** if the popover shows that button instead. If `chrome:load_failed` stays, update MyUsage. If `chrome:folder_unreadable` stays, check that `~/Library/Application Support/Google/Chrome` opens in Finder. If a `keychain:` error stays, delete the item `io.laststance.MyUsage` with the account `cr-session` in Keychain Access and press **Refresh**. |
 | `superseded` | No change | The stored sign-in changed while this read was running, so the read wrote nothing. | Nothing. |
 | `cancelled` | No change | You pressed **Use Chrome Sign-In** while a background read was running; that read was dropped. | Nothing. |
 | `cache_write_failed` | Your numbers and a warning | The reading is on screen, but preferences could not be written. | Check free disk space, then press **Refresh**. |
-| `cache_marker_unavailable` | Your numbers and a warning | The reading is on screen, but MyUsage cannot write to its Application Support folder. | Make `~/Library/Application Support/io.laststance.RabbitBar` writable. |
+| `cache_marker_unavailable` | Your numbers and a warning | The reading is on screen, but MyUsage cannot write to its Application Support folder. | Make `~/Library/Application Support/io.laststance.MyUsage` writable. |
 
 ## Rules and statuses of the Console and Muse
 
@@ -180,15 +180,17 @@ With `unexpected` the line adds `error=<name>` as in the table above. `keychain:
 
 - `--open` starts the new build and shows its popover. Without it the script stays quiet.
 - Standard output is one line, the installed path. Notes, warnings and errors go to standard error, and each error ends with `fix:` and what to do next.
-- If MyUsage is running from the install folder, the script quits it before the swap and starts the new build afterwards. A `RabbitBar.app` in the install folder, the app's previous name, is replaced the same way and removed.
+- If MyUsage is running from the install folder, the script quits it before the swap and starts the new build afterwards.
 - `MYUSAGE_INSTALL_DIR` changes the folder that receives `MyUsage.app`.
-- The earlier names `RABBITBAR_INSTALL_DIR` and `RABBITBAR_SIGN_IDENTITY` still work. Each is read when its `MYUSAGE_` name is unset, the script then says what the new name is, and when both are set the `MYUSAGE_` name wins.
+- `--carry-over-from <identifier>` replaces a MyUsage that has this earlier bundle identifier and moves what it stored: see [Upgrading from 1.3](#upgrading-from-13).
 
 | Exit status | Code in the message | What happened |
 |---|---|---|
 | 0 | none, or the warning `ADHOC_SIGNING` | Installed. |
+| 0 | the warning `PREVIOUS_LEFT_BEHIND` | Installed, and everything was copied. Some data is still stored under the earlier identifier. |
 | 1 | `DESTINATION_OCCUPIED` | Something that is not MyUsage is at the install path. Nothing was replaced. |
-| 1 | `STILL_RUNNING` | MyUsage, or the RabbitBar it replaces, did not quit within 5 seconds. Nothing was replaced. |
+| 1 | `STILL_RUNNING` | MyUsage did not quit within 5 seconds. Nothing was replaced. |
+| 1 | `CARRY_OVER_FAILED` | The data of the earlier identifier was not moved. Nothing of it was changed and the earlier app is in place. |
 | 1 | `RELAUNCH_FAILED` | The new build is installed but did not start. |
 | 1 | none | The build or the signing failed; the message is the tool's own. |
 | 2 | `UNKNOWN_OPTION` | An argument the script does not know. Nothing was done. |
@@ -206,38 +208,38 @@ MYUSAGE_SIGN_IDENTITY="<an identity from that list>" ./Scripts/install.sh --open
 
 `MYUSAGE_SIGN_IDENTITY=-` signs ad hoc on purpose, as CI does.
 
-## Upgrading from RabbitBar
+## Upgrading from 1.3
 
-Run the install command. It quits RabbitBar, installs `MyUsage.app`, removes `RabbitBar.app` from the install folder and says so: "replaced RabbitBar.app, the app's previous name, with MyUsage.app". A `RabbitBar.app` that is not the previous RabbitBar is left alone, and the script says that too. If the install fails, RabbitBar is put back.
-
-Your CodeRabbit sign-in, your account and your saved reading are kept, because MyUsage is the same app to macOS: it kept its identifier. For the same reason macOS should ask for nothing again: not for "Chrome Safe Storage" and, on macOS 27, not for Chrome's data. This was not watched on a real upgrade. If the CodeRabbit section shows "permission needed" or the block of Chrome's data, do what [Install and open](#install-and-open) describes once.
-
-After the upgrade open the **…** menu and look at **Launch at Login**. If it was on and MyUsage did not start at your next login, turn it off and on once.
-
-### Names that did not change
-
-- The identifier is still `io.laststance.RabbitBar`. So are the things macOS names after it: the Keychain service, the `defaults` domain, the log's subsystem, the folder in `~/Library/Application Support`, and the entry under **Privacy & Security**. A new identifier would make MyUsage a new app to macOS, which would ask for both permissions again and would not find the stored sign-in.
-- The repository is still named `rabbitbar`. It moved from `laststance` to `ryota-murakami` on November 30, 2026, and the old address redirects.
-- The installer still reads `RABBITBAR_INSTALL_DIR` and `RABBITBAR_SIGN_IDENTITY`, and the snapshot test still reads `RABBITBAR_SNAPSHOT_DIR`.
-
-### Going back to RabbitBar 1.2.1
-
-Remove your Console accounts and disconnect Muse in the **…** menu first, so that their Keychain items go. Quit MyUsage, move `~/Applications/MyUsage.app` to the Trash, then install the last RabbitBar:
+Up to 1.3 MyUsage had another bundle identifier. macOS ties preferences, Keychain items and permissions to the identifier, so version 1.4 is a new app to macOS, and a plain install refuses to replace the earlier one. Run:
 
 ```sh
-git switch --detach 6cb9409
 ./Scripts/install.sh --open
 ```
 
-RabbitBar finds the CodeRabbit sign-in and the saved reading that MyUsage used.
+It stops with `DESTINATION_OCCUPIED` and prints the earlier identifier. Run it again with that identifier:
 
-### Upgrading from 1.1.1
+```sh
+./Scripts/install.sh --open --carry-over-from <the identifier it printed>
+```
 
-Run the install command. No manual step is needed.
+- The script quits the earlier app. The new build then copies your settings, your last reading and every stored sign-in, and reads all of it back. macOS asks once for each stored sign-in, because the items still belong to the earlier identifier: enter your login password and choose **Allow**.
+- Only when all of it reads back the same is the app replaced, and only then is the data under the earlier identifier removed. If you refuse a prompt, or anything fails, the earlier app and its data stay as they were, and you can run the same command again.
+- The new build may remove only what it copied. If the earlier app was used in between, nothing is removed and the earlier app goes back into place. What cannot be removed stays, and the script says so with `PREVIOUS_LEFT_BEHIND`.
+- The step itself cannot be cut off with Ctrl-C, so that it never stops in the middle. To stop it, refuse a prompt.
 
-- If 1.1.1 read from Chrome, your account and the previous-rate comparison are kept. If it only used the App Window, both go with the App Window reading, and MyUsage binds the account it sees at the first **Use Chrome Sign-In**. Either way the first popover after the upgrade shows **Use Chrome Sign-In** and no numbers.
-- On its first launch MyUsage removes what the old readers left behind: the browser choice, the chosen Chrome tab, the App Window reading, and the WebKit data and cookies of the App Window in `~/Library/WebKit`, `~/Library/HTTPStorages` and `~/Library/Caches`. If a file cannot be removed, MyUsage tries again at each launch until all of them are gone.
-- macOS still lists the app under **System Settings → Privacy & Security → Automation** for Google Chrome. MyUsage no longer uses that permission; you can switch it off there.
+Three things belong to macOS and cannot be moved. Allow them once more:
+
+- "Chrome Safe Storage", at the next press of **Use Chrome Sign-In**, **Add Account** or **Connect Muse**.
+- On macOS 27, Chrome's data under **Privacy & Security → Files & Folders**: see [Install and open](#install-and-open).
+- **Launch at Login** in the **…** menu, if you use it.
+
+Then check this Mac:
+
+```sh
+./Scripts/first-name.sh --mac --clean
+```
+
+It moves what earlier builds and their tests left in the Library and application folders to the Trash, counts what still carries the app's first name, and ends with `PASS` or `FAIL`. It reads the attributes and the access lists of Keychain items and never a secret. One entry only you can remove: the access list of Chrome's own item "Chrome Safe Storage" still names the earlier app, which you once allowed. Open that item in Keychain Access, choose **Access Control** and remove the entry.
 
 ## Use another account
 
@@ -246,7 +248,7 @@ Run the install command. No manual step is needed.
 MyUsage binds the first account it sees and never replaces it by itself. To bind another one, quit MyUsage from its **…** menu, then run:
 
 ```sh
-defaults delete io.laststance.RabbitBar confirmed-chrome-personal-owner
+defaults delete io.laststance.MyUsage confirmed-chrome-personal-owner
 ```
 
 At its next start MyUsage deletes its stored sign-in and its saved reading and begins again with **Use Chrome Sign-In**.
@@ -282,6 +284,12 @@ To see the popover in every state without a sign-in, draw them to PNG files:
 
 ```sh
 MYUSAGE_SNAPSHOT_DIR=/tmp/myusage-shots swift test --filter PopoverSnapshotTests
+```
+
+CI also fails when the app's first name comes back, in a tracked file, in a path or in the built app. The check reads that name from the history, so it needs a clone with all of it:
+
+```sh
+./Scripts/first-name.sh --self-test
 ```
 
 ## Credits

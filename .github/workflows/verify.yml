@@ -19,6 +19,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Scripts/first-name.sh reads the app's first name from the history.
+          fetch-depth: 0
       - name: Test the native app
         run: swift test
       - name: Verify the installable Apple Silicon bundle
@@ -35,3 +37,5 @@ jobs:
           lipo "$app/Contents/MacOS/MyUsage" -verify_arch arm64
       - name: Check the installer's contract (flags, stdout, error codes and exit statuses)
         run: ./.github/scripts/installer-contract.sh
+      - name: Check that the app's first name is nowhere
+        run: ./Scripts/first-name.sh --self-test --app "$RUNNER_TEMP/myusage-install/MyUsage.app"

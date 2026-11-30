@@ -1,22 +1,24 @@
 #!/bin/bash
 # Builds, signs and installs MyUsage.app. stdout carries only the installed path; everything else goes to stderr.
-# The app was called RabbitBar before 1.3: a RabbitBar.app in the install folder is replaced, and the RABBITBAR_*
-# variables are still read.
 set -euo pipefail
 
-usage_line="usage: ./Scripts/install.sh [--open] [--help]"
+usage_line="usage: ./Scripts/install.sh [--open] [--carry-over-from <identifier>] [--help]"
+app_identifier="io.laststance.MyUsage"
 
 print_help() {
     cat <<EOF
 $usage_line
 
 Builds MyUsage, signs it and installs MyUsage.app. A running MyUsage from the
-install folder is quit before the swap and started again afterwards. A
-RabbitBar.app in the install folder, the app's previous name, is replaced the
-same way and removed.
+install folder is quit before the swap and started again afterwards.
 
 Options:
   --open   Start the new build and show its popover when the install finishes.
+  --carry-over-from <identifier>
+           Replace a MyUsage that has this earlier bundle identifier. Its
+           sign-ins, settings and last reading are copied and read back before
+           anything is replaced, and removed under the earlier identifier
+           afterwards. macOS asks once for each stored sign-in.
   --help   Print this help and exit.
 
 Environment:
@@ -24,25 +26,34 @@ Environment:
                            "Developer ID Application:" identity, otherwise ad hoc.
                            Set it to "-" to sign ad hoc on purpose.
   MYUSAGE_INSTALL_DIR      Folder that receives MyUsage.app. Default: ~/Applications.
-  RABBITBAR_SIGN_IDENTITY, RABBITBAR_INSTALL_DIR
-                           The earlier names. Each is still read when its
-                           MYUSAGE_ name is unset; when both are set the
-                           MYUSAGE_ name wins.
 
 Output:
   Standard output is one line, the installed path. Everything else goes to
   standard error. Each error ends with "fix:" and what to do next.
 
 Exit status:
-  0  Installed. A warning may have been printed (ADHOC_SIGNING).
+  0  Installed. A warning may have been printed (ADHOC_SIGNING, or
+     PREVIOUS_LEFT_BEHIND: some data is still stored under the earlier
+     identifier).
   1  Failed. The message names one of these codes, or is the build's own error:
        DESTINATION_OCCUPIED  Something that is not MyUsage is at the install
                              path. Nothing was replaced.
-       STILL_RUNNING         MyUsage, or the RabbitBar it replaces, did not quit
-                             within 5 s. Nothing was replaced.
+       STILL_RUNNING         MyUsage did not quit within 5 s. Nothing was
+                             replaced.
+       CARRY_OVER_FAILED     The data of the earlier identifier was not moved.
+                             Nothing of it was changed and the earlier app is in
+                             place.
        RELAUNCH_FAILED       The new build is installed but did not start.
   2  UNKNOWN_OPTION: an argument this script does not know. Nothing was done.
 EOF
+}
+
+# Whether $1 can be an earlier identifier of MyUsage: another name beside the current one, under the same owner. It
+# names a folder and a preferences domain, where a difference in the letters' case is none.
+is_earlier_identifier() {
+    local owner="${app_identifier%.*}."
+    [[ "$1" == "$owner"* && "${1#"$owner"}" =~ ^[A-Za-z0-9-]+$ ]] \
+        && [[ "$(tr '[:upper:]' '[:lower:]' <<<"$1")" != "$(tr '[:upper:]' '[:lower:]' <<<"$app_identifier")" ]]
 }
 
 # Arguments are parsed before the lock re-exec so that a bad flag fails without touching anything.
@@ -52,57 +63,50 @@ if [[ "${1:-}" == "--locked-install" ]]; then
     locked=1
     shift
 fi
-for arg in "$@"; do
-    case "$arg" in
+previous=""
+while (( $# )); do
+    case "$1" in
         --open) open_after=1 ;;
+        --carry-over-from)
+            previous="${2:-}"
+            if ! is_earlier_identifier "$previous"; then
+                echo "install: --carry-over-from needs the bundle identifier of an earlier MyUsage; nothing was done (UNKNOWN_OPTION). fix: rerun with that identifier. $usage_line" >&2
+                exit 2
+            fi
+            shift ;;
         --help) print_help; exit 0 ;;
-        *) echo "install: unknown option '$arg'; nothing was done (UNKNOWN_OPTION). fix: rerun with an option from this line. $usage_line" >&2; exit 2 ;;
+        *) echo "install: unknown option '$1'; nothing was done (UNKNOWN_OPTION). fix: rerun with an option from this line. $usage_line" >&2; exit 2 ;;
     esac
+    shift
 done
 
 cd "$(dirname "$0")/.."
-# The MYUSAGE_ name wins; the RABBITBAR_ name is the fallback, so notes and rules written before 1.3 still
-# send an install where they say.
-dest_dir="${MYUSAGE_INSTALL_DIR:-${RABBITBAR_INSTALL_DIR:-$HOME/Applications}}"
+dest_dir="${MYUSAGE_INSTALL_DIR:-$HOME/Applications}"
 mkdir -p "$dest_dir"
-# A kernel lock covers the identity check, quit, replacement and rollback across simultaneous installs. The lock
-# file keeps its first name, so an install from a checkout older than 1.3 waits for this one and the reverse.
+# A kernel lock covers the identity check, quit, replacement and rollback across simultaneous installs.
 if (( ! locked )); then
-    open_flag=""
-    (( open_after )) && open_flag="--open"
-    # shellcheck disable=SC2086 # open_flag is either empty or one fixed word
-    exec /usr/bin/lockf -k "$dest_dir/.rabbitbar-install.lock" "$PWD/Scripts/install.sh" --locked-install $open_flag
+    again=(--locked-install)
+    (( open_after )) && again+=(--open)
+    [[ -n "$previous" ]] && again+=(--carry-over-from "$previous")
+    exec /usr/bin/lockf -k "$dest_dir/.myusage-install.lock" "$PWD/Scripts/install.sh" "${again[@]}"
 fi
 
-# One note per earlier variable that decided something, so the owner learns the new name.
-if [[ -z "${MYUSAGE_INSTALL_DIR:-}" && -n "${RABBITBAR_INSTALL_DIR:-}" ]]; then
-    echo "install: RABBITBAR_INSTALL_DIR still works; its new name is MYUSAGE_INSTALL_DIR" >&2
-fi
-if [[ -z "${MYUSAGE_SIGN_IDENTITY:-}" && -n "${RABBITBAR_SIGN_IDENTITY:-}" ]]; then
-    echo "install: RABBITBAR_SIGN_IDENTITY still works; its new name is MYUSAGE_SIGN_IDENTITY" >&2
-fi
-
-app_identifier="io.laststance.RabbitBar"
 dest="$dest_dir/MyUsage.app"
-legacy="$dest_dir/RabbitBar.app"
 # The path as the disk has it, symlinks resolved and in the stored letter case, is what a running executable
-# reports. Both sides of the comparison in pids_of go through realpath for that reason.
+# reports. Both sides of the comparison in pids_to_quit go through realpath for that reason.
 real_dest_dir="$(realpath "$dest_dir")"
 dest_exe="$real_dest_dir/MyUsage.app/Contents/MacOS/MyUsage"
-legacy_exe="$real_dest_dir/RabbitBar.app/Contents/MacOS/RabbitBar"
-# Set to 1 once the RabbitBar.app in the install folder is known to be the previous version of this app.
-legacy_ours=0
 
-# Prints the pids of processes named $1 whose executable is exactly $2.
-pids_of() {
-    local name="$1" wanted="$2" pid exe
-    for pid in $(pgrep -x "$name" || true); do
+# Prints the pids of the MyUsage in the install folder: processes of that name whose executable is exactly $dest_exe.
+pids_to_quit() {
+    local pid exe
+    for pid in $(pgrep -x MyUsage || true); do
         while IFS= read -r exe; do
             # lsof prefixes each name with "n"; other processes of that name (debug builds) do not match.
             [[ "$exe" == n* ]] || continue
             exe="${exe#n}"
             exe="$(realpath "$exe" 2>/dev/null || echo "$exe")"
-            if [[ "$exe" == "$wanted" ]]; then
+            if [[ "$exe" == "$dest_exe" ]]; then
                 echo "$pid"
                 break
             fi
@@ -110,20 +114,12 @@ pids_of() {
     done
 }
 
-# Prints the pids this install has to quit: MyUsage from the install folder, and the RabbitBar it replaces.
-pids_to_quit() {
-    pids_of MyUsage "$dest_exe"
-    if (( legacy_ours )); then
-        pids_of RabbitBar "$legacy_exe"
-    fi
-}
-
 # Polls every 0.2 s for up to 5 s until nothing is left to quit ("gone") or the new build runs ("running").
 wait_for() {
     local want="$1" tries=0
     while (( tries < 25 )); do
         [[ "$want" == gone && -z "$(pids_to_quit)" ]] && return 0
-        [[ "$want" == running && -n "$(pids_of MyUsage "$dest_exe")" ]] && return 0
+        [[ "$want" == running && -n "$(pids_to_quit)" ]] && return 0
         sleep 0.2
         tries=$((tries + 1))
     done
@@ -132,7 +128,7 @@ wait_for() {
 
 # Sets sign_identity and prints which kind of identity is used, never its name or hash.
 choose_identity() {
-    local requested="${MYUSAGE_SIGN_IDENTITY:-${RABBITBAR_SIGN_IDENTITY:-}}"
+    local requested="${MYUSAGE_SIGN_IDENTITY:-}"
     if [[ -n "$requested" ]]; then
         sign_identity="$requested"
         if [[ "$sign_identity" == "-" ]]; then
@@ -156,7 +152,7 @@ choose_identity() {
 
 # Sends SIGTERM to the running copies in the install folder and stops the install if one stays.
 quit_running() {
-    local pids pid name
+    local pids pid
     pids="$(pids_to_quit)"
     [[ -n "$pids" ]] || return 0
     was_running=1
@@ -165,9 +161,7 @@ quit_running() {
     done
     wait_for gone && return 0
     pid="$(pids_to_quit | head -n 1)"
-    # The message names the app that stayed, which is RabbitBar while the previous version is being replaced.
-    name="$(basename "$(ps -o comm= -p "$pid" 2>/dev/null || echo MyUsage)")"
-    echo "install: $name (pid $pid) did not quit within 5 s; nothing was replaced (STILL_RUNNING). fix: quit $name from its … menu, then rerun ./Scripts/install.sh" >&2
+    echo "install: MyUsage (pid $pid) did not quit within 5 s; nothing was replaced (STILL_RUNNING). fix: quit MyUsage from its … menu, then rerun ./Scripts/install.sh" >&2
     exit 1
 }
 
@@ -188,14 +182,10 @@ swift build -c release --arch arm64 --product MyUsage >&2
 products="$(swift build -c release --arch arm64 --show-bin-path)"
 stage="$(mktemp -d "$dest_dir/.myusage-install.XXXXXX")"
 app="$stage/MyUsage.app"
-installed=0
 cleanup() {
-    # A failed replacement must leave the previous installation recoverable, under whichever name it had.
+    # A failed replacement must leave the previous installation recoverable.
     if [[ -e "$stage/previous.app" && ! -e "$dest" ]]; then
         mv "$stage/previous.app" "$dest" || { echo "Previous MyUsage preserved at $stage/previous.app" >&2; return 1; }
-    fi
-    if (( ! installed )) && [[ -e "$stage/legacy.app" && ! -e "$legacy" ]]; then
-        mv "$stage/legacy.app" "$legacy" || { echo "Previous RabbitBar preserved at $stage/legacy.app" >&2; return 1; }
     fi
     rm -rf "$stage"
 }
@@ -216,33 +206,60 @@ identifier_of() {
 if [[ -L "$dest" ]]; then
     echo "install: A symbolic link occupies $dest; nothing was replaced (DESTINATION_OCCUPIED). fix: remove that link or set MYUSAGE_INSTALL_DIR, then rerun ./Scripts/install.sh" >&2
     exit 1
-elif [[ -e "$dest" && "$(identifier_of "$dest")" != "$app_identifier" ]]; then
-    # Only a previous MyUsage may be replaced.
-    echo "install: Another application occupies $dest; nothing was replaced (DESTINATION_OCCUPIED). fix: move that bundle away or set MYUSAGE_INSTALL_DIR, then rerun ./Scripts/install.sh" >&2
-    exit 1
-fi
-# A RabbitBar.app beside it is this app under its previous name only when it carries the same identifier.
-if [[ -e "$legacy" || -L "$legacy" ]]; then
-    if [[ ! -L "$legacy" && "$(identifier_of "$legacy")" == "$app_identifier" ]]; then
-        legacy_ours=1
-    else
-        echo "install: left $legacy alone: it is not the previous RabbitBar" >&2
+elif [[ -e "$dest" ]]; then
+    found="$(identifier_of "$dest")"
+    # Only a previous MyUsage may be replaced: one with this identifier, or with the earlier one the owner named.
+    if [[ "$found" != "$app_identifier" && ( -z "$previous" || "$found" != "$previous" ) ]]; then
+        hint=""
+        if is_earlier_identifier "$found" && [[ -x "$dest/Contents/MacOS/MyUsage" ]]; then
+            hint=". If it is your MyUsage from before 1.4, rerun with --carry-over-from $found"
+        fi
+        echo "install: Another application occupies $dest; nothing was replaced (DESTINATION_OCCUPIED). fix: move that bundle away or set MYUSAGE_INSTALL_DIR, then rerun ./Scripts/install.sh$hint" >&2
+        exit 1
     fi
 fi
+
+# Copies what the earlier identifier stored, before anything is replaced. The new build does it, because only an app
+# with the new identifier can create Keychain items that the new identifier may read. `arch` is looked up on PATH:
+# CI replaces it, so that no check ever runs the real build.
+carry_over() {
+    arch -arm64 "$app/Contents/MacOS/MyUsage" --carry-over-from "$previous" >&2 && return 0
+    echo "install: the data of $previous was not copied; nothing of it was changed and nothing was replaced (CARRY_OVER_FAILED). fix: follow the line above, then rerun ./Scripts/install.sh with the same options" >&2
+    # The earlier app was quit for the copy, so it comes back.
+    if (( was_running )); then open "$dest" >&2 || true; fi
+    exit 1
+}
+
+# Removes what the earlier identifier stored. The new build refuses unless its copy was complete.
+erase_previous() {
+    local status=0
+    arch -arm64 "$dest/Contents/MacOS/MyUsage" --erase-previous "$previous" >&2 || status=$?
+    (( status )) || return 0
+    if (( status == 3 )) && [[ -e "$stage/previous.app" ]]; then
+        # The earlier app was used after its data was copied. Nothing was erased and the new build was never opened, so
+        # the earlier app goes back and the next run copies what it holds then.
+        mv "$dest" "$app"
+        mv "$stage/previous.app" "$dest"
+        echo "install: the data of $previous changed while it was being moved; the earlier app is back in place (CARRY_OVER_FAILED). fix: quit it, then rerun ./Scripts/install.sh with the same options" >&2
+        if (( was_running )); then open "$dest" >&2 || true; fi
+        exit 1
+    fi
+    echo "warning: some data is still stored under $previous (PREVIOUS_LEFT_BEHIND). fix: follow the line above, then rerun ./Scripts/install.sh with the same options" >&2
+}
+
 was_running=0
 quit_running
+if [[ -n "$previous" ]]; then
+    carry_over
+fi
 if [[ -e "$dest" ]]; then
     mv "$dest" "$stage/previous.app"
 fi
-if (( legacy_ours )); then
-    mv "$legacy" "$stage/legacy.app"
-fi
 mv "$app" "$dest"
-installed=1
-echo "$dest"
-if (( legacy_ours )); then
-    echo "install: replaced RabbitBar.app, the app's previous name, with MyUsage.app" >&2
+if [[ -n "$previous" ]]; then
+    erase_previous
 fi
+echo "$dest"
 # Start the new build only when one was running before or the owner asked for it.
 if (( was_running || open_after )); then
     relaunch

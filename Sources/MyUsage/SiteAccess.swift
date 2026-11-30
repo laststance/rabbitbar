@@ -219,16 +219,19 @@ final class MemorySecretStore: SecretStore, @unchecked Sendable {
     func delete(_ account: String) throws { lock.withLock { items[account] = nil } }
 }
 
-/// Generic-password items in the login keychain, service `io.laststance.RabbitBar`, one per stored sign-in.
+/// Generic-password items in the login keychain, service `io.laststance.MyUsage`, one per stored sign-in.
 ///
 /// It follows ``CodeRabbitSession``'s own Keychain item: reads never prompt and report ``VaultError/locked``
 /// instead, and a save deletes and then adds, so the item always belongs to the build that wrote it. That
 /// matters after an ad hoc build, whose items the next build may not read. A sign-in is saved only inside a
 /// press, after it was seen to work, so a failed add loses nothing that still worked.
 struct KeychainSecretStore: SecretStore {
+    /// The app's own service. Only ``CarryOver`` names another one.
+    var service = CodeRabbitSession.installedBundleIdentifier
+
     private func item(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: CodeRabbitSession.installedBundleIdentifier,
+         kSecAttrService as String: service,
          kSecAttrAccount as String: account]
     }
 
