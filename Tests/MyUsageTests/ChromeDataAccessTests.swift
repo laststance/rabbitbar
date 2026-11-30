@@ -35,11 +35,20 @@ final class ChromeDataAccessTests: XCTestCase {
         XCTAssertEqual(access, [.blocked, .blocked, .blocked, .blocked, .blocked])
     }
 
+    // Value: protects=a folder that is not there counts as a Chrome that never ran, in its POSIX form and in both of
+    //   Foundation's forms, with or without the POSIX code underneath; fails_when=one form reads as a failed listing
+    //   and the owner sees chrome:folder_unreadable; why_new=issue #8; seam=the listing closure; no_claim=which form
+    //   a given macOS returns
     func testAFolderThatIsNotThereMeansChromeNeverRanOnThisMac() {
         // Arrange
         let failures: [Error] = [
+            NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)),
             CocoaError(.fileReadNoSuchFile),
-            NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))
+            CocoaError(.fileNoSuchFile),
+            NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError,
+                    userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))]),
+            NSError(domain: NSCocoaErrorDomain, code: NSFileNoSuchFileError,
+                    userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))])
         ]
 
         // Act
@@ -48,7 +57,7 @@ final class ChromeDataAccessTests: XCTestCase {
         }
 
         // Assert
-        XCTAssertEqual(access, [.open, .open])
+        XCTAssertEqual(access, [.open, .open, .open, .open, .open])
     }
 
     func testAFolderThatCannotBeListedForAReasonOtherThanARefusalIsAFailedListingAndNotTheBlock() {
@@ -158,6 +167,28 @@ final class ChromeDataAccessTests: XCTestCase {
         // Assert
         XCTAssertEqual(thrown as? ChromeStoreError, .dataBlocked)
         XCTAssertEqual(chrome.keychain.requests, [])
+    }
+
+    // Value: protects=a read that found Chrome's profiles never asks about the data folder; fails_when=a read that
+    //   works is reported as blocked, or lists the folders for nothing; why_new=issue #8 (no test checked it);
+    //   seam=ChromeCookieReader over a fake Chrome with a profile and a counting access check;
+    //   no_claim=what macOS 27 returns for the listing
+    func testAReadThatFoundChromesProfilesDoesNotAskAboutTheFolder() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome()
+        try chrome.database("Default")
+        let accessChecks = CallCount()
+        let store = ChromeCookieStore(reader: chrome.reader(access: {
+            accessChecks.increment()
+            return .blocked
+        }))
+
+        // Act
+        let sessions = try await store.sessions(interactive: true, now: pressTime)
+
+        // Assert
+        XCTAssertEqual(sessions, [])
+        XCTAssertEqual(accessChecks.count, 0)
     }
 
     // Value: protects=no profile in a folder that could not be listed is its own error, not a missing sign-in;

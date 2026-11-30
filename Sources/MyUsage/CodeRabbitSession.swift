@@ -146,6 +146,9 @@ enum ChromeStoreError: Error, Equatable {
 protocol ChromeSessionStore: Sendable {
     /// Returns every `cr-session` row for the CodeRabbit host that has not passed its expiry, newest first.
     ///
+    /// The installed app's store reads on a queue of its own, so the session actor waits for it without holding a
+    /// thread of the concurrency pool while macOS shows its prompt.
+    ///
     /// - Parameters:
     ///   - interactive: Whether macOS may show its Keychain prompt. Only Use Chrome Sign-In passes `true`.
     ///   - now: The moment expiry is judged against.
@@ -978,19 +981,24 @@ struct ChromeCookieStore: ChromeSessionStore {
     var reader = ChromeCookieReader()
 
     func sessions(interactive: Bool, now: Date) async throws -> [SessionCredential] {
-        try Self.sessions(reading: reader, interactive: interactive, now: now)
+        // The read runs on the reader's queue, so the macOS prompt keeps no thread of the concurrency pool waiting.
+        try await ChromeCookieReader.offPool { [reader] in
+            try Self.sessions(reading: reader, interactive: interactive, now: now)
+        }
     }
 
-    /// The read itself.
+    /// The read itself, on the reader's queue.
     private static func sessions(reading reader: ChromeCookieReader, interactive: Bool,
                                  now: Date) throws -> [SessionCredential] {
         // An empty result is checked before anything else: a folder that could not be listed must not end as a
         // missing sign-in, and the owner is not asked for the key when the read cannot work.
-        let profiles = try reader.profilesOrAccessFailure()
+        var profiles = try reader.profilesOrAccessFailure()
         if interactive {
             // Session rule 1: ask for the key before looking for rows, so the prompt appears on this press even when
             // Chrome holds no CodeRabbit sign-in.
             try reader.requestKey()
+            // Chrome's profiles are looked for again: one that appeared while the prompt was open is read too.
+            profiles = try reader.profilesOrAccessFailure()
         }
         let read = try reader.read(profiles, hosts: [CodeRabbitUsage.host], now: now)
         let rows = read.profiles.flatMap(\.cookies).filter { $0.name == CodeRabbitUsage.sessionCookieName }

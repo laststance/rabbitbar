@@ -503,6 +503,41 @@ final class ChromeCookieReaderTests: XCTestCase {
         XCTAssertNil(press["u_AuthUI"])
     }
 
+    // Value: protects=the prompt is asked for on the reader's own queue, so no thread of the concurrency pool
+    //   waits while it is open; fails_when=the read runs on the session actor's thread; why_new=issue #8;
+    //   seam=the fake Keychain records its queue; no_claim=the real dialog's timing
+    func testThePromptIsAskedForOnTheReadersOwnQueueAndNotOnTheConcurrencyPool() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+
+        // Act
+        _ = try await codeRabbitStore(chrome).sessions(interactive: true, now: now)
+
+        // Assert
+        XCTAssertEqual(chrome.keychain.queueLabels, ["io.laststance.MyUsage.chrome-cookies"])
+    }
+
+    // Value: protects=a profile that appears while the prompt is open is read at that press; fails_when=the
+    //   press reads the profiles it found before the prompt; why_new=issue #8; seam=the fake Keychain lets the
+    //   profile appear while it answers; no_claim=how long a real owner takes
+    func testAProfileThatAppearsWhileThePromptIsOpenIsReadAtThatPress() async throws {
+        // Arrange
+        let chrome = try makeFakeChrome(password: password)
+        let expires = inThreeDays
+        let password = self.password
+        chrome.keychain.whileAnswering { interactive in
+            guard interactive else { return }
+            try? chrome.setCookie(hostKey: "app.coderabbit.ai", name: "cr-session", value: "fake-new-profile-session",
+                                  expires: expires, encryptedWith: password)
+        }
+
+        // Act
+        let sessions = try await codeRabbitStore(chrome).sessions(interactive: true, now: now)
+
+        // Assert
+        XCTAssertEqual(sessions, [SessionCredential(value: "fake-new-profile-session", expires: inThreeDays)])
+    }
+
     // MARK: Helpers
 
     /// The copies of a database the reader had made at the moments it was looked at.

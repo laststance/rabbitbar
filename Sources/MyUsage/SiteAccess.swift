@@ -82,6 +82,9 @@ struct SiteCookieSession: Equatable, Codable, Sendable, CustomStringConvertible,
 protocol SiteCookieStore: Sendable {
     /// Returns one session per Chrome profile that holds cookies for `host`.
     ///
+    /// The installed app's store reads on a queue of its own, so the provider's actor waits for it without holding
+    /// a thread of the concurrency pool while macOS shows its prompt.
+    ///
     /// - Parameters:
     ///   - host: The host the requests go to, such as `platform.claude.com`.
     ///   - required: A cookie a profile must hold to count; `nil` takes any profile with a cookie for the host.
@@ -112,20 +115,25 @@ struct ChromeSiteCookieStore: SiteCookieStore {
 
     func sessions(host: String, required: String?, only: Set<String>?,
                   interactive: Bool, now: Date) async throws -> [SiteCookieSession] {
-        try Self.sessions(reading: reader, host: host, required: required, only: only, interactive: interactive,
-                          now: now)
+        // The read runs on the reader's queue, so the macOS prompt keeps no thread of the concurrency pool waiting.
+        try await ChromeCookieReader.offPool { [reader] in
+            try Self.sessions(reading: reader, host: host, required: required, only: only,
+                              interactive: interactive, now: now)
+        }
     }
 
-    /// The read itself.
+    /// The read itself, on the reader's queue.
     private static func sessions(reading reader: ChromeCookieReader, host: String, required: String?,
                                  only: Set<String>?, interactive: Bool, now: Date) throws -> [SiteCookieSession] {
         // An empty result is checked first: a folder macOS keeps from the app must not read as "no sign-in".
-        let profiles = try reader.profilesOrAccessFailure()
+        var profiles = try reader.profilesOrAccessFailure()
         guard !profiles.isEmpty else { return [] }
         reader.removeLeftoverCopies()
         if interactive {
             // Ask for the key before looking for rows, so the prompt appears on this press.
             try reader.requestKey()
+            // Chrome's profiles are looked for again: one that appeared while the prompt was open is read too.
+            profiles = try reader.profilesOrAccessFailure()
         }
         let read = try reader.read(profiles, hosts: domains(for: host), now: now)
         var order: [String] = []

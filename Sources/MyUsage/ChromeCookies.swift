@@ -65,7 +65,7 @@ struct ChromeCookie: Equatable, Sendable, CustomStringConvertible, CustomDebugSt
 ///
 /// It is the one reader behind both adapters: ``ChromeCookieStore`` takes CodeRabbit's `cr-session` from it, and
 /// ``ChromeSiteCookieStore`` the sign-ins of the Claude Console and Muse. The adapters decide when the macOS prompt
-/// may appear and which cookies count; this type does the reading.
+/// may appear and which cookies count; this type does the reading, on a queue of its own (``offPool(_:)``).
 ///
 /// Its failures carry no path and no SQLite message: they reach the adapters as ``ChromeStoreError`` or as
 /// ``DatabaseUnreadable`` (session rule 8).
@@ -102,7 +102,11 @@ struct ChromeCookieReader: Sendable {
     static let libraryCopyPrefix = "sweet-cookie-kit-chrome-cookies-"
     /// A copy younger than this may belong to a read that is still running, here or in another app.
     static let leftoverAge: TimeInterval = 60
+    /// The label of the queue every read of Chrome's store runs on.
+    static let queueLabel = "io.laststance.MyUsage.chrome-cookies"
 
+    /// The queue of ``offPool(_:)``. Concurrent, so that one owner sitting at the prompt holds up no other read.
+    private static let queue = DispatchQueue(label: queueLabel, qos: .userInitiated, attributes: .concurrent)
     /// SQLite's `SQLITE_TRANSIENT`, which the C macro defines and Swift does not import: SQLite copies the text.
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -170,7 +174,7 @@ struct ChromeCookieReader: Sendable {
     /// hidden entries and files are left out. Profiles come home by home in name order, and a profile's
     /// `Network/Cookies` before its `Cookies`. A database file that is not there is left out. A data folder that
     /// cannot be listed gives no profile: ``profilesOrAccessFailure()`` tells that apart from a Chrome without
-    /// profiles. The adapters call this before they read, and ``ChromeCookieStore/stamp()`` too.
+    /// profiles. The adapters call this before the prompt and again after it; ``ChromeCookieStore/stamp()`` too.
     func profiles() -> [ChromeProfile] {
         var found: [ChromeProfile] = []
         for folder in Self.dataFolders(homes: homes) {
@@ -576,6 +580,19 @@ struct ChromeCookieReader: Sendable {
         guard status == kCCSuccess else { return nil }
         clear.count = length
         return clear
+    }
+
+    // MARK: Running a read off the concurrency pool
+
+    /// Runs one read of Chrome's store on the reader's own queue, and waits for it without holding a thread.
+    ///
+    /// The macOS prompt for the Chrome Safe Storage key blocks the thread that asked for it until the owner
+    /// answers. On a thread of Swift's concurrency pool, that thread would wait as long as the dialog is open (#8).
+    /// Both adapters call this, so the actor that awaits a read is suspended instead.
+    static func offPool<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { continuation.resume(with: Result { try work() }) }
+        }
     }
 
     // MARK: Copies an interrupted read left behind
