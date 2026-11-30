@@ -512,6 +512,31 @@ private final class DiagnosticSink {
         XCTAssertEqual(log.entries.map(\.account), [2])
     }
 
+    // Value: protects=after a Remove the Keychain refused, the popover is asked back and keeps the sentence,
+    //   because the Keychain's prompt can close it; fails_when=the owner reopens the popover and the sentence
+    //   that says why the account stayed is gone; why_new=found by Devin Review on #23; seam=none;
+    //   no_claim=the real prompt (the reopening runs in the closure)
+    func testARemovalTheKeychainRefusedAsksThePopoverBackAndKeepsItsSentence() async {
+        // Arrange
+        let source = ControlledSource(connected(["a", "b"]))
+        let model = makeModel(source)
+        await model.restore().value
+        source.keepSignIns(reporting: ProviderEvent(account: 2, code: .unexpected, detail: "error=keychain:delete:-128"))
+        var shows = 0
+        model.onShowRequested = {
+            shows += 1
+            // AppDelegate starts a visit whenever it shows the popover.
+            model.willOpen()
+        }
+
+        // Act
+        await model.remove("b").value
+
+        // Assert
+        XCTAssertEqual(shows, 1)
+        XCTAssertEqual(model.notice, "The Keychain kept this fake sign-in, so the account stays.")
+    }
+
     // Value: protects=each account's read writes one line that starts with provider= and names nothing that
     //   identifies the owner; fails_when=a title, an id or a cookie reaches the log; why_new=new log fields;
     //   seam=none; no_claim=the unified log itself

@@ -254,6 +254,29 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(outcome.snapshot, ProviderSnapshot())
     }
 
+    // Value: protects=a press on a connected Muse whose new sign-in cannot be saved keeps the last card, marks
+    //   its sign-in ended and leaves Muse connected, so the card belongs to what the Keychain still holds and
+    //   Disconnect Muse can remove it; fails_when=the new account's numbers are shown beside the old sign-in, or
+    //   the reading is forgotten while the old sign-in stays; why_new=found by Devin Review on #15 and on #23
+    //   and by CodeRabbit on #23; seam=none; no_claim=the real Keychain (scripted store)
+    func testARenewalThatCannotBeSavedKeepsTheLastCardAndMarksTheSignInEnded() async {
+        // Arrange: Muse shows 9 % used; Chrome now holds a sign-in whose account has used 80 %, and the Keychain
+        // refuses to replace the stored item.
+        let fakes = await connected()
+        let before = await fakes.muse.snapshot()
+        fakes.site.percentUsed = 80
+        fakes.secrets.failSaves(with: .failed(code: "keychain:delete:-25244"))
+
+        // Act
+        let outcome = await fakes.muse.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .unexpected(code: "keychain:delete:-25244"))
+        XCTAssertEqual(outcome.snapshot.cards, before.cards)
+        XCTAssertEqual(outcome.snapshot.problems, ["muse": .signInEnded])
+        XCTAssertTrue(outcome.snapshot.connected)
+    }
+
     // Value: protects=Connect Muse with a blocked data folder, a refused key or an unreadable store says which,
     //   and stores and sends nothing; fails_when=any of the three reads as "No Muse sign-in was found in Chrome";
     //   why_new=only the Console's press is tested against these errors, and Muse catches them in its own code;
@@ -746,16 +769,17 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(fakes.site.cookiesSentWithChunks.count - filesBefore, 0)
     }
 
-    // Value: protects=the settings module's script files count toward the 8 MB a search reads at most; past
-    //   it the search stops before its next batch and ends as muse_action; fails_when=a settings module of many
-    //   large files is downloaded past that limit; why_new=found by Devin Review on #15; seam=none;
+    // Value: protects=the settings module's script files count toward the 8 MB a search reads at most, and a
+    //   batch that takes the search past it is not searched, even when it names the action; the search ends as
+    //   muse_action; fails_when=a settings module of many large files is read and searched past that limit;
+    //   why_new=found by Devin Review on #15, the batch rule by Devin Review and CodeRabbit on #23; seam=none;
     //   no_claim=muse.ai's real script files (scripted)
     func testTheSettingsModulesScriptFilesCountTowardTheEightMegabytesASearchReads() async {
-        // Arrange: muse.ai deploys, and its settings module lists eight files of 1.1 MB before the one that names
-        // the action.
+        // Arrange: muse.ai deploys, and its settings module lists seven files of 1.2 MB before the one that names
+        // the action, all in one batch of eight.
         let fakes = await connected()
         fakes.site.deploy(secondAction)
-        fakes.site.padTheSettingsModule(files: 8, bytesEach: 1_100_000)
+        fakes.site.padTheSettingsModule(files: 7, bytesEach: 1_200_000)
 
         // Act
         let outcome = await fakes.muse.refresh(.refresh, now: fakes.clock.now)

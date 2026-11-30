@@ -349,7 +349,8 @@ enum ProviderOffer: Equatable {
     ///
     /// A press that is still running would store the account again when it ends, so the removal waits for that
     /// press: what the owner chose last is what stays. When the Keychain keeps the sign-in the account stays
-    /// too, the section says so, and one log line names the Keychain's status.
+    /// too, the section says so, one log line names the Keychain's status, and the popover is asked back on
+    /// screen in case the Keychain's prompt closed it.
     @discardableResult func remove(_ id: String) -> Task<Void, Never> {
         let running = press
         return Task { [weak self, source] in
@@ -362,6 +363,10 @@ enum ProviderOffer: Equatable {
             if let kept = outcome.kept {
                 self.log([kept], trigger: .remove, since: begun)
                 self.notice = self.text.removalFailed
+                // A Keychain prompt may have closed the popover. It comes back with the sentence, as after a press.
+                self.reopening = true
+                self.onShowRequested?()
+                self.reopening = false
             } else {
                 self.notice = ""
             }

@@ -39,7 +39,7 @@ enum MuseUsage {
     /// ends as `muse_action`: no build's page is that long.
     static let pageByteLimit = 2 * 1024 * 1024
     /// The most script text one discovery reads before it gives up, the settings module's files included. It is
-    /// checked after each batch of the page's files and before each batch of the settings module's.
+    /// checked after each batch, before the batch is searched.
     static let discoveryByteLimit = 8 * 1024 * 1024
 
     /// The words of the Muse section.
@@ -336,6 +336,8 @@ actor MuseSession: QuotaSource {
             case .problem(let problem):
                 return ended(.problem(problem))
             case .subscription(let subscription):
+                // What the press puts back when it cannot keep the new sign-in.
+                let earlier = (connected: defaults.bool(forKey: Self.connectedKey), card: reading().card)
                 // The record is written first and the sign-in second, so no sign-in is kept that nothing shows.
                 store(StoredReading(card: MuseUsage.card(subscription, now: clock()), problem: nil))
                 defaults.set(true, forKey: Self.connectedKey)
@@ -343,9 +345,16 @@ actor MuseSession: QuotaSource {
                     try secrets.save(try JSONEncoder().encode(session), account: Self.secretName,
                                      label: "MyUsage Muse session")
                 } catch {
-                    // The reading goes with the sign-in that could not be kept. A Keychain that also keeps the
-                    // previous item leaves Muse connected with that one.
-                    try? forget()
+                    // Nothing of the new sign-in is kept, so neither is its reading. A connected Muse keeps its last
+                    // card and shows that its sign-in ended, as an existing Console account does; the card then
+                    // belongs to whatever the Keychain still holds, and Disconnect Muse can remove that. A first
+                    // press leaves Muse not connected.
+                    if earlier.connected {
+                        store(StoredReading(card: earlier.card, problem: .signInEnded))
+                    } else {
+                        defaults.removeObject(forKey: Self.connectedKey)
+                        defaults.removeObject(forKey: Self.readingKey)
+                    }
                     return ended(.unexpected(code: storeErrorCode(error)))
                 }
                 retryAfter = nil
@@ -601,11 +610,12 @@ actor MuseSession: QuotaSource {
             for begin in stride(from: 0, to: settings.count, by: MuseUsage.batchSize) {
                 guard clock() < deadline else { return .problem(.offline) }
                 guard generation == started else { return .stopped }
-                guard bytesRead <= MuseUsage.discoveryByteLimit else { return failed }
                 let found = await chunks(Array(settings[begin..<min(begin + MuseUsage.batchSize, settings.count)]))
                 keptBack = keptBack ?? found.keptBack
                 waitAsked = [waitAsked, found.retryAfter].compactMap { $0 }.max()
                 bytesRead += found.bodies.reduce(0) { $0 + $1.utf8.count }
+                // A batch that takes the search past its limit is not searched, as with the page's files.
+                guard bytesRead <= MuseUsage.discoveryByteLimit else { return failed }
                 for body in found.bodies {
                     if let action = MuseUsage.actionID(in: body) { return .action(action) }
                 }
