@@ -78,13 +78,13 @@ final class ClaudeConsoleTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(card.lines, [
-            .meter(label: "API credit (Max 20x)", usedPercent: 37.625, value: "$124.75 left",
+            .meter(label: "API credit (Max)", usedPercent: 37.625, value: "$124.75 left",
                    ends: Date(timeIntervalSince1970: 1_793_145_600), kind: .credit),
             .meter(label: "Purchased credit", usedPercent: 37.5, value: "$62.50 left",
                    ends: Date(timeIntervalSince1970: 1_809_129_600), kind: .credit),
             .amount(label: "Balance", value: "$62.50")
         ])
-        XCTAssertEqual(card.badge, "Max 20x")
+        XCTAssertEqual(card.badge, "Max")
         XCTAssertEqual(Quota.countdown(to: Date(timeIntervalSince1970: 1_793_145_600), now: now), "16d")
         XCTAssertEqual(Quota.countdown(to: Date(timeIntervalSince1970: 1_809_129_600), now: now), "201d")
     }

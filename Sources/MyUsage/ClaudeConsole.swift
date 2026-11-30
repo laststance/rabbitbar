@@ -31,7 +31,8 @@ enum ClaudeConsole {
         addHint: "To add another account, sign in to it in Chrome, then press Add Account.",
         signInTitle: "Sign In to Claude Console", signInURL: billingURL,
         removeTitle: { "Remove \($0)" },
-        removalFailed: "MyUsage couldn’t delete this account’s sign-in from the Keychain, so the account stays. Choose Remove again, and allow it if macOS asks.")
+        removalFailed: "MyUsage couldn’t delete this account’s sign-in from the Keychain, so the account stays. Choose Remove again, and allow it if macOS asks.",
+        dashboardTitle: "Open Claude Console", dashboardURL: billingURL, accent: .blue)
 
     // MARK: Results
 

@@ -73,7 +73,7 @@ import XCTest
             ClaudeConsole.Grant(name: "API credit (Ultra)", granted: 20_000, remaining: 20_000,
                                 ends: Date(timeIntervalSince1970: 1_797_379_200), promotional: true)])
         let partlyUsed = ClaudeConsole.Credits(amount: 18_725, currency: "USD", exponent: 2, grants: [
-            ClaudeConsole.Grant(name: "API credit (Max 20x)", granted: 20_000, remaining: 12_475,
+            ClaudeConsole.Grant(name: "API credit (Max)", granted: 20_000, remaining: 12_475,
                                 ends: Date(timeIntervalSince1970: 1_796_040_000), promotional: true),
             ClaudeConsole.Grant(name: "Purchased credit", granted: 10_000, remaining: 6_250,
                                 ends: Date(timeIntervalSince1970: 1_809_129_600), promotional: false)])
@@ -122,9 +122,14 @@ import XCTest
 
     /// Draws the popover for a model, and for the further providers of `hub`, into `<folder>/<name>.png`.
     private func snapshot(_ model: UsageModel, hub: ProviderHub? = nil, named name: String, in folder: URL,
-                          dark: Bool = false) throws {
+                          dark: Bool = false, theme: PopoverAppearance.Theme = .liquidGlass) throws {
         _ = NSApplication.shared
-        let view = PopoverView(model: model, hub: hub ?? ProviderHub())
+        // A look that saves nothing. The frosted blur needs a live window behind it, so the images draw the tint.
+        let appearance = PopoverAppearance(defaults: nil)
+        appearance.theme = theme
+        appearance.frosted = false
+        appearance.opacity = 0.85
+        let view = PopoverView(model: model, hub: hub ?? ProviderHub(), appearance: appearance)
             .background(Color(nsColor: .windowBackgroundColor))
         let hosting = NSHostingView(rootView: view)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 350, height: 400),
@@ -225,6 +230,9 @@ import XCTest
         let (connected, _, _) = await makeHub(console: consoleCards, muse: museCard)
         try snapshot(ready, hub: connected, named: "19-providers-ready", in: folder)
         try snapshot(ready, hub: connected, named: "20-providers-ready-dark", in: folder, dark: true)
+        // The two themes of the … menu side by side, for the pull request of the 2026-12-01 design.
+        try snapshot(ready, hub: connected, named: "27-classic-light", in: folder, theme: .classic)
+        try snapshot(ready, hub: connected, named: "28-classic-dark", in: folder, dark: true, theme: .classic)
 
         // Act: one account whose sign-in ended beside one that still reads, and a Muse that changed its data.
         let (stale, _, _) = await makeHub(console: consoleCards, consoleProblems: ["fake-org-2": .signInEnded],
@@ -274,6 +282,6 @@ import XCTest
 
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 26)
+        XCTAssertEqual(written.count, 28)
     }
 }

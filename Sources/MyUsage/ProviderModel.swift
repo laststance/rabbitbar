@@ -132,6 +132,18 @@ struct ProviderText: Sendable {
     /// The sentence after a Remove or Disconnect whose sign-in the Keychain would not delete: what stayed, and
     /// how to try again.
     let removalFailed: String
+    /// The title of the link to the service's own page, such as `Open Claude Console`.
+    var dashboardTitle: String = ""
+    /// The service's own page, opened in Chrome by the section's link; `nil` for a section without one.
+    var dashboardURL: URL?
+    /// The colour of the section's gauges and of the dot before its title.
+    var accent: ProviderAccent = .blue
+}
+
+/// The colour a further provider's section draws its gauges in: blue for the Claude Console, violet for Muse, as
+/// in the design of 2026-12-01.
+enum ProviderAccent: Sendable {
+    case blue, violet
 }
 
 /// Limits every provider with several accounts keeps.
@@ -378,6 +390,21 @@ enum ProviderOffer: Equatable {
         Task { [weak self] in
             guard let self else { return }
             switch await self.openInChrome(self.text.signInURL) {
+            case .opened: break
+            case .notInstalled: self.notice = "Google Chrome isn’t installed."
+            case .failed: self.notice = "Couldn’t open Google Chrome."
+            }
+        }
+    }
+
+    /// Opens the service's own page in Google Chrome, where its sign-in lives. Called by the section's link.
+    ///
+    /// - Returns: The opening, or `nil` for a provider without a page. Await it to observe the notice it may set.
+    @discardableResult func openDashboard() -> Task<Void, Never>? {
+        guard let url = text.dashboardURL else { return nil }
+        return Task { [weak self] in
+            guard let self else { return }
+            switch await self.openInChrome(url) {
             case .opened: break
             case .notInstalled: self.notice = "Google Chrome isn’t installed."
             case .failed: self.notice = "Couldn’t open Google Chrome."
