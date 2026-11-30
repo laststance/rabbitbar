@@ -179,6 +179,9 @@ struct UsageReadDiagnostic {
     private var hiddenForOtherAccount: Bool
     /// A look into Chrome came due while another read was running; that read gets one fresh check when it ends.
     private var checkAgainAfterRead = false
+    /// A read that came for CodeRabbit's numbers while a check of Renew Sign-In… ran. That check asks nothing about
+    /// the stored sign-in, so the read follows it when it found nothing new.
+    private var readAfterRenewalCheck: ReadTrigger?
     /// End of a 429 wait. The schedule does not read before it.
     private var retryAfter: Date?
     /// Whether the last read that reached the usage history failed the rule `current_record_date`. A lone failure
@@ -497,6 +500,7 @@ struct UsageReadDiagnostic {
         busy = false
         readingSignIn = false
         checkAgainAfterRead = false
+        readAfterRenewalCheck = nil
     }
 
     /// Starts a read, or returns the one already running.
@@ -507,7 +511,13 @@ struct UsageReadDiagnostic {
     @discardableResult private func load(_ trigger: ReadTrigger,
                                          after predecessor: Task<Void, Never>? = nil) -> Task<Void, Never> {
         // One read at a time: opening and refreshing during a read share it.
-        if let task { return task }
+        if let task {
+            // A check of Renew Sign-In… brings no numbers, so a read that wants them is kept for after it.
+            if runningTrigger == .renew, [.refresh, .popover, .scheduled].contains(trigger) {
+                readAfterRenewalCheck = trigger
+            }
+            return task
+        }
         busy = true
         readingSignIn = trigger == .signIn
         runningTrigger = trigger
@@ -547,7 +557,14 @@ struct UsageReadDiagnostic {
             // matter: it found the session, or it ended in a state that waits for the owner.
             let again = self.checkAgainAfterRead && self.mayLookAgain
             self.checkAgainAfterRead = false
-            if again { self.load(self.renewing ? .renew : .waiting) }
+            // A read that came during a check of Renew Sign-In… that found nothing new still brings the numbers.
+            let following = self.readAfterRenewalCheck
+            self.readAfterRenewalCheck = nil
+            if let following, case .noNewSession = result.outcome {
+                self.load(following)
+            } else if again {
+                self.load(self.renewing ? .renew : .waiting)
+            }
         }
         task = started
         return started
@@ -890,6 +907,7 @@ struct UsageReadDiagnostic {
         cacheFailure = nil
         retryAfter = nil
         checkAgainAfterRead = false
+        readAfterRenewalCheck = nil
         sessionStatus = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)
         signedInUntil = nil
         state = .firstLaunch

@@ -394,6 +394,35 @@ final class CodeRabbitMenuSessionTests: XCTestCase {
         XCTAssertEqual(model.message, "Sign out of CodeRabbit in Chrome and sign in again. Waiting for the new sign-in…")
     }
 
+    // Value: protects=a Refresh pressed while a check of Renew Sign-In… runs still brings CodeRabbit's numbers once
+    //   that check found nothing new; fails_when=the Refresh shares the check, which asks nothing about the stored
+    //   sign-in, and the numbers stay as they were; why_new=found by the review of #38 (#5); seam=a controlled
+    //   session and a stepped pause; no_claim=the session's own checks
+    func testARefreshDuringARenewalCheckReadsTheNumbersAfterTheCheck() async {
+        // Arrange
+        let session = ControlledSession()
+        let pause = SteppedPause()
+        let model = await makeReadingModel(session, pause: pause)
+        await model.renewSignIn().value
+        await settle { pause.pendingCount == 1 }
+        pause.step()
+        await settle { session.pendingCount == 1 }
+
+        // Act
+        let refresh = model.refresh()
+        session.complete(.noNewSession)
+        await refresh.value
+        await settle { session.pendingCount == 1 }
+        guard session.pendingCount == 1 else { return XCTFail("No read followed the renewal's check") }
+        session.complete(ready(11), status: signedIn(until: oldEnd))
+        await settle { !model.busy }
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.refresh, .renew, .refresh])
+        XCTAssertEqual(model.rate?.hourly, 11)
+        XCTAssertTrue(model.renewing)
+    }
+
     // Value: protects=a renewal the owner does not finish ends after its forty checks and leaves the stored sign-in
     //   reading; fails_when=the wait runs on, or leaves its sentence on screen; why_new=Renew Sign-In… is new (#5);
     //   seam=a stepped pause; no_claim=the real two minutes
