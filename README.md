@@ -267,7 +267,7 @@ The dependable way is one Chrome profile for each account. Sign in to `platform.
 
 With one Chrome profile you can add the accounts one after the other: sign in to the first and press **Add Account**, then switch to the second in Chrome and press **Add Account** again. Whether the first account's card keeps working after that depends on the Console: if signing out in Chrome ends that session on Anthropic's side, the first card says "Sign-in ended" at its next refresh. That was not tested. Separate profiles do not have the question.
 
-A press never removes an account. To drop one, choose **Remove …** in the **…** menu. When a sign-in has ended, sign in to that account in Chrome and press **Add Account**: the press says that the sign-in was renewed.
+A press never removes an account. To drop one, choose **Remove …** in the **…** menu. With eight accounts, a press gives a free place to a new account before it adds back one you removed since the last press. When a sign-in has ended, sign in to that account in Chrome and press **Add Account**: the press says that the sign-in was renewed.
 
 ### Another Muse account
 

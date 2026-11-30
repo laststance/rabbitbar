@@ -347,6 +347,9 @@ actor ClaudeConsoleAccounts: QuotaSource {
     private let clock: @Sendable () -> Date
     /// End of a 429 wait, by account. Reads the owner did not ask for skip the account until then.
     private var retryAfter: [String: Date] = [:]
+    /// The accounts removed since the last press. That press adds them again only after every new organization it
+    /// found, so that at the limit a removal makes room for a new account.
+    private var removedSinceLastPress: Set<String> = []
 
     /// - Parameters:
     ///   - defaults: Preferences holding the account list.
@@ -385,6 +388,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
             return ended(.unexpected(code: storeErrorCode(error)))
         }
         guard !sessions.isEmpty else { return ended(.noSignIn) }
+        let removed = removedSinceLastPress
+        removedSinceLastPress = []
 
         // The limit covers the requests only: the time the owner spent at the macOS prompt is over by now.
         let deadline = clock().addingTimeInterval(Self.pressLimit)
@@ -394,6 +399,60 @@ actor ClaudeConsoleAccounts: QuotaSource {
         var firstProblem: QuotaProblem?
         var settled: Set<String> = []
         var events: [ProviderEvent] = []
+        // Organizations removed since the last press that this press could read. They wait for the others.
+        var returning: [(organization: ClaudeConsole.Organization, session: SiteCookieSession,
+                         reading: ClaudeConsole.Credits, email: String?)] = []
+
+        /// Keeps one organization this press could read: renews its account, or adds one while there is room.
+        ///
+        /// - Returns: The Keychain's error code when the sign-in could not be saved, which ends the press.
+        func keep(_ organization: ClaudeConsole.Organization, _ session: SiteCookieSession,
+                  _ reading: ClaudeConsole.Credits, email: String?) -> String? {
+            let known = list().first { $0.id == organization.id }
+            let existing = known != nil
+            if !existing, list().count >= ProviderLimits.accounts {
+                overLimit += 1
+                return nil
+            }
+            // The record is written first and the sign-in second: a record without a sign-in can be seen and
+            // removed, a sign-in without a record could not. An account keeps the address it is known by when
+            // the label could not be asked for this time.
+            let title = email ?? known?.email ?? organization.name ?? ClaudeConsole.text.name
+            let card = ClaudeConsole.card(id: organization.id, title: title, credits: reading, now: clock())
+            update { accounts in
+                if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
+                    accounts[index].name = organization.name
+                    accounts[index].email = email ?? accounts[index].email
+                    accounts[index].card = card
+                    accounts[index].problem = nil
+                } else {
+                    accounts.append(StoredAccount(id: organization.id, name: organization.name, email: email,
+                                                  card: card, problem: nil))
+                }
+            }
+            do {
+                try secrets.save(try JSONEncoder().encode(session), account: Self.secretName(organization.id),
+                                 label: "MyUsage Claude Console session")
+            } catch {
+                // Without its sign-in a new account is of no use; an existing one shows that it ended.
+                update { accounts in
+                    if existing {
+                        if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
+                            accounts[index].problem = .signInEnded
+                        }
+                    } else {
+                        accounts.removeAll { $0.id == organization.id }
+                    }
+                }
+                return storeErrorCode(error)
+            }
+            retryAfter[organization.id] = nil
+            if existing { renewed += 1 } else { added += 1 }
+            if let position = list().firstIndex(where: { $0.id == organization.id }) {
+                events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
+            }
+            return nil
+        }
 
         for session in sessions {
             guard clock() < deadline else { unchecked += 1; continue }
@@ -455,51 +514,22 @@ actor ClaudeConsoleAccounts: QuotaSource {
                     askedForEmail = true
                     email = await label(cookie: cookie, limit: Self.pressRequestLimit)
                 }
-                let known = list().first { $0.id == organization.id }
-                let existing = known != nil
-                if !existing, list().count >= ProviderLimits.accounts {
-                    overLimit += 1
+                // At the limit a new organization takes the free place before one the owner just removed.
+                if removed.contains(organization.id), !isStored(organization.id) {
+                    returning.append((organization, session, reading, email))
                     continue
                 }
-                // The record is written first and the sign-in second: a record without a sign-in can be seen and
-                // removed, a sign-in without a record could not. An account keeps the address it is known by
-                // when the label could not be asked for this time.
-                let title = email ?? known?.email ?? organization.name ?? ClaudeConsole.text.name
-                let card = ClaudeConsole.card(id: organization.id, title: title, credits: reading, now: clock())
-                update { accounts in
-                    if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
-                        accounts[index].name = organization.name
-                        accounts[index].email = email ?? accounts[index].email
-                        accounts[index].card = card
-                        accounts[index].problem = nil
-                    } else {
-                        accounts.append(StoredAccount(id: organization.id, name: organization.name, email: email,
-                                                      card: card, problem: nil))
-                    }
-                }
-                do {
-                    try secrets.save(try JSONEncoder().encode(session), account: Self.secretName(organization.id),
-                                     label: "MyUsage Claude Console session")
-                } catch {
-                    // Without its sign-in a new account is of no use; an existing one shows that it ended.
-                    update { accounts in
-                        if existing {
-                            if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
-                                accounts[index].problem = .signInEnded
-                            }
-                        } else {
-                            accounts.removeAll { $0.id == organization.id }
-                        }
-                    }
-                    return ended(.unexpected(code: storeErrorCode(error)))
-                }
-                retryAfter[organization.id] = nil
-                if existing { renewed += 1 } else { added += 1 }
-                if let position = list().firstIndex(where: { $0.id == organization.id }) {
-                    events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
+                if let code = keep(organization, session, reading, email: email) {
+                    return ended(.unexpected(code: code))
                 }
             }
             if sessionUnchecked { unchecked += 1 }
+        }
+        // The organizations removed since the last press come back last, each while there is room.
+        for entry in returning {
+            if let code = keep(entry.organization, entry.session, entry.reading, email: entry.email) {
+                return ended(.unexpected(code: code))
+            }
         }
 
         // The press ends in exactly one result: the first of this list that applies.
@@ -580,6 +610,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
         }
         update { $0.removeAll { $0.id == id } }
         retryAfter[id] = nil
+        removedSinceLastPress.insert(id)
         return RemovalOutcome(snapshot: current())
     }
 

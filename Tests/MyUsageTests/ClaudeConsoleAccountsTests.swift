@@ -322,6 +322,50 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .unavailable, detail: "status=account_limit")])
     }
 
+    // Value: protects=with eight accounts, removing one and pressing Add Account adds the new account, also when
+    //   the removed account's sign-in comes first in Chrome; fails_when=the removed account takes the free place
+    //   back and the new one hits the limit; why_new=issue #16, found by Devin's review of #15; seam=none;
+    //   no_claim=the order of real Chrome profiles
+    func testAtTheLimitANewAccountTakesThePlaceOfOneJustRemoved() async {
+        // Arrange: eight accounts; the first is removed; Chrome holds its sign-in first and a ninth account's next.
+        var all: [String: HTTPReply] = [:]
+        var sessions: [SiteCookieSession] = []
+        var organizations: [String] = []
+        for index in 1...9 {
+            let organization = "0000000\(index)-0000-4000-8000-000000000000"
+            all.merge(routes("sessionKey=fake-session-\(index)", organization)) { $1 }
+            sessions.append(session("\(index)"))
+            organizations.append(organization)
+        }
+        let fakes = make(sessions: Array(sessions.prefix(8)), transport: transport(all))
+        _ = await fakes.accounts.connect(now: fakes.clock.now)
+        _ = await fakes.accounts.remove(organizations[0])
+        fakes.cookies.hold([sessions[0], sessions[8]])
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .added(count: 1, overLimit: 1, unchecked: 0))
+        XCTAssertEqual(outcome.snapshot.cards.map(\.id), Array(organizations[1...8]))
+    }
+
+    // Value: protects=an account removed since the last press comes back at the next press while there is room;
+    //   fails_when=a removal by mistake cannot be undone with Add Account; why_new=issue #16: a removed account now
+    //   waits for the new ones; seam=none; no_claim=none beyond protects
+    func testAnAccountRemovedSinceTheLastPressComesBackWhileThereIsRoom() async {
+        // Arrange
+        let (fakes, _) = await twoAccounts()
+        _ = await fakes.accounts.remove(orgA)
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .added(count: 1, overLimit: 0, unchecked: 0))
+        XCTAssertEqual(outcome.snapshot.cards.map(\.id), [orgB, orgA])
+    }
+
     // Value: protects=a press stops asking after 45 seconds, keeps what it added and counts the rest as not
     //   checked; fails_when=a slow host holds the press open; why_new=found by the outside review; seam=none;
     //   no_claim=real waiting (clock moved by the scripted transport)
