@@ -85,6 +85,16 @@ struct PopoverView: View {
                     // Information only: the sign-in ends at the cookie's expiry. A time already past would
                     // read as the same weekday next week, so it is not shown.
                     Text("CodeRabbit: signed in until \(Self.signedInUntilText(until))")
+                    // Restarts the 72 hours when the owner chooses: they sign out and in again in Chrome (issue #5).
+                    Button("Renew Sign-In…") {
+                        Task { if CodeRabbitQuestions.confirmsRenewal() { model.renewSignIn() } }
+                    }
+                }
+                // A stored sign-in implies an enrollment or an owner, so this group always ends with the divider.
+                if model.offersDisconnect {
+                    Button("Disconnect CodeRabbit…") {
+                        Task { if CodeRabbitQuestions.confirmsDisconnect() { model.disconnect() } }
+                    }
                     Divider()
                 }
                 Picker("Theme", selection: $appearance.theme) {

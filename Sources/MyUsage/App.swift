@@ -365,6 +365,42 @@ enum MenuBarIcon {
     }
 }
 
+/// The questions the … menu's CodeRabbit items ask before they act, as macOS alerts.
+///
+/// They are AppKit alerts because a SwiftUI alert would be presented on the transient popover, which closes when
+/// another window takes the focus. ``PopoverView``'s menu asks them on the main actor's next turn, once the menu has
+/// closed, and calls ``UsageModel`` only when the owner confirmed.
+@MainActor enum CodeRabbitQuestions {
+    /// Asks before Renew Sign-In… opens CodeRabbit in Chrome.
+    ///
+    /// - Returns: Whether the owner chose Open CodeRabbit.
+    static func confirmsRenewal() -> Bool {
+        ask("Renew your CodeRabbit sign-in?",
+            text: "MyUsage opens CodeRabbit in Google Chrome. Sign out there, then sign in again. MyUsage picks up the new sign-in, and its 72 hours start then.",
+            confirm: "Open CodeRabbit")
+    }
+
+    /// Asks before Disconnect CodeRabbit… forgets MyUsage's copy of the sign-in.
+    ///
+    /// - Returns: Whether the owner chose Disconnect.
+    static func confirmsDisconnect() -> Bool {
+        ask("Disconnect CodeRabbit?",
+            text: "MyUsage forgets its copy of your CodeRabbit sign-in, the account it shows and its last reading. CodeRabbit stays signed in, in Chrome too. To connect again, press Use Chrome Sign-In.",
+            confirm: "Disconnect", destructive: true)
+    }
+
+    /// Shows one alert with a confirming button and Cancel, in front of other apps.
+    private static func ask(_ title: String, text: String, confirm: String, destructive: Bool = false) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.addButton(withTitle: confirm).hasDestructiveAction = destructive
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+}
+
 @main enum MyUsageApp {
     @MainActor static func main() {
         // The installer runs the app this way, without a menu bar item, when an earlier identifier's data moves in.

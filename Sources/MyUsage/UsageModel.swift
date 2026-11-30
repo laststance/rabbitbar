@@ -77,7 +77,8 @@ struct UsageReadDiagnostic {
 ///
 /// It reaches the session through one call, ``UsageSession/read(_:)``, and never sees a cookie. Reads start when
 /// the popover opens, when the owner presses Refresh or a sign-in button, on the 30-minute schedule, after the Mac
-/// wakes, and every 3 seconds while MyUsage waits for a sign-in in Chrome. Only one read runs at a time.
+/// wakes, and every 3 seconds while MyUsage waits for a sign-in in Chrome, also the new one of Renew Sign-In…. Only
+/// one read runs at a time.
 @MainActor final class UsageModel: ObservableObject {
     /// The page CodeRabbit shows the same numbers on.
     static let dashboardURL = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!
@@ -107,6 +108,8 @@ struct UsageReadDiagnostic {
     @Published private(set) var readingSignIn = false
     /// True while MyUsage looks into Chrome every few seconds for a new sign-in.
     @Published private(set) var waitingForSignIn = false
+    /// True while that wait is the one of Renew Sign-In…: its checks take only a session other than the stored one.
+    @Published private(set) var renewing = false
     @Published private(set) var rate: RateReading?
     /// True when the reading on screen found no review activity in the window.
     @Published private(set) var noActivity = false
@@ -164,6 +167,9 @@ struct UsageReadDiagnostic {
     private var recordDateLagged = false
     /// The read a minute after a lone `current_record_date`.
     private var lagRetry: Task<Void, Never>?
+    /// When the stored sign-in ended as Renew Sign-In… began. A reading whose sign-in ends at another time comes from
+    /// a new sign-in, which ends the renewal.
+    private var renewingFrom: Date?
     /// True only while `onShowRequested` runs: the popover it reopens shows the result just read.
     private var reopeningAfterSignIn = false
     private var lastReadEnded: Date?
@@ -173,9 +179,17 @@ struct UsageReadDiagnostic {
     /// The sentence for the current state, or the waiting line while MyUsage looks for a new sign-in.
     var message: String {
         if waitingForSignIn, state.awaitsSignIn { return UsageState.waitingText }
+        // The renewal's wait runs while the stored sign-in still reads, so it says what to do in Chrome.
+        if renewing, state == .ready { return Self.renewalText }
         return state.message(showsReading: showsReading, savedThisSession: cacheFailure != nil,
                              enrolled: sessionStatus.enrolled)
     }
+
+    /// Shown while Renew Sign-In… waits for the new sign-in and the stored one still reads.
+    static let renewalText = "Sign out of CodeRabbit in Chrome and sign in again. Waiting for the new sign-in…"
+
+    /// Whether the … menu offers Disconnect CodeRabbit…: MyUsage holds an enrollment or an owner binding to forget.
+    var offersDisconnect: Bool { sessionStatus.enrolled || sessionStatus.owner != nil }
 
     /// Whether a reading is on screen.
     var showsReading: Bool { rate != nil || noActivity || activity != nil }
@@ -483,16 +497,19 @@ struct UsageReadDiagnostic {
             let start = DispatchTime.now().uptimeNanoseconds
             var code = ReadLogCode.cancelled
             var detail: String?
+            var writesLine = true
             // A cancelled read still performed a read. Coalesced callers never create another event.
             defer {
                 let elapsed = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-                self.recordDiagnostic(UsageReadDiagnostic(trigger: trigger, outcome: code, detail: detail,
-                                                          durationMilliseconds: elapsed, requestID: requestID,
-                                                          version: self.version))
+                if writesLine {
+                    self.recordDiagnostic(UsageReadDiagnostic(trigger: trigger, outcome: code, detail: detail,
+                                                              durationMilliseconds: elapsed, requestID: requestID,
+                                                              version: self.version))
+                }
             }
             let result = await session.read(trigger)
             guard owner == self.generation else { return }
-            (code, detail) = self.receive(result)
+            if let fields = self.receive(result) { (code, detail) = fields } else { writesLine = false }
             self.lastReadEnded = self.now()
             self.busy = false
             self.readingSignIn = false
@@ -508,23 +525,29 @@ struct UsageReadDiagnostic {
             // matter: it found the session, or it ended in a state that waits for the owner.
             let again = self.checkAgainAfterRead && self.mayLookAgain
             self.checkAgainAfterRead = false
-            if again { self.load(.waiting) }
+            if again { self.load(self.renewing ? .renew : .waiting) }
         }
         task = started
         return started
     }
 
-    /// Applies one read's outcome and returns what the log line says about it.
-    private func receive(_ result: SessionRead) -> (ReadLogCode, String?) {
-        // A read that ended makes the read again after a lone `current_record_date` moot.
-        lagRetry?.cancel()
-        lagRetry = nil
+    /// Applies one read's outcome and returns what the log line says about it, or `nil` for a read that writes none.
+    private func receive(_ result: SessionRead) -> (ReadLogCode, String?)? {
+        // A read that ended makes the read again after a lone `current_record_date` moot. A check of Renew
+        // Sign-In… that found nothing new asked CodeRabbit nothing, so that read stays planned.
+        if case .noNewSession = result.outcome {} else {
+            lagRetry?.cancel()
+            lagRetry = nil
+        }
         sessionStatus = result.status
         signedInUntil = result.status.signedInUntil
         switch result.outcome {
         case .superseded:
             // The session changed under this read, so it wrote nothing and what is on screen stays.
             return (.superseded, nil)
+        case .noNewSession:
+            // A check of Renew Sign-In… found nothing new: it sent nothing, changed nothing and writes no line.
+            return nil
         case .ready(let reading, let account, let organization):
             recordDateLagged = false
             return (accept(reading, account: account, organization: organization), nil)
@@ -612,7 +635,8 @@ struct UsageReadDiagnostic {
         retryAfter = nil
         canRecordVisibleRate = rate != nil
         state = .ready
-        endWait()
+        // A renewal waits on while the reading comes from the sign-in it set out to replace.
+        if !renewing || signedInUntil != renewingFrom { endWait() }
         // A failed commit clears the old comparison before the new reading becomes visible.
         persist()
         show(snapshot)
@@ -646,6 +670,92 @@ struct UsageReadDiagnostic {
             guard self.readsWithoutThePress else { return }
             self.beginWait()
         }
+    }
+
+    /// Renew Sign-In…, after the owner confirmed it: opens CodeRabbit in Google Chrome, where the owner signs out and
+    /// signs in again, and checks every 3 seconds for two minutes for the new sign-in. Called by the … menu.
+    ///
+    /// It is the manual form of issue #5: MyUsage sends no sign-out of its own, because the round trip after one was
+    /// never tested by hand. Each check takes only a session whose value differs from the stored one, so the stored
+    /// sign-in, which keeps reading meanwhile, does not end the wait. The wait ends at its deadline as after Sign In to
+    /// CodeRabbit.
+    ///
+    /// - Returns: The task that opens Chrome. The wait runs on after it.
+    @discardableResult func renewSignIn() -> Task<Void, Never> {
+        Task { [weak self] in
+            guard let self, await self.open(Self.dashboardURL) else { return }
+            // As after Sign In to CodeRabbit: a state that only Use Chrome Sign-In may read in gets no checks.
+            guard self.readsWithoutThePress else { return }
+            self.beginWait(.renew)
+        }
+    }
+
+    /// Disconnect CodeRabbit…, after the owner confirmed it: forgets MyUsage's stored sign-in, the owner binding and
+    /// the saved reading, and shows the first launch again. CodeRabbit stays signed in, in Chrome too.
+    ///
+    /// It does what the README's reset command does, without a relaunch (issue #5). The running read is dropped
+    /// first, and reads asked for meanwhile join the disconnect. When the Keychain keeps the sign-in nothing is
+    /// forgotten, the notice says so and one log line names the Keychain's status. The popover is asked back on
+    /// screen afterwards, because the alert that asked may have closed it.
+    ///
+    /// - Returns: The disconnect. Await it to observe when its result was applied.
+    @discardableResult func disconnect() -> Task<Void, Never> {
+        let running = task
+        cancelRead()
+        endWait()
+        busy = true
+        runningTrigger = .remove
+        let owner = generation
+        let started = Task { [weak self, session] in
+            await running?.value
+            guard let self else { return }
+            let begun = DispatchTime.now().uptimeNanoseconds
+            var kept: String?
+            do { try await session.disconnect() } catch { kept = CodeRabbitSession.code(of: error) }
+            // What the session forgot is forgotten here too, even if a press took the read's place meanwhile.
+            if let kept {
+                let elapsed = (DispatchTime.now().uptimeNanoseconds - begun) / 1_000_000
+                self.recordDiagnostic(UsageReadDiagnostic(trigger: .remove, outcome: .unexpected,
+                                                          detail: "error=\(kept)", durationMilliseconds: elapsed,
+                                                          requestID: UUID(), version: self.version))
+            } else {
+                self.forgetSignIn()
+            }
+            guard owner == self.generation else { return }
+            self.busy = false
+            self.task = nil
+            self.runningTrigger = nil
+            self.reopeningAfterSignIn = true
+            self.onShowRequested?()
+            self.reopeningAfterSignIn = false
+            // Set after the popover came back, whose new visit would clear it.
+            self.notice = kept == nil ? "" : Self.disconnectKeptText
+        }
+        task = started
+        return started
+    }
+
+    /// The notice after a Disconnect CodeRabbit… whose sign-in the Keychain kept.
+    static let disconnectKeptText = "The Keychain kept the CodeRabbit sign-in, so nothing was disconnected. Choose Disconnect CodeRabbit… again, and allow the change if macOS asks."
+
+    /// Returns to the first launch after the session forgot its sign-in: the saved reading, the memory of another
+    /// account and every comparison go, as at a launch without a bound owner. Called by ``disconnect()``.
+    private func forgetSignIn() {
+        cache.discard()
+        defaults.removeObject(forKey: Self.otherAccountKey)
+        record = nil
+        visitAnchor = nil
+        displayedRate = nil
+        verifiedThisRun = false
+        hiddenForOtherAccount = false
+        cacheFailure = nil
+        retryAfter = nil
+        checkAgainAfterRead = false
+        sessionStatus = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)
+        signedInUntil = nil
+        state = .firstLaunch
+        endWait()
+        present()
     }
 
     /// Opens the official Personal Usage page in Google Chrome. Called by Open Personal Usage and Open CodeRabbit.
@@ -695,9 +805,13 @@ struct UsageReadDiagnostic {
 
     /// Looks into Chrome every 3 seconds for two minutes, until a session is found or the state stops waiting for
     /// one. After that, opening the popover and the schedule keep looking.
-    private func beginWait() {
+    ///
+    /// - Parameter look: The trigger of each check: `waiting`, or `renew` for the wait of Renew Sign-In….
+    private func beginWait(_ look: ReadTrigger = .waiting) {
         waitTask?.cancel()
         waitingForSignIn = true
+        renewing = look == .renew
+        renewingFrom = signedInUntil
         // Each look takes as long as its read, so the looks are counted and the time is measured as well.
         let deadline = now().addingTimeInterval(Self.waitStep * Double(Self.waitChecks))
         waitTask = Task { [weak self] in
@@ -711,11 +825,12 @@ struct UsageReadDiagnostic {
                     self.checkAgainAfterRead = true
                     continue
                 }
-                await self.load(.waiting).value
+                await self.load(look).value
                 guard !Task.isCancelled else { return }
             }
             guard let self, !Task.isCancelled else { return }
             self.waitingForSignIn = false
+            self.renewing = false
             self.waitTask = nil
         }
     }
@@ -724,6 +839,7 @@ struct UsageReadDiagnostic {
         waitTask?.cancel()
         waitTask = nil
         waitingForSignIn = false
+        renewing = false
     }
 
     // MARK: Settings

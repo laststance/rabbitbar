@@ -47,7 +47,7 @@ For each service MyUsage does the same three things: it takes a sign-in from Chr
 
 - It takes one cookie, `cr-session` for `app.coderabbit.ai`, and keeps it in the item with the account `cr-session`.
 - It sends three read-only `GET` requests to `https://app.coderabbit.ai/trpc/`: who the session belongs to, which organization is selected, and your own usage history. The `User-Agent` is `MyUsage/<version>`.
-- After your first press MyUsage looks in Chrome again by itself, without a prompt, when the session has ended and it waits for a newer one.
+- After your first press MyUsage looks in Chrome again by itself, without a prompt, when the session has ended and it waits for a newer one, and while **Renew Sign-In…** waits for your new sign-in.
 
 MyUsage shows CodeRabbit numbers only for the account it first saw, in the laststance organization. A sign-in for another account, or another organization selected in CodeRabbit, hides the reading.
 
@@ -76,7 +76,7 @@ CodeRabbit ends a web session 72 hours after you signed in, and MyUsage cannot s
 
 When the session has ended, the section shows your last reading dimmed, with its date, and **Sign In to CodeRabbit ↗**. The button opens the sign-in page in Google Chrome. After you signed in, MyUsage finds the new session by itself: it looks every 3 seconds for two minutes, and after that whenever you open the popover and at each background refresh.
 
-To restart the 72 hours at a moment that suits you, sign out of CodeRabbit in Chrome and sign in again. MyUsage picks up the new sign-in the same way. A **Renew Sign-In…** menu item that does this for you is planned ([issue #5](https://github.com/ryota-murakami/my-usage/issues/5)).
+To restart the 72 hours at a moment that suits you, choose **Renew Sign-In…** under that line of the **…** menu and confirm. MyUsage opens CodeRabbit in Google Chrome: sign out there, then sign in again. Meanwhile the section reads "Sign out of CodeRabbit in Chrome and sign in again. Waiting for the new sign-in…", your numbers keep coming from the stored sign-in, and MyUsage looks every 3 seconds, for two minutes, for a sign-in in Chrome that differs from the stored one. Once it finds one, the menu shows the new end. If the two minutes pass first, nothing changes; choose **Renew Sign-In…** again. MyUsage sends no sign-out of its own: that round trip has not been tested by hand yet ([issue #5](https://github.com/ryota-murakami/my-usage/issues/5)).
 
 The Console and Muse work differently: when one of their sign-ins has ended, the card says so, and MyUsage waits for you. Sign in in Chrome, then press **Add Account** or **Connect Muse**. When that press finds no sign-in in Chrome, or one that has ended, the section offers **Sign In to Claude Console ↗** or **Sign In to Muse ↗**. The first opens the Console's Billing page and the second `muse.ai`, both in Google Chrome. Sign in there, then press **Add Account** or **Connect Muse** again.
 
@@ -112,6 +112,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 
 - A card that could not be refreshed stays, dimmed, with **Not refreshed** beside its title and, under the title, one sentence that says what to do and the date of its last reading, so that VoiceOver reads them before the amounts. One account's failure does not change another account's card.
 - The **…** menu sets the look first. **Theme** is **Liquid Glass** (each section on a translucent card, the default) or **Classic** (the flat look and background up to 1.4). **Appearance** is the same as macOS, Light or Dark. **Frosted Background** blurs what lies behind the popover, and **Background Opacity** sets how much of it shows, from 100 % to 40 %; both belong to Liquid Glass, which also keeps the Console's line on adding another account in the tooltip of **Add Account**. Each meter has a gauge as wide as its card, blue for the Console and violet for Muse. Muse's weekly gauge turns orange from 70 % used and red from 90 %, and a credit's countdown turns orange in its last 72 hours.
+- CodeRabbit's items come first in the **…** menu: "CodeRabbit: signed in until …" with **Renew Sign-In…** under it while a sign-in is stored (see [The CodeRabbit sign-in lasts 72 hours](#the-coderabbit-sign-in-lasts-72-hours)), and **Disconnect CodeRabbit…** once MyUsage holds a sign-in (see [Another CodeRabbit account](#another-coderabbit-account)).
 - The **…** menu also has **Launch at Login**, **Dim Icon When a Sign-In Ends** (on at first), one **Remove …** item for each Console account, one **Disconnect Muse (…)** item for each Muse account and **Disconnect All Muse Accounts** while there are several, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. While a press of **Add Account** or **Connect Muse** runs, its section's items are off, because the press could store the account again. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
 
 ## States and log codes
@@ -127,7 +128,7 @@ The full path matters in zsh, where `log` alone is a command of the shell itself
 A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.3.0`.
 
 - `provider` is `coderabbit`, `claude_console` or `muse`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
-- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove` and `waiting`. `sign_in` is a press of one of the three buttons. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`.
+- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove`, `waiting` and `renew`. `sign_in` is a press of one of the three buttons. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`. `renew` is a look for the new sign-in of **Renew Sign-In…**; a look that finds no session in Chrome other than the stored one sends nothing and writes no line.
 - `outcome` is one of the log codes below. The Console and Muse write `ready`, `no_sign_in`, `sign_in_expired`, `permission_needed`, `chrome_data_blocked`, `format_changed`, `unavailable`, `offline` and `unexpected`.
 
 The table describes CodeRabbit's section. For the Console and Muse the same code means the same thing, the card or its section says what to do, and their rule names and statuses have [their own tables](#rules-and-statuses-of-the-console-and-muse).
@@ -259,7 +260,9 @@ It moves what earlier builds and their tests left in the Library and application
 
 ### Another CodeRabbit account
 
-MyUsage binds the first account it sees and never replaces it by itself. To bind another one, quit MyUsage from its **…** menu, then run:
+MyUsage binds the first account it sees and never replaces it by itself. To bind another one, choose **Disconnect CodeRabbit…** in the **…** menu and confirm. MyUsage deletes its stored sign-in, the account it is bound to and its saved reading, and starts again with **Use Chrome Sign-In**. CodeRabbit itself stays signed in, in Chrome too. Do the same before you remove MyUsage or go back to an earlier version. If macOS does not let MyUsage delete its Keychain item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
+
+The same reset works without opening MyUsage: quit it from its **…** menu, then run:
 
 ```sh
 defaults delete io.laststance.MyUsage confirmed-chrome-personal-owner

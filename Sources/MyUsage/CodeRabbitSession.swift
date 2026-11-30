@@ -23,6 +23,9 @@ enum ReadTrigger: String, Sendable {
     case remove
     /// A check while MyUsage waits for a sign-in in Chrome (session rule 5).
     case waiting
+    /// A check while Renew Sign-In… waits for the new sign-in. It takes only a session from Chrome whose value
+    /// differs from the stored one, and does not ask CodeRabbit about the stored one.
+    case renew
 }
 
 /// Why a valid session's reading is not shown: it is not the bound owner's, in laststance.
@@ -66,6 +69,9 @@ enum UsageOutcome: Equatable, Sendable {
     case unexpected(code: String)
     /// The stored session changed while this read was running, so it wrote nothing (session rule 12).
     case superseded
+    /// A check of Renew Sign-In… found no session in Chrome other than the stored one. Nothing was sent, and the
+    /// stored session stays.
+    case noNewSession
 }
 
 /// The facts about the session that the model shows or decides on, valid at the moment a read ends.
@@ -93,6 +99,10 @@ protocol UsageSession: AnyObject, Sendable {
     nonisolated var launchStatus: SessionStatus { get }
     /// Performs one read. The model starts at most one at a time.
     func read(_ trigger: ReadTrigger) async -> SessionRead
+    /// Forgets the stored session, the owner binding and the enrollment mark, for Disconnect CodeRabbit….
+    ///
+    /// - Throws: The Keychain's failure when it kept the stored session; then nothing was forgotten.
+    func disconnect() async throws
 }
 
 // MARK: - The three seams
@@ -218,8 +228,8 @@ enum TransportError: Error, Equatable {
 /// The read sequence is `session.getSession`, `session.getUser`, the account rules, then
 /// `rateLimit.reviewCapacityUserHistory`, and it stops at the first failure.
 ///
-/// The sign-out behind Renew Sign-In is not part of this version (issue #5): the actor sends no request other than
-/// the three reads. Session numbering (rule 12) is already in place, so a sign-out can be added without a race.
+/// Renew Sign-In… sends no sign-out (issue #5): the owner signs out and in again in Chrome, and a read with the
+/// trigger `renew` takes the new session. The actor sends no request other than the three reads.
 actor CodeRabbitSession: UsageSession {
     /// Preference key of the bound owner. Version 1.1.1 wrote the same key, so an upgrade keeps its owner.
     static let ownerKey = "confirmed-chrome-personal-owner"
@@ -260,6 +270,8 @@ actor CodeRabbitSession: UsageSession {
     private var rejected: Set<String> = []
     /// ``ChromeSessionStore/stamp()`` at the last scan that found nothing usable.
     private var idleStamp: String?
+    /// ``ChromeSessionStore/stamp()`` at the last check of Renew Sign-In… that found no new session.
+    private var renewalStamp: String?
 
     /// Creates the session and performs the launch duties, which need no waiting.
     ///
@@ -362,7 +374,7 @@ actor CodeRabbitSession: UsageSession {
             waitOutcome = nil
         }
         // Outside the wait every read is a new scan, so earlier rejections no longer count.
-        if trigger != .waiting { rejected.removeAll() }
+        if trigger != .waiting, trigger != .renew { rejected.removeAll() }
         var pass = Pass(number: number, deadline: now().addingTimeInterval(Self.readLimit))
 
         // The stored copy is used first. Without a bound owner there must be none, so it is never tried.
@@ -371,6 +383,11 @@ actor CodeRabbitSession: UsageSession {
             do { stored = try vault.load() }
             catch VaultError.locked { return .permissionNeeded }
             catch { return .unexpected(code: Self.code(of: error)) }
+            // Renew Sign-In… waits for another session while the stored one still reads: CodeRabbit is not asked
+            // about the stored one, and Chrome is searched for a session with another value.
+            if trigger == .renew, let stored {
+                return await scan(interactive: false, waiting: false, pass: &pass, replacing: stored.value)
+            }
             if let stored {
                 switch await usage(with: stored, pass: &pass) {
                 case .finished(.differentAccount(let mismatch, _)):
@@ -386,7 +403,7 @@ actor CodeRabbitSession: UsageSession {
                 }
             }
         }
-        return await scan(interactive: interactive, waiting: trigger == .waiting, pass: &pass)
+        return await scan(interactive: interactive, waiting: trigger == .waiting || trigger == .renew, pass: &pass)
     }
 
     /// Runs the three requests for the session MyUsage has stored, or has just stored.
@@ -422,9 +439,14 @@ actor CodeRabbitSession: UsageSession {
     ///   - stored: The stored session's value and why it does not pass, when this read already found it valid with
     ///     another organization selected. It is not validated again, and it decides the outcome when nothing else
     ///     passes.
+    ///   - replacing: The stored session's value, for a check of Renew Sign-In…. It is not validated, and when no
+    ///     other session passes the check ends in ``UsageOutcome/noNewSession``.
     private func scan(interactive: Bool, waiting: Bool, pass: inout Pass,
-                      stored: (value: String, mismatch: AccountMismatch)? = nil) async -> UsageOutcome {
+                      stored: (value: String, mismatch: AccountMismatch)? = nil,
+                      replacing: String? = nil) async -> UsageOutcome {
         let stamp = chrome.stamp()
+        // As rule 5 does for the wait: a store Chrome has not written since the last check is not copied again.
+        if replacing != nil, let stamp, stamp == renewalStamp { return .noNewSession }
         // Session rule 5: while waiting, a store Chrome has not written since the last look is not copied again.
         if waiting, let stamp, stamp == idleStamp {
             return stored.map { .differentAccount($0.mismatch) } ?? nothingUsable
@@ -455,6 +477,7 @@ actor CodeRabbitSession: UsageSession {
         // Why the sessions seen so far do not pass, the stored one included.
         var mismatch = stored?.mismatch
         var tried: Set<String> = stored.map { [$0.value] } ?? []
+        if let replacing { tried.insert(replacing) }
         for candidate in candidates {
             // Each session is validated at most once per scan, and a rejected one not again during a wait.
             guard !rejected.contains(candidate.value), tried.insert(candidate.value).inserted else { continue }
@@ -487,12 +510,18 @@ actor CodeRabbitSession: UsageSession {
         if owner == nil, Set(passing.map(\.user.account)).count > 1 { return .differentAccount(.twoAccounts) }
         guard let chosen = passing.first else {
             if let mismatch { return .differentAccount(mismatch) }
+            // The stored session still stands, so a renewal's check that found nothing new changes nothing.
+            if replacing != nil {
+                renewalStamp = stamp
+                return .noNewSession
+            }
             // Only a Chrome without any session lets the wait skip its files until Chrome writes them. A session
             // the server rejected can sit beside a profile that could not be read, so the wait looks again (#8).
             idleStamp = candidates.isEmpty ? stamp : nil
             return nothingUsable
         }
         idleStamp = nil
+        renewalStamp = nil
         if let failure = store(chosen.credential, pass: &pass) { return failure }
         if owner == nil { bind(chosen.user.account) }
         switch await history(with: chosen.credential, user: chosen.user, pass: &pass) {
@@ -649,6 +678,28 @@ actor CodeRabbitSession: UsageSession {
         defaults.set(account, forKey: Self.ownerKey)
     }
 
+    /// Disconnect CodeRabbit…: forgets the stored session, the owner binding and the enrollment mark, as the
+    /// README's reset command and the next launch would. CodeRabbit itself is not signed out.
+    ///
+    /// Called by `UsageModel`, which lets a running read end first. The session number advances, so a read that is
+    /// still on its way writes nothing more (session rule 12). The Keychain item goes first: when the Keychain keeps
+    /// it, nothing else is forgotten and the owner can choose Disconnect again.
+    ///
+    /// - Throws: ``VaultError`` when the Keychain kept the stored session.
+    func disconnect() throws {
+        try vault.delete()
+        defaults.removeObject(forKey: Self.ownerKey)
+        defaults.removeObject(forKey: Self.enrollmentKey)
+        owner = nil
+        enrolled = false
+        expiry = nil
+        number += 1
+        retryAfter = nil
+        rejected.removeAll()
+        idleStamp = nil
+        renewalStamp = nil
+    }
+
     // MARK: Helpers
 
     /// MyUsage's own `User-Agent`: the app name and its version, nothing else.
@@ -663,7 +714,8 @@ actor CodeRabbitSession: UsageSession {
     }
 
     /// A log-safe name for an error: its seam's own code, or the error domain and number. Never its description.
-    private static func code(of error: Error) -> String {
+    /// `UsageModel` uses it for a Disconnect CodeRabbit… that the Keychain refused.
+    static func code(of error: Error) -> String {
         switch error {
         case VaultError.locked: return "keychain:locked"
         case VaultError.failed(let code): return code
