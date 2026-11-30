@@ -38,8 +38,10 @@ enum MuseUsage {
     /// The longest signed-in page a discovery accepts. A longer one is cut off while it arrives, and the search
     /// ends as `muse_action`: no build's page is that long.
     static let pageByteLimit = 2 * 1024 * 1024
-    /// The most script text one discovery reads before it gives up, the settings module's files included. It is
-    /// checked after each batch, before the batch is searched.
+    /// The script text after which a discovery gives up, the settings module's files included. It is checked
+    /// after each batch, before the batch is searched, so a search downloads at most this much and one more batch
+    /// of 16 MB. A stricter cap would have to split it among the files fetched together and skip files of a
+    /// normal size.
     static let discoveryByteLimit = 8 * 1024 * 1024
 
     /// The words of the Muse section.
