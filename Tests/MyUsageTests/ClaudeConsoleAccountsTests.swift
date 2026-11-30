@@ -34,6 +34,12 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         json(#"{"account": {"email_address": "\#(email)"}}"#)
     }
 
+    /// The Console's 403 for a sign-in it no longer accepts, in the shape public reports of its errors show.
+    private func endedSession() -> HTTPReply {
+        json(#"{"type": "error", "error": {"type": "permission_error", "message": "Invalid authorization", "details": {"error_visibility": "user_facing", "error_code": "account_session_invalid"}}}"#,
+             status: 403)
+    }
+
     /// A transport that answers by sign-in and path; anything else is a 404.
     private func transport(_ routes: [String: HTTPReply]) -> ScriptedSiteTransport {
         ScriptedSiteTransport { request in
@@ -228,6 +234,24 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(outcome.result, .signInEnded)
         XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .signInExpired, detail: nil)])
         XCTAssertEqual(outcome.snapshot, ProviderSnapshot())
+        XCTAssertEqual(fakes.secrets.accounts, [])
+    }
+
+    // Value: protects=a press whose credits request the Console refuses with the code of an ended session says
+    //   that the sign-in in Chrome ended, with the way to sign in again; fails_when=the press says the sign-in has
+    //   no organization whose billing it can read; why_new=issue #16; seam=none; no_claim=that the Console sends
+    //   this undocumented code at a press
+    func testAPressWhoseCreditsAreRefusedForAnEndedSessionSaysTheSignInEnded() async {
+        // Arrange: the list answers, and the credits of its one organization are refused for an ended session.
+        let fakes = make(sessions: [session("a")], transport: transport([
+            "\(cookieA) /api/organizations": organizations(orgA),
+            "\(cookieA) /api/organizations/\(orgA)/prepaid/credits": endedSession()]))
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .signInEnded)
         XCTAssertEqual(fakes.secrets.accounts, [])
     }
 
@@ -466,6 +490,26 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(problems, [.accessDenied, .signInEnded, .unavailable(status: "503")])
+    }
+
+    // Value: protects=a refused credits request whose body names an ended session reads as an ended sign-in
+    //   without a second request; fails_when=every ended session costs a request for the organization list, or the
+    //   code is not read and a list that still answers turns the card into "cannot read billing"; why_new=issue
+    //   #16; seam=none; no_claim=that the Console keeps sending this undocumented code (without it the list is
+    //   asked as before, see testAForbiddenAnswerIsToldApartByTheOrganizationList)
+    func testARefusalThatNamesAnEndedSessionReadsAsEndedWithoutASecondRequest() async {
+        // Arrange: a's credits are refused for an ended session; its organization list would still answer.
+        let (fakes, scripted) = await twoAccounts(["\(cookieA) /api/organizations/\(orgA)/prepaid/credits": endedSession()])
+        let sentByThePress = scripted.requests.count
+
+        // Act
+        let outcome = await fakes.accounts.refresh(.refresh, now: fakes.clock.now)
+
+        // Assert
+        let sentWithSignInA = scripted.requests.dropFirst(sentByThePress)
+            .filter { $0.value(forHTTPHeaderField: "Cookie") == cookieA }.map { $0.url?.path ?? "" }
+        XCTAssertEqual(outcome.snapshot.problems[orgA], .signInEnded)
+        XCTAssertEqual(sentWithSignInA, ["/api/organizations/\(orgA)/prepaid/credits"])
     }
 
     // Value: protects=a bot-challenge page reads as unavailable, never as an ended sign-in; fails_when=a

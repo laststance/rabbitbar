@@ -295,6 +295,19 @@ enum ClaudeConsole {
     static func isRefusal(_ body: Data) -> Bool {
         (try? JSONSerialization.jsonObject(with: body)) is [String: Any]
     }
+
+    /// Whether the body of a 403 names `account_session_invalid` in `error.details.error_code`, the code the
+    /// Console gives a sign-in it no longer accepts.
+    ///
+    /// The field is not documented. ``ClaudeConsoleAccounts`` reads it so that an ended sign-in needs no second
+    /// request to be told from missing billing access. A refusal without it says nothing either way, and the
+    /// organization list is asked as before.
+    static func namesEndedSession(_ body: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let error = object["error"] as? [String: Any],
+              let details = error["details"] as? [String: Any] else { return false }
+        return details["error_code"] as? String == "account_session_invalid"
+    }
 }
 
 // MARK: - Accounts
@@ -599,7 +612,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
         case .problem(let problem):
             return .problem(problem)
         case .forbidden:
-            // A 403 can mean an ended sign-in or a sign-in without billing access; the list tells them apart.
+            // A 403 that names no ended session can mean an ended sign-in or a sign-in without billing access;
+            // the list tells them apart.
             guard isStored(account.id) else { return nil }
             switch await get(ClaudeConsole.organizationsRequest(cookie: cookie, userAgent: userAgent),
                              limit: Self.requestLimit) {
@@ -631,9 +645,9 @@ actor ClaudeConsoleAccounts: QuotaSource {
 
     private enum Fetch {
         case body(Data)
-        /// 401: the sign-in was rejected.
+        /// 401, or a 403 that names an ended session: the sign-in was rejected.
         case rejected
-        /// 403: rejected for the list, possibly "no billing access" for credits.
+        /// Any other 403 of the Console's own: rejected for the list, possibly "no billing access" for credits.
         case forbidden
         case problem(QuotaProblem)
     }
@@ -655,7 +669,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
         case 403:
             // The Console words its own refusal as JSON. Any other 403 comes from the network in front of it
             // and says nothing about the sign-in.
-            return ClaudeConsole.isRefusal(reply.body) ? .forbidden : .problem(.unavailable(status: "403"))
+            guard ClaudeConsole.isRefusal(reply.body) else { return .problem(.unavailable(status: "403")) }
+            // A refusal that names an ended session rejects the sign-in, as a 401 does. Any other one may be
+            // missing billing access, which only a second request can tell.
+            return ClaudeConsole.namesEndedSession(reply.body) ? .rejected : .forbidden
         case 429:
             if let account {
                 retryAfter[account] = CodeRabbitSession.retryDate(reply.header("Retry-After"), now: clock())
