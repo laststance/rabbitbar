@@ -106,7 +106,7 @@ echo "check: --help exits 0 and names the flags, the variables and the codes" >&
 run_install --help
 [[ "$status" -eq 0 ]] || fail "--help exited $status, expected 0"
 for word in --open --carry-over-from MYUSAGE_SIGN_IDENTITY MYUSAGE_INSTALL_DIR UNKNOWN_OPTION DESTINATION_OCCUPIED \
-    STILL_RUNNING CARRY_OVER_FAILED RELAUNCH_FAILED ADHOC_SIGNING PREVIOUS_LEFT_BEHIND; do
+    STILL_RUNNING PROCESS_CHECK_FAILED CARRY_OVER_FAILED RELAUNCH_FAILED ADHOC_SIGNING PREVIOUS_LEFT_BEHIND; do
     grep -q -- "$word" "$work/out" || fail "--help does not name $word"
 done
 
@@ -136,6 +136,21 @@ grep -q "(DESTINATION_OCCUPIED)" "$work/err" || fail "stderr does not report DES
 [[ ! -e "$dir/MyUsage.app/Contents/MacOS" ]] || fail "the other bundle was replaced"
 # The hint to move its data would be an invitation to delete another app's.
 grep -q -- "--carry-over-from" "$work/err" && fail "the installer offered to move the data of another app"
+
+echo "check: a pgrep that fails stops the install with PROCESS_CHECK_FAILED and replaces nothing" >&2
+dir="$(mktemp -d "$work/pgrep.XXXXXX")"
+make_standin_bundle "$dir"
+before="$(bundle_fingerprint "$dir/MyUsage.app")"
+# pgrep's own error (status 3), not "no process": it must never pass for "MyUsage has quit".
+printf '#!/bin/sh\nexit 3\n' >"$work/bin/pgrep"
+chmod +x "$work/bin/pgrep"
+export FAKE_OPEN_LOG="$work/open-pgrep.log"
+MYUSAGE_INSTALL_DIR="$dir" run_install
+rm -f "$work/bin/pgrep"
+[[ "$status" -eq 1 ]] || fail "PROCESS_CHECK_FAILED case exited $status, expected 1"
+grep -q "(PROCESS_CHECK_FAILED)" "$work/err" || fail "stderr does not report PROCESS_CHECK_FAILED"
+[[ "$(bundle_fingerprint "$dir/MyUsage.app")" == "$before" ]] || fail "the bundle was replaced although pgrep failed"
+[[ ! -s "$work/out" ]] || fail "PROCESS_CHECK_FAILED case printed on stdout"
 
 echo "check: a MyUsage that ignores SIGTERM stops the install with STILL_RUNNING" >&2
 dir="$(mktemp -d "$work/still.XXXXXX")"
