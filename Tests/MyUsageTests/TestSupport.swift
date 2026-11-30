@@ -18,11 +18,22 @@ extension XCTestCase {
     }
 
     /// Creates an isolated preferences suite that is removed at teardown.
-    func isolatedDefaults() -> UserDefaults {
-        let suite = "MyUsageTests." + UUID().uuidString
-        let store = UserDefaults(suiteName: suite)!
-        addTeardownBlock { store.removePersistentDomain(forName: suite) }
-        return store
+    func isolatedDefaults() -> UserDefaults { UserDefaults(suiteName: isolatedSuite())! }
+
+    /// Names a preferences suite of its own for a test, and removes it with its file at teardown.
+    ///
+    /// The name is a path, so the suite's file is written to a temporary folder. A suite with a bare name keeps its
+    /// file in `~/Library/Preferences`, and removing the domain only empties that file.
+    func isolatedSuite() -> String {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("MyUsageTests-" + UUID().uuidString)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let suite = folder.appendingPathComponent("preferences").path
+        addTeardownBlock {
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+            CFPreferencesAppSynchronize(suite as CFString)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        return suite
     }
 
     /// Loads one synthetic response body from `Fixtures/`.

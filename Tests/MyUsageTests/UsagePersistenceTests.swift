@@ -100,10 +100,7 @@ private struct UnregisteredLoginItem: LoginItemService {
 
     /// Creates preferences that can be made to fail their commit, removed at teardown.
     private func unwritablePreferences() throws -> UnwritablePreferences {
-        let suite = "MyUsageTests." + UUID().uuidString
-        let store = try XCTUnwrap(UnwritablePreferences(suiteName: suite))
-        addTeardownBlock { store.removePersistentDomain(forName: suite) }
-        return store
+        try XCTUnwrap(UnwritablePreferences(suiteName: isolatedSuite()))
     }
 
     /// The record, grant and boot values as they stand in `defaults`, standing in for what is on disk.
