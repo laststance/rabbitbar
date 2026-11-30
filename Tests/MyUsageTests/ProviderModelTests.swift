@@ -311,6 +311,63 @@ private final class DiagnosticSink {
         XCTAssertLessThanOrEqual(long - short, 20)
     }
 
+    /// What VoiceOver reads of a view, element by element in its order, taken from SwiftUI's accessibility tree.
+    ///
+    /// SwiftUI builds the tree only while an assistive app asks for it, so the helper sets the attribute that
+    /// VoiceOver sets on an app, and takes it back at teardown. A date of the last reading reads `Last reading …`,
+    /// because its words depend on the Mac's time zone.
+    private func spokenOrder(of view: some View) -> [String] {
+        _ = NSApplication.shared
+        // The setter is deprecated in name only; it is what an assistive app still sends.
+        let setter = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        NSApp.perform(setter, with: NSNumber(value: true), with: "AXEnhancedUserInterface")
+        addTeardownBlock { @MainActor in
+            NSApp.perform(setter, with: NSNumber(value: false), with: "AXEnhancedUserInterface")
+        }
+        let hosting = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 400), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        var spoken: [String] = []
+        func walk(_ element: NSObject) {
+            // SwiftUI's nodes answer the accessibility messages without declaring the protocol, so they are sent by name.
+            func ask(_ message: String) -> Any? { element.perform(NSSelectorFromString(message))?.takeUnretainedValue() }
+            let label = ask("accessibilityLabel") as? String ?? ""
+            let words = label.isEmpty ? (ask("accessibilityValue") as? String ?? "") : label
+            if !words.isEmpty { spoken.append(words.hasPrefix("Last reading ") ? "Last reading …" : words) }
+            for case let child as NSObject in ask("accessibilityChildren") as? [Any] ?? [] { walk(child) }
+        }
+        walk(hosting)
+        return spoken
+    }
+
+    // Value: protects=VoiceOver reads that a card could not be refreshed, what to do and the date of its last
+    //   reading before its amounts; fails_when=the amounts are read first, as if they were current; why_new=issue
+    //   #16, from the outside design review of #15; seam=SwiftUI's accessibility tree; no_claim=VoiceOver's own
+    //   speech and the drawn colours
+    func testACardThatCouldNotBeRefreshedSaysSoBeforeItsAmounts() {
+        // Arrange
+        let clock = Date(timeIntervalSince1970: 1_796_000_000)
+        let card = QuotaCard(id: "a", title: "fake-account@example.invalid", badge: "Fake",
+                             lines: [.meter(label: "Fake credit", usedPercent: 25, value: "$75.00 left",
+                                            ends: Date(timeIntervalSince1970: 1_796_600_000), kind: .credit),
+                                     .amount(label: "Balance", value: "$1.00")],
+                             retrieved: clock)
+        let view = QuotaCardView(card: card, problem: .signInEnded, clock: clock, provider: "Fake Provider",
+                                 button: "Add Account")
+            .frame(width: 300)
+
+        // Act
+        let spoken = spokenOrder(of: view)
+
+        // Assert
+        XCTAssertEqual(spoken, ["fake-account@example.invalid", "Not refreshed", "Fake",
+                                "Sign-in ended. Sign in in Chrome, then press Add Account.", "Last reading …",
+                                "Fake credit, $75.00 left, 25% used, ends in 6d 22h", "Balance, $1.00"])
+    }
+
     // Value: protects=an organization's name has a line of its own under a long address, so it is not cut short with
     //   it; fails_when=the line is not drawn, or shares the title's line; why_new=issue #16; seam=none; no_claim=the
     //   drawn text itself (its height only)

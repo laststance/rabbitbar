@@ -154,21 +154,31 @@ struct QuotaCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            // A card without a title and a badge, such as Muse's when the plan is not known, has no title row.
-            if !card.title.isEmpty || !(card.badge ?? "").isEmpty {
+            // A card without a title, a badge and a state, such as Muse's when the plan is not known, has no title row.
+            if !card.title.isEmpty || !(card.badge ?? "").isEmpty || problem != nil {
                 HStack(spacing: 6) {
                     Text(card.title)
                         .font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
+                        .opacity(Self.opacity(of: problem))
+                    // The state of a card that could not be refreshed stands beside its title at full strength, so
+                    // that eye and VoiceOver meet it before the amounts.
+                    if problem != nil {
+                        Text(Self.notRefreshed)
+                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(.orange)
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .background(Capsule().fill(Color.orange.opacity(0.18)))
+                            .fixedSize()
+                    }
                     Spacer(minLength: 4)
                     if let badge = card.badge, !badge.isEmpty {
                         Text(badge)
                             .font(.system(size: 10, weight: .semibold)).foregroundStyle(accent.color)
                             .padding(.horizontal, 6).padding(.vertical, 1)
                             .background(Capsule().fill(accent.color.opacity(0.14)))
+                            .opacity(Self.opacity(of: problem))
                     }
                 }
-                .opacity(Self.opacity(of: problem))
             }
             // The line that tells two cards with one title apart has a line of its own, so that a long title does
             // not cut it short.
@@ -178,14 +188,7 @@ struct QuotaCardView: View {
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     .opacity(Self.opacity(of: problem))
             }
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(card.lines.enumerated()), id: \.offset) { _, line in
-                    row(line)
-                }
-            }
-            // A card that could not be refreshed is drawn dimmed, title and rows alike, and stays legible. The
-            // sentence under it, which says what to do, keeps its full strength.
-            .opacity(Self.opacity(of: problem))
+            // What to do and the date of the last reading come before the amounts they speak about.
             if let problem {
                 Text(ProviderModel.caption(for: problem, provider: provider, button: button))
                     .font(.caption).foregroundStyle(.secondary)
@@ -193,6 +196,14 @@ struct QuotaCardView: View {
                 Text("Last reading \(card.retrieved.formatted(date: .abbreviated, time: .shortened))")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(card.lines.enumerated()), id: \.offset) { _, line in
+                    row(line)
+                }
+            }
+            // A card that could not be refreshed is drawn dimmed, title and rows alike, and stays legible. Its
+            // state, and the sentence that says what to do, keep their full strength.
+            .opacity(Self.opacity(of: problem))
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .contain)
@@ -242,6 +253,9 @@ struct QuotaCardView: View {
             .accessibilityLabel("\(label), \(value)")
         }
     }
+
+    /// The state beside the title of a card that could not be refreshed.
+    static let notRefreshed = "Not refreshed"
 
     /// How strongly a card's title and rows are drawn: fully while the card reads, at 60 % once it could not be
     /// refreshed, as the CodeRabbit section draws a reading it can no longer refresh.
