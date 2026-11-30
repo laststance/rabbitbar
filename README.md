@@ -283,6 +283,8 @@ The tests use synthetic responses and fakes for Chrome, the Keychain and the net
 - Claude Console: open **Settings → Billing** at `platform.claude.com` and compare the balance, and each grant's name, remaining amount and end date.
 - Muse: open **Settings → General → Usage** in Muse and compare the plan, the used share and the reset date.
 
+`./Scripts/manual-checks.sh` walks the owner through all of these and the other manual checks of [#14](https://github.com/ryota-murakami/my-usage/issues/14) and [#7](https://github.com/ryota-murakami/my-usage/issues/7), one step at a time, and posts the results to the two issues. It installs MyUsage for real, carries over the data of the previous identifier and cleans what it left, so only the owner runs it, on their own Mac. It reads MyUsage's log lines and the labels of its Keychain items, never a cookie or a password, and keeps its answers in `~/Library/Application Support/MyUsage Manual Checks/` so that a stopped run resumes.
+
 To see the popover in every state without a sign-in, draw them to PNG files:
 
 ```sh
