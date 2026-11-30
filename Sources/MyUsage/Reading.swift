@@ -8,12 +8,27 @@ import Foundation
 struct RateReading: Codable, Equatable {
     /// Text of the refill card when the window held neither an event nor a transition.
     static let noActivityText = "No review activity in the last 7 days"
+    /// Text in place of the bar in the highest band, which has no threshold.
+    static let highestBandText = "Highest band · no threshold"
+
+    /// What the refill card draws under its count line.
+    enum Gauge: Equatable {
+        /// A bar filled to the share of the band used, from 0 to 100.
+        case share(Double)
+        /// A note in place of the bar. The official card draws a full bar in the highest band, which can read as
+        /// "all used" (#8).
+        case highestBand
+    }
 
     let hourly: Double
     let used: Int
     let threshold: Int?
     let percent: Double?
     let observed: String?
+
+    /// What the refill card draws under the count line: the share of a bounded band, or the highest band's note.
+    /// ``PopoverView`` draws it.
+    var gauge: Gauge { percent.map(Gauge.share) ?? .highestBand }
 
     var isValid: Bool {
         guard hourly.isFinite, hourly >= 0, used >= 0 else { return false }

@@ -366,9 +366,16 @@ struct PopoverView: View {
                     }
                 }
                 .font(.system(size: 11.5))
-                // An open-ended band has no threshold, so its bar is full, as on the official card.
-                ProgressView(value: rate.percent ?? 100, total: 100)
-                    .tint(.secondary).controlSize(.small).accessibilityHidden(true)
+                switch rate.gauge {
+                case .share(let percent):
+                    ProgressView(value: percent, total: 100)
+                        .tint(.secondary).controlSize(.small).accessibilityHidden(true)
+                case .highestBand:
+                    // No threshold to measure against: a note, where a full bar could read as "all used".
+                    Label(RateReading.highestBandText, systemImage: "arrow.up.to.line")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("MyUsage.highestBand")
+                }
                 if detail == .refill, let threshold = rate.threshold {
                     Text("\(rate.used) included reviews count toward the current refill-rate band’s threshold of \(threshold).")
                         .font(.caption).foregroundStyle(.secondary)

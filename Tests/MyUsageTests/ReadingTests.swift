@@ -52,6 +52,22 @@ final class ReadingTests: XCTestCase {
         XCTAssertEqual(text, expected)
     }
 
+    // Value: protects=the highest band draws a note in place of a full bar, so it cannot read as "all used", and
+    //   a bounded band keeps its bar; fails_when=the open-ended band gets a full bar again; why_new=decision on #8;
+    //   seam=none; no_claim=how the note looks in each theme (the drawn states show it)
+    func testTheHighestBandDrawsANoteInPlaceOfAFullBar() {
+        // Arrange
+        let highest = RateReading(hourly: 4, used: 83, threshold: nil, percent: nil, observed: nil)
+        let bounded = RateReading(hourly: 10, used: 45, threshold: 50, percent: 90, observed: nil)
+
+        // Act
+        let gauges = [highest.gauge, bounded.gauge]
+
+        // Assert
+        XCTAssertEqual(gauges, [.highestBand, .share(90)])
+        XCTAssertEqual(RateReading.highestBandText, "Highest band · no threshold")
+    }
+
     // MARK: Records written by 1.1.1
 
     func testARateSavedBy111StillDecodesWithItsThresholdAndPercentage() throws {
