@@ -1033,6 +1033,11 @@ struct URLSessionTransport: HTTPTransport {
     /// What CodeRabbit's transport may do: read-only requests to its web app (session rule 7).
     static let codeRabbitRules = [Rule(host: CodeRabbitUsage.host, methods: ["GET"])]
 
+    /// The longest body a request without its own limit may have: Muse's 8 MB, the largest limit the README names.
+    ///
+    /// A reply that grows without end, from a broken or hostile server, is never held in memory whole (#8).
+    static let defaultMaxBytes = 8 * 1024 * 1024
+
     private let session: URLSession
     private let rules: [Rule]
 
@@ -1056,7 +1061,7 @@ struct URLSessionTransport: HTTPTransport {
     }
 
     func send(_ request: URLRequest, timeout: TimeInterval) async throws -> HTTPReply {
-        try await send(request, timeout: timeout, maxBytes: nil)
+        try await send(request, timeout: timeout, maxBytes: Self.defaultMaxBytes)
     }
 
     func send(_ request: URLRequest, timeout: TimeInterval, maxBytes: Int?) async throws -> HTTPReply {
@@ -1073,13 +1078,10 @@ struct URLSessionTransport: HTTPTransport {
         let outgoing = request
         // URLSession's own timeout counts idle time only, so a second task ends a response that trickles in.
         return try await withThrowingTaskGroup(of: HTTPReply.self) { group in
+            // A request without its own limit still has the default one.
+            let maxBytes = maxBytes ?? Self.defaultMaxBytes
             group.addTask { [session] in
-                guard let maxBytes else {
-                    let (body, response) = try await session.data(for: outgoing)
-                    guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-                    return Self.reply(from: http, body: body)
-                }
-                // With a limit the body is read as it arrives, so an oversized one is never held whole.
+                // The body is read as it arrives, so an oversized one is never held whole.
                 let (bytes, response) = try await session.bytes(for: outgoing)
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
                 var body = Data()

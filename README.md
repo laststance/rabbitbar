@@ -39,7 +39,7 @@ For each service MyUsage does the same three things: it takes a sign-in from Chr
 
 - To take a sign-in it copies Chrome's cookie database to a folder named `sweet-cookie-kit-chrome-cookies-…` in your temporary directory, decrypts in memory the cookies Chrome holds for that one service, keeps the ones named below, drops the others at once and deletes the copy. The values in that copy stay encrypted. A folder with that name that an interrupted read left behind, MyUsage's or another app's, is removed at the next launch or read, once it is a minute old.
 - Every Keychain item is a generic password in the login keychain with the service `io.laststance.MyUsage`. Refreshes use these copies, so Chrome can be closed.
-- Each service has its own connection, which reaches that service's host and no other, follows no redirect and stores no cookie and no response.
+- Each service has its own connection, which reaches that service's host and no other, follows no redirect and stores no cookie and no response. It stops reading a reply after 8 MB and treats a longer one as failed.
 - It never writes a cookie, Chrome's key or a response body to a log, a file or an error message.
 - It sends no Apple event. macOS never asks for permission to control Chrome.
 
