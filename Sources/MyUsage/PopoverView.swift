@@ -410,7 +410,7 @@ struct PopoverView: View {
     private var codeRabbitLinks: some View {
         VStack(alignment: .leading, spacing: 6) {
             // A state that offers its own button into Chrome shows one route there, not two.
-            if appearance.showsLinks, model.action != .openCodeRabbit, model.action != .signIn {
+            if appearance.showsLinks, model.showsPersonalUsageLink {
                 ServiceLink(title: "Open Personal Usage", theme: appearance.theme) { model.openDashboard() }
             }
             VStack(alignment: .leading, spacing: 2) {
@@ -437,7 +437,7 @@ struct PopoverView: View {
         HStack {
             Spacer()
             // One indicator per read: the footer's only when no progress line is on screen above.
-            if (model.busy && model.showsReading && !model.readingSignIn) || hub.busy {
+            if model.showsFooterProgress || hub.busy {
                 ProgressView().controlSize(.mini).accessibilityLabel("Refreshing")
             }
             Button {

@@ -196,6 +196,17 @@ struct UsageReadDiagnostic {
     /// owner who completed a read tries again with Refresh.
     var offersChromeSignInRetry: Bool { state == .chromeDataBlocked && !sessionStatus.enrolled }
 
+    /// Whether the section offers Open Personal Usage. A state whose own button already leads into Chrome, Open
+    /// CodeRabbit or Sign In to CodeRabbit, shows that one route there and not a second. ``PopoverView`` draws the
+    /// link at the bottom of the section while the owner shows links to each service.
+    var showsPersonalUsageLink: Bool { action != .openCodeRabbit && action != .signIn }
+
+    /// Whether the footer's small indicator stands for CodeRabbit's read: a read runs over a reading on screen.
+    /// Without a reading the section shows its own progress line, and the read that Use Chrome Sign-In started
+    /// shows its row under that button, so the footer stays quiet then. ``PopoverView`` also shows the indicator
+    /// while a further provider reads.
+    var showsFooterProgress: Bool { busy && showsReading && !readingSignIn }
+
     /// Whether the different-account state also offers Open System Settings, under Open CodeRabbit.
     ///
     /// It does when macOS kept MyUsage out of Chrome's data in the same read: the stored sign-in decided the state,

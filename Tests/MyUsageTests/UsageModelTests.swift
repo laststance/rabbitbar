@@ -1702,6 +1702,69 @@ private final class DiagnosticLog {
 
     // MARK: Follow-ups of the 1.2.0 review (#8)
 
+    // Value: protects=a state whose own button leads into Chrome shows that one route, and a reading keeps Open
+    //   Personal Usage; fails_when=the link stands beside Sign In to CodeRabbit or Open CodeRabbit, or leaves a
+    //   reading; why_new=the rule lived only in the view (#8); seam=none; no_claim=the owner's choice to hide links
+    func testOpenPersonalUsageGivesWayToTheStatesOwnButtonIntoChrome() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+        let besideAReading = model.showsPersonalUsageLink
+
+        // Act
+        let expired = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.signInExpired)
+        await expired.value
+        let besideSignIn = model.showsPersonalUsageLink
+        let other = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.differentAccount(.anotherAccount))
+        await other.value
+        let besideOpenCodeRabbit = model.showsPersonalUsageLink
+
+        // Assert
+        XCTAssertTrue(besideAReading)
+        XCTAssertFalse(besideSignIn)
+        XCTAssertFalse(besideOpenCodeRabbit)
+    }
+
+    // Value: protects=one progress indicator per read: the footer's only while a read runs over a reading;
+    //   fails_when=the footer spins beside the "Reading Personal Usage…" line or the Use Chrome Sign-In row, or not
+    //   at all over a reading; why_new=the rule lived only in the view (#8); seam=none; no_claim=further providers
+    func testTheFooterShowsCodeRabbitsProgressOnlyWhileAReadRunsOverAReading() async throws {
+        // Arrange
+        let session = ControlledSession(launchStatus: SessionStatus(enrolled: false, owner: nil, signedInUntil: nil))
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let press = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        let duringTheSignInRead = model.showsFooterProgress
+        session.complete(.noSignIn, status: SessionStatus(enrolled: true, owner: nil, signedInUntil: nil))
+        await press.value
+        let withoutAReading = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        let overNoReading = model.showsFooterProgress
+        session.complete(ready(10), status: SessionStatus(enrolled: true, owner: "github:1001", signedInUntil: nil))
+        await withoutAReading.value
+        let overAReading = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        let overTheReading = model.showsFooterProgress
+        session.complete(ready(11))
+        await overAReading.value
+
+        // Assert
+        XCTAssertFalse(duringTheSignInRead)
+        XCTAssertFalse(overNoReading)
+        XCTAssertTrue(overTheReading)
+        XCTAssertFalse(model.showsFooterProgress)
+    }
+
     // Value: protects=the blocked state's second button says when to press it; fails_when=Use Chrome Sign-In
     //   under Open System Settings has no cue above it; why_new=the cue is new (#8); seam=none;
     //   no_claim=where the cue is drawn, and the enrolled case, which the blocked-state test above pins
