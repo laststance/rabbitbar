@@ -3,7 +3,8 @@ import SwiftUI
 import XCTest
 @testable import MyUsage
 
-/// Draws the CLI reviews row of the CodeRabbit section to PNG files, for pull request screenshots (issue #2).
+/// Draws the CLI reviews row of the CodeRabbit section (issue #2) and the folded Daily activity chart (issue #16) to
+/// PNG files, for pull request screenshots.
 ///
 /// It is a class of its own so that `PopoverSnapshotTests` keeps its count of images, and it writes into the subfolder
 /// `cli-row` of `MYUSAGE_SNAPSHOT_DIR` for the same reason. Its name begins like that class's, so the command in the
@@ -51,13 +52,15 @@ import XCTest
 
     /// Draws the popover into `<folder>/<name>.png`, off screen, at the size it asks for.
     private func snapshot(_ model: UsageModel, cliReviews: CLIReviews, named name: String, in folder: URL,
-                          dark: Bool = false, theme: PopoverAppearance.Theme = .liquidGlass) throws {
+                          dark: Bool = false, theme: PopoverAppearance.Theme = .liquidGlass,
+                          foldsActivity: Bool = false) throws {
         _ = NSApplication.shared
         // A look that saves nothing. The frosted blur needs a live window behind it, so the images draw the tint.
         let appearance = PopoverAppearance(defaults: nil)
         appearance.theme = theme
         appearance.frosted = false
         appearance.opacity = 0.85
+        appearance.activityFolded = foldsActivity
         let view = PopoverView(model: model, hub: ProviderHub(), appearance: appearance, cliReviews: cliReviews)
             .background(Color(nsColor: .windowBackgroundColor))
         let hosting = NSHostingView(rootView: view)
@@ -104,9 +107,12 @@ import XCTest
         try snapshot(ready, cliReviews: refilling, named: "04-classic-dark", in: folder, dark: true, theme: .classic)
         try snapshot(ready, cliReviews: noneLeft, named: "05-none-left", in: folder)
         try snapshot(ready, cliReviews: outside, named: "06-not-a-git-repository", in: folder)
+        try snapshot(ready, cliReviews: refilling, named: "07-daily-activity-folded", in: folder, foldsActivity: true)
+        try snapshot(ready, cliReviews: refilling, named: "08-daily-activity-folded-classic", in: folder,
+                     theme: .classic, foldsActivity: true)
 
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 6)
+        XCTAssertEqual(written.count, 8)
     }
 }

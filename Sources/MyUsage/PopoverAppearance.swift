@@ -63,6 +63,7 @@ import SwiftUI
         static let opacity = "popover-opacity-v1"
         static let dimsIcon = "popover-dims-icon-v1"
         static let showsLinks = "popover-shows-links-v1"
+        static let activityFolded = "popover-activity-folded-v1"
     }
 
     @Published var theme: Theme { didSet { defaults?.set(theme.rawValue, forKey: Key.theme) } }
@@ -77,6 +78,9 @@ import SwiftUI
     @Published var dimsIcon: Bool { didSet { defaults?.set(dimsIcon, forKey: Key.dimsIcon) } }
     /// Whether each section shows its link to the service's own page, as CodeRabbit's Open Personal Usage.
     @Published var showsLinks: Bool { didSet { defaults?.set(showsLinks, forKey: Key.showsLinks) } }
+    /// Whether the CodeRabbit section's Daily activity chart is folded away to its title, so that all three sections
+    /// fit on a smaller screen. Unfolded by default.
+    @Published var activityFolded: Bool { didSet { defaults?.set(activityFolded, forKey: Key.activityFolded) } }
 
     private let defaults: UserDefaults?
 
@@ -93,6 +97,7 @@ import SwiftUI
         opacity = saved.flatMap { Self.opacities.contains($0) ? $0 : nil } ?? 0.7
         dimsIcon = defaults?.object(forKey: Key.dimsIcon) as? Bool ?? true
         showsLinks = defaults?.object(forKey: Key.showsLinks) as? Bool ?? true
+        activityFolded = defaults?.object(forKey: Key.activityFolded) as? Bool ?? false
     }
 }
 

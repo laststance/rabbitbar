@@ -223,7 +223,7 @@ struct PopoverView: View {
                         ratePanel.opacity(model.dimsReading ? 0.6 : 1)
                         Divider()
                         if let activity = model.activity, !activity.days.isEmpty {
-                            DailyActivityView(activity: activity, showsPeriod: Binding(
+                            DailyActivityView(activity: activity, folded: $appearance.activityFolded, showsPeriod: Binding(
                                 get: { detail == .period }, set: { detail = $0 ? .period : nil }
                             ), dimmed: model.dimsReading)
                                 .id(model.visitID)
@@ -536,6 +536,9 @@ struct PopoverView: View {
 /// Renders the verified daily buckets and shares one selection across the plot and its text readout.
 struct DailyActivityView: View {
     let activity: ActivityReading
+    /// Whether the chart is folded away to its title: the owner's choice, saved with the popover's look. A plain
+    /// binding with a default, so that a view built without it, as in the tests, is unfolded.
+    var folded: Binding<Bool> = .constant(false)
     @State private var selectedDate: String?
     @State private var lastHoverLocation = NSEvent.mouseLocation
     @Binding var showsPeriod: Bool
@@ -571,10 +574,37 @@ struct DailyActivityView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Daily activity").font(.headline)
+                foldButton
                 Spacer()
-                Text("Events").font(.caption).foregroundStyle(.secondary)
+                if !folded.wrappedValue { Text("Events").font(.caption).foregroundStyle(.secondary) }
             }
+            // Folded, the chart keeps only its title, which brings the sections below it into view.
+            if !folded.wrappedValue { details }
+        }
+    }
+
+    /// The title, which folds the chart away or unfolds it, with a chevron that shows which.
+    private var foldButton: some View {
+        Button {
+            folded.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Text("Daily activity").font(.headline)
+                Image(systemName: folded.wrappedValue ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(folded.wrappedValue ? "Show the chart" : "Fold the chart away")
+        .accessibilityLabel("Daily activity")
+        .accessibilityValue(folded.wrappedValue ? "Collapsed" : "Expanded")
+        .accessibilityIdentifier("MyUsage.activityFold")
+    }
+
+    /// The period, the chart, its legend and the selected day: what folding the chart hides.
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 6) {
             Button {
                 showsPeriod.toggle()
                 periodFocused = true
