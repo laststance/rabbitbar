@@ -302,11 +302,13 @@ actor MuseSession: QuotaSource {
     /// Name of the Keychain item that holds the sign-in.
     static let secretName = "muse"
     /// Preference keys: the last card with its problem, whether a sign-in is stored, the action id that last
-    /// worked, and until when reads the owner did not ask for leave the search for the action alone.
+    /// worked, until when reads the owner did not ask for leave the search for the action alone, and what the
+    /// search that set that wait ended with.
     static let readingKey = "muse-reading-v1"
     static let connectedKey = "muse-connected-v1"
     static let actionKey = "muse-action-id-v1"
     static let searchHeldUntilKey = "muse-search-held-until-v1"
+    static let searchProblemKey = "muse-search-problem-v1"
     /// The longest one request may take.
     static let requestLimit: TimeInterval = 20
     /// The longest a whole search for the action may take.
@@ -468,8 +470,9 @@ actor MuseSession: QuotaSource {
     ///   - started: The count of Disconnects when the read began. Once it moved on, the read sends nothing more.
     private func read(cookie: String, mayDiscover: Bool, since started: Int) async -> Reading {
         let changed = QuotaProblem.formatChanged(rule: ProviderRule.museAction.rawValue)
-        // While a failed search holds the next one back, a read repeats what that search ended with.
-        let cannotSearch = Reading.problem(reading().problem ?? changed)
+        // While a failed search holds the next one back, a read repeats what that search ended with. A wait that an
+        // earlier version set has no problem beside it; the card's own stands in for it.
+        let cannotSearch = Reading.problem(heldSearchProblem() ?? reading().problem ?? changed)
         if let action = defaults.string(forKey: Self.actionKey) {
             switch await ask(action: action, cookie: cookie, since: started) {
             case .stale: break
@@ -519,6 +522,7 @@ actor MuseSession: QuotaSource {
                 // The id is kept only once a subscription came back with it.
                 defaults.set(action, forKey: Self.actionKey)
                 defaults.removeObject(forKey: Self.searchHeldUntilKey)
+                defaults.removeObject(forKey: Self.searchProblemKey)
             case .problem(let problem):
                 // The id was found and its answer was not: without a kept id the next read would search again.
                 holdSearch(after: problem)
@@ -533,11 +537,19 @@ actor MuseSession: QuotaSource {
     ///
     /// Without it every scheduled read and every opening of the popover would download muse.ai's script files
     /// again for as long as the search keeps failing. The wait is six hours after a search that showed that
-    /// muse.ai changed, and half an hour after one that the network cut short.
+    /// muse.ai changed, and half an hour after one that the network cut short. The search's own problem is kept
+    /// beside the wait, because the card's problem may come from somewhere else: a press does not store its
+    /// problem on the card, and a Keychain problem during the wait replaces it.
     private func holdSearch(after problem: QuotaProblem) {
         var wait = Self.searchRetryWait
         if case .formatChanged = problem { wait = Self.discoveryWait }
         defaults.set(clock().addingTimeInterval(wait), forKey: Self.searchHeldUntilKey)
+        if let data = try? JSONEncoder().encode(problem) { defaults.set(data, forKey: Self.searchProblemKey) }
+    }
+
+    /// What the search that holds the next one back ended with; `nil` when no search stored its problem.
+    private func heldSearchProblem() -> QuotaProblem? {
+        defaults.data(forKey: Self.searchProblemKey).flatMap { try? JSONDecoder().decode(QuotaProblem.self, from: $0) }
     }
 
     /// Whether a read the owner did not ask for may search for the action: not while a failed search holds it back.

@@ -693,6 +693,50 @@ final class MuseSessionTests: XCTestCase {
         XCTAssertEqual(dropped.defaults.string(forKey: MuseSession.actionKey), secondAction)
     }
 
+    // Value: protects=after a press whose search the network cut short, the reads that wait for the search say that
+    //   Muse could not be reached; fails_when=the card reads "Muse changed its data" until the half hour is over;
+    //   why_new=issue #16 ("Say what a held-back search ended with"); seam=none; no_claim=muse.ai's real script
+    //   files (scripted)
+    func testAfterAPressWhoseSearchTheNetworkCutShortTheWaitingReadsSayMuseCouldNotBeReached() async {
+        // Arrange: muse.ai deploys, and at the next press the file that names the new action does not arrive.
+        let fakes = await connected()
+        fakes.site.deploy(secondAction)
+        fakes.site.loseTheReply(ofScriptFile: "/_next/static/chunks/settings.js")
+        let press = await fakes.muse.connect(now: fakes.clock.now)
+        fakes.clock.advance(600)
+
+        // Act: ten minutes later, while the search is held back.
+        let scheduled = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(press.result, .problem(.offline))
+        XCTAssertEqual(scheduled.snapshot.problems, ["muse": .offline])
+    }
+
+    // Value: protects=a Keychain problem seen while a failed search is held back is not repeated once the Keychain
+    //   releases the sign-in: the card says what the search ended with; fails_when=the card keeps saying that the
+    //   Keychain did not release the sign-in until the six hours are over; why_new=issue #16 ("Say what a
+    //   held-back search ended with"); seam=none; no_claim=the real Keychain (scripted failure)
+    func testAKeychainProblemDuringAHeldBackSearchIsNotRepeatedOnceTheKeychainReleasesTheSignIn() async {
+        // Arrange: a search finds no action, then a scheduled read meets a locked Keychain.
+        let fakes = await connected()
+        fakes.site.deploy(secondAction)
+        fakes.site.renameTheSubscriptionAction()
+        _ = await fakes.muse.refresh(.refresh, now: fakes.clock.now)
+        fakes.secrets.failLoads(with: .locked)
+        fakes.clock.advance(1_800)
+        let locked = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+        fakes.secrets.failLoads(with: nil)
+        fakes.clock.advance(1_800)
+
+        // Act
+        let released = await fakes.muse.refresh(.scheduled, now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(locked.snapshot.problems, ["muse": .keychainLocked])
+        XCTAssertEqual(released.snapshot.problems, ["muse": .formatChanged(rule: "muse_action")])
+    }
+
     // Value: protects=a 429 on a script file holds back the reads the owner did not ask for as long as muse.ai
     //   asked, at most an hour, and Refresh still searches; fails_when=the schedule keeps downloading script
     //   files from a server that asked MyUsage to slow down, against what the README says about 429;
