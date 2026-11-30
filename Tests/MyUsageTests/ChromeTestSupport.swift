@@ -49,7 +49,9 @@ final class FakeSafeStorage: @unchecked Sendable {
             () -> (OSStatus, String?, (@Sendable (_ allowInteraction: Bool) -> Void)?) in
             asked.append(allowInteraction)
             queues.append(label)
-            return (allowInteraction ? promptStatus : silentStatus, password, whileAnswering)
+            // `self.` because the tuple this closure fills declares a `password` of its own, which Swift 6.2
+            // would otherwise see here.
+            return (allowInteraction ? promptStatus : silentStatus, self.password, whileAnswering)
         }
         hook?(allowInteraction)
         guard status == errSecSuccess else { return .init(status: status, password: nil) }
