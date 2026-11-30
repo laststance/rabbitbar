@@ -399,8 +399,9 @@ actor ClaudeConsoleAccounts: QuotaSource {
         var firstProblem: QuotaProblem?
         var settled: Set<String> = []
         var events: [ProviderEvent] = []
-        // Organizations removed since the last press that this press could read. They wait for the others.
-        var returning: [(organization: ClaudeConsole.Organization, session: SiteCookieSession,
+        // Organizations removed since the last press that this press could read. They wait for the others, and
+        // each is stored with what its sign-in (an index into `sessions`) ended the loop with.
+        var returning: [(organization: ClaudeConsole.Organization, signIn: Int,
                          reading: ClaudeConsole.Credits, email: String?)] = []
 
         /// Keeps one organization this press could read: renews its account, or adds one while there is room.
@@ -456,8 +457,12 @@ actor ClaudeConsoleAccounts: QuotaSource {
 
         let agent = userAgent
 
-        // A cookie a reply renews replaces the one Chrome gave in `session`, and that is what is stored.
-        for var session in sessions {
+        // A cookie a reply renews replaces the one Chrome gave in `session`, and that is what is stored. `latest`
+        // keeps each sign-in as its turn left it, for the organizations that come back after the loop.
+        var latest = sessions
+        for (signIn, chromeSession) in sessions.enumerated() {
+            var session = chromeSession
+            defer { latest[signIn] = session }
             guard clock() < deadline else { unchecked += 1; continue }
             // A sign-in that has expired, or that the Console rejects, is passed over.
             guard session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) != nil else { continue }
@@ -517,7 +522,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
                 }
                 // At the limit a new organization takes the free place before one the owner just removed.
                 if removed.contains(organization.id), !isStored(organization.id) {
-                    returning.append((organization, session, reading, email))
+                    returning.append((organization, signIn, reading, email))
                     continue
                 }
                 if let code = keep(organization, session, reading, email: email) {
@@ -528,7 +533,7 @@ actor ClaudeConsoleAccounts: QuotaSource {
         }
         // The organizations removed since the last press come back last, each while there is room.
         for entry in returning {
-            if let code = keep(entry.organization, entry.session, entry.reading, email: entry.email) {
+            if let code = keep(entry.organization, latest[entry.signIn], entry.reading, email: entry.email) {
                 return ended(.unexpected(code: code))
             }
         }

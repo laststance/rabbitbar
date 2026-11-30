@@ -114,4 +114,51 @@ final class CookieTakeOverTests: XCTestCase {
         }
         XCTAssertEqual(stored, ["sessionKey=fake-session-a2", "sessionKey=fake-session-a2"])
     }
+
+    // Value: protects=an account removed since the last press comes back with the cookie the Console renewed later
+    //   in the same press; fails_when=it is stored with the cookie Chrome gave, which the Console may refuse from
+    //   then on; why_new=the cookie take-over and the accounts that come back last (#16) meet in one press;
+    //   seam=none; no_claim=whether the real Console renews sessionKey (scripted replies)
+    func testAnAccountThatComesBackKeepsTheCookieTheConsoleRenewedLaterInThePress() async throws {
+        // Arrange: one sign-in reads two organizations. The first was removed, so it comes back after the second,
+        // and the reply for the second renews the cookie.
+        let orgA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let orgB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        let list = #"[{"uuid": "\#(orgA)", "name": "Fake Org A", "capabilities": ["api"]}, {"uuid": "\#(orgB)", "name": "Fake Org B", "capabilities": ["api"]}]"#
+        let credits = #"{"amount": 0, "promo_tranches": [{"name": "API credit (Fake)", "granted_amount_minor_units": 20000, "remaining_amount_minor_units": 20000, "expires_at": "2099-01-01T00:00:00Z"}]}"#
+        let renewedUntil = now.addingTimeInterval(30 * 86_400)
+        let transport = ScriptedSiteTransport { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/organizations" { return HTTPReply(status: 200, body: Data(list.utf8)) }
+            if path.hasSuffix("/prepaid/credits") { return HTTPReply(status: 200, body: Data(credits.utf8)) }
+            return HTTPReply(status: 404)
+        }
+        let secrets = CountingSecretStore()
+        let clock = now
+        let accounts = ClaudeConsoleAccounts(defaults: isolatedDefaults(), secrets: secrets,
+                                             cookies: ScriptedSiteCookieStore([session("fake-session-a")]),
+                                             transport: transport, userAgent: "MyUsage/9.9.9", clock: { clock })
+        _ = await accounts.connect(now: now)
+        _ = await accounts.remove(orgA)
+        transport.answer { request in
+            let path = request.url?.path ?? ""
+            if path == "/api/organizations" { return HTTPReply(status: 200, body: Data(list.utf8)) }
+            if path == "/api/organizations/\(orgB)/prepaid/credits" {
+                return HTTPReply(status: 200, cookies: [ReplyCookie(name: "sessionKey", value: "fake-session-a2",
+                                                                    expires: renewedUntil)], body: Data(credits.utf8))
+            }
+            if path.hasSuffix("/prepaid/credits") { return HTTPReply(status: 200, body: Data(credits.utf8)) }
+            return HTTPReply(status: 404)
+        }
+
+        // Act
+        _ = await accounts.connect(now: now)
+
+        // Assert
+        let stored = try [orgA, orgB].map { id -> String? in
+            let data = try XCTUnwrap(secrets.load(ClaudeConsoleAccounts.secretName(id)))
+            return try JSONDecoder().decode(SiteCookieSession.self, from: data).header(now: now)
+        }
+        XCTAssertEqual(stored, ["sessionKey=fake-session-a2", "sessionKey=fake-session-a2"])
+    }
 }
