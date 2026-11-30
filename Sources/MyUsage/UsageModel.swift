@@ -568,7 +568,7 @@ struct UsageReadDiagnostic {
             // The session changed under this read, so it wrote nothing and what is on screen stays.
             return (.superseded, nil)
         case .noNewSession:
-            // A check of Renew Sign-In… found nothing new: it sent nothing, changed nothing and writes no line.
+            // A check of Renew Sign-In… found nothing new: it changed nothing and writes no line.
             return nil
         case .ready(let reading, let account, let organization):
             recordDateLagged = false

@@ -386,8 +386,7 @@ actor CodeRabbitSession: UsageSession {
             if now() < until, trigger != .refresh, !interactive {
                 return waitOutcome ?? .unavailable(status: "429", retryAfter: until)
             }
-            retryAfter = nil
-            waitOutcome = nil
+            endRetryWait()
         }
         // Outside the wait every read is a new scan, so earlier rejections no longer count.
         if trigger != .waiting, trigger != .renew { rejected.removeAll() }
@@ -402,7 +401,7 @@ actor CodeRabbitSession: UsageSession {
             // Renew Sign-In… waits for another session while the stored one still reads: CodeRabbit is not asked
             // about the stored one, and Chrome is searched for a session with another value.
             if trigger == .renew, let stored {
-                return await scan(interactive: false, waiting: false, pass: &pass, replacing: stored.value)
+                return await scan(interactive: false, waiting: false, pass: &pass, replacing: stored)
             }
             if let stored {
                 switch await usage(with: stored, pass: &pass) {
@@ -455,11 +454,12 @@ actor CodeRabbitSession: UsageSession {
     ///   - stored: The stored session's value and why it does not pass, when this read already found it valid with
     ///     another organization selected. It is not validated again, and it decides the outcome when nothing else
     ///     passes.
-    ///   - replacing: The stored session's value, for a check of Renew Sign-In…. It is not validated, and when no
-    ///     other session passes the check ends in ``UsageOutcome/noNewSession``.
+    ///   - replacing: The stored session, for a check of Renew Sign-In…. It is not validated. Only a session that ends
+    ///     later counts as new, and when none passes, or Chrome cannot be read without asking the owner, the check
+    ///     ends in ``UsageOutcome/noNewSession``.
     private func scan(interactive: Bool, waiting: Bool, pass: inout Pass,
                       stored: (value: String, mismatch: AccountMismatch)? = nil,
-                      replacing: String? = nil) async -> UsageOutcome {
+                      replacing: SessionCredential? = nil) async -> UsageOutcome {
         let stamp = chrome.stamp()
         // As rule 5 does for the wait: a store Chrome has not written since the last check is not copied again.
         if replacing != nil, let stamp, stamp == renewalStamp { return .noNewSession }
@@ -471,6 +471,12 @@ actor CodeRabbitSession: UsageSession {
         let candidates: [SessionCredential]
         do { candidates = try chrome.sessions(interactive: interactive, now: now()) }
         catch {
+            // A renewal's check that cannot read Chrome found nothing new: the stored sign-in still reads, and the
+            // next check looks again. Only what the owner has to allow ends the renewal with its state.
+            if replacing != nil, (error as? ChromeStoreError) != .permissionNeeded,
+               (error as? ChromeStoreError) != .dataBlocked {
+                return .noNewSession
+            }
             // What the stored session already said stands when Chrome cannot be read. A blocked data folder is
             // named with it: MyUsage could not look there for a session that passes.
             if let stored {
@@ -493,10 +499,13 @@ actor CodeRabbitSession: UsageSession {
         // Why the sessions seen so far do not pass, the stored one included.
         var mismatch = stored?.mismatch
         var tried: Set<String> = stored.map { [$0.value] } ?? []
-        if let replacing { tried.insert(replacing) }
+        if let replacing { tried.insert(replacing.value) }
         for candidate in candidates {
             // Each session is validated at most once per scan, and a rejected one not again during a wait.
             guard !rejected.contains(candidate.value), tried.insert(candidate.value).inserted else { continue }
+            // A renewal takes only a session that ends later than the stored one. A new sign-in lasts 72 hours from
+            // now; an older session of the owner in another profile would end the renewal with an earlier end.
+            if let ends = replacing?.expires, let candidateEnds = candidate.expires, candidateEnds <= ends { continue }
             var credential = candidate
             switch await identify(&credential, deadline: pass.deadline) {
             case .stopped(let outcome):
@@ -527,8 +536,11 @@ actor CodeRabbitSession: UsageSession {
         guard let chosen = passing.first else {
             if let mismatch { return .differentAccount(mismatch) }
             // The stored session still stands, so a renewal's check that found nothing new changes nothing.
-            if replacing != nil {
-                renewalStamp = stamp
+            if let replacing {
+                // As for the wait: only a Chrome that holds no session but the stored one lets the next checks skip
+                // its files until Chrome writes them. A session the server rejected can sit beside a profile that
+                // could not be read (#8).
+                renewalStamp = candidates.allSatisfy { $0.value == replacing.value } ? stamp : nil
                 return .noNewSession
             }
             // Only a Chrome without any session lets the wait skip its files until Chrome writes them. A session
@@ -694,6 +706,14 @@ actor CodeRabbitSession: UsageSession {
         defaults.set(account, forKey: Self.ownerKey)
     }
 
+    /// Ends the 429 wait, and with it what the read that started the wait had seen. Called wherever a wait ends: a
+    /// read the owner asked for, a paste and Disconnect, so that a later wait never repeats an account an earlier one
+    /// saw.
+    private func endRetryWait() {
+        retryAfter = nil
+        waitOutcome = nil
+    }
+
     /// Disconnect CodeRabbit…: forgets the stored session, the owner binding and the enrollment mark, as the
     /// README's reset command and the next launch would. CodeRabbit itself is not signed out.
     ///
@@ -710,7 +730,7 @@ actor CodeRabbitSession: UsageSession {
         enrolled = false
         expiry = nil
         number += 1
-        retryAfter = nil
+        endRetryWait()
         rejected.removeAll()
         idleStamp = nil
         renewalStamp = nil
@@ -730,7 +750,7 @@ actor CodeRabbitSession: UsageSession {
     /// - Returns: What became of it. A session pasted this way has no known expiry unless CodeRabbit sends one.
     func paste(_ text: String) async -> PasteOutcome {
         guard let value = Self.sessionValue(pasted: text) else { return .malformed }
-        retryAfter = nil
+        endRetryWait()
         var pass = Pass(number: number, deadline: now().addingTimeInterval(Self.readLimit))
         var credential = SessionCredential(value: value, expires: nil)
         switch await identify(&credential, deadline: pass.deadline) {
