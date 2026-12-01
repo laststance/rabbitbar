@@ -40,7 +40,7 @@ import SwiftUI
         hub.activate()
 
         // Only an explicit interactive launch brings the popover forward. Login launches remain quiet.
-        if ProcessInfo.processInfo.arguments.contains("--show") { showPopover() }
+        if ProcessInfo.processInfo.arguments.contains("--show") { showPopoverOnceTheItemIsPlaced() }
     }
 
     /// Builds the model for the stores this process may use (session rule 2).
@@ -133,6 +133,27 @@ import SwiftUI
         popover.contentViewController?.view.window?.makeKey()
     }
 
+    /// Shows the popover of a launch with `--show` once the menu bar has placed the item.
+    ///
+    /// Right after launch macOS 27 reports the item below the screen and slides it into the menu bar a few hundred
+    /// milliseconds later. A popover shown in between hangs from a place off the screen and does not appear (issue
+    /// #31). Called by ``applicationDidFinishLaunching(_:)`` for `./Scripts/install.sh --open`, which passes
+    /// `--show`. After three seconds it shows the popover anyway, for a menu bar that is hidden.
+    ///
+    /// - Parameter deadline: When to stop waiting for the item.
+    private func showPopoverOnceTheItemIsPlaced(deadline: Date = Date().addingTimeInterval(3)) {
+        let menuBars = NSScreen.screens.map(StatusItemPlacement.menuBar(of:))
+        let placed = itemFrameOnScreen.map { StatusItemPlacement.isInMenuBar($0, menuBars: menuBars) } ?? false
+        // Placed, or waited long enough: show it now. Otherwise look again in 50 ms.
+        if placed || Date() >= deadline {
+            showPopover()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.showPopoverOnceTheItemIsPlaced(deadline: deadline)
+        }
+    }
+
     /// AppKit can terminate from Quit, logout or the installer's SIGTERM before closing the transient popover.
     func applicationWillTerminate(_ notification: Notification) {
         model.willClose()
@@ -189,6 +210,43 @@ import SwiftUI
     private var itemFrameOnScreen: NSRect? {
         guard let button = item?.button, let window = button.window else { return nil }
         return window.convertToScreen(button.convert(button.bounds, to: nil))
+    }
+}
+
+/// Tells whether the menu bar has placed MyUsage's item, from the item's frame in screen coordinates.
+///
+/// It exists for the launch with `--show`: the popover may only be shown once the item is in the menu bar (issue
+/// #31). Used by `AppDelegate`'s `showPopoverOnceTheItemIsPlaced`.
+enum StatusItemPlacement {
+    /// The menu bar band of a screen: the strip above its visible frame, empty when the menu bar is hidden.
+    ///
+    /// - Parameter screen: A screen of the Mac.
+    /// - Returns: The band in screen coordinates.
+    @MainActor static func menuBar(of screen: NSScreen) -> NSRect {
+        menuBar(frame: screen.frame, visibleFrame: screen.visibleFrame)
+    }
+
+    /// The menu bar band of a screen given by its frame and its visible frame.
+    ///
+    /// - Parameters:
+    ///   - frame: The screen's frame.
+    ///   - visibleFrame: The part of the screen not covered by the menu bar and the Dock.
+    /// - Returns: The strip between the top of the visible frame and the top of the screen.
+    static func menuBar(frame: NSRect, visibleFrame: NSRect) -> NSRect {
+        NSRect(x: frame.minX, y: visibleFrame.maxY, width: frame.width, height: max(0, frame.maxY - visibleFrame.maxY))
+    }
+
+    /// Whether the item lies wholly inside one of the menu bar bands.
+    ///
+    /// - Parameters:
+    ///   - item: The item's frame in screen coordinates.
+    ///   - menuBars: The menu bar band of each screen.
+    /// - Returns: `false` for the frame below the screen that macOS reports right after launch, and for the frame
+    ///   the item passes through while it slides into the menu bar.
+    static func isInMenuBar(_ item: NSRect, menuBars: [NSRect]) -> Bool {
+        guard item.width > 0, item.height > 0 else { return false }
+        // Half a point of slack for frames that end on a fraction of a point.
+        return menuBars.contains { $0.height > 0 && $0.insetBy(dx: 0, dy: -0.5).contains(item) }
     }
 }
 
