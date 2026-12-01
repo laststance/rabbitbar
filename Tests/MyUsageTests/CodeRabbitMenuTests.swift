@@ -11,7 +11,7 @@ extension ControlledSession {
 }
 
 /// Stands in for Chrome's cookie store: a list of sessions, a stamp the test changes, and a count of reads.
-private final class FakeChrome: ChromeSessionStore, @unchecked Sendable {
+private final class MenuChrome: ChromeSessionStore, @unchecked Sendable {
     private let lock = NSLock()
     private let held: [SessionCredential]
     private var currentStamp: String?
@@ -28,7 +28,7 @@ private final class FakeChrome: ChromeSessionStore, @unchecked Sendable {
     /// Models Chrome writing its cookie files.
     func setStamp(_ stamp: String) { lock.withLock { currentStamp = stamp } }
 
-    func sessions(interactive: Bool, now: Date) throws -> [SessionCredential] {
+    func sessions(interactive: Bool, now: Date) async throws -> [SessionCredential] {
         lock.withLock {
             reads += 1
             return held
@@ -154,7 +154,7 @@ final class CodeRabbitMenuSessionTests: XCTestCase {
     func testARenewalCheckTakesTheNewSessionFromChromeAndStoresIt() async throws {
         // Arrange
         let vault = MemorySessionVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
-        let chrome = FakeChrome([SessionCredential(value: "sess_fake_new", expires: newEnd),
+        let chrome = MenuChrome([SessionCredential(value: "sess_fake_new", expires: newEnd),
                                  SessionCredential(value: "sess_fake_old", expires: oldEnd)])
         let transport = try fixtureTransport(self)
         let session = makeSession(defaults: enrolledDefaults(), vault: vault, chrome: chrome, transport: transport)
@@ -179,7 +179,7 @@ final class CodeRabbitMenuSessionTests: XCTestCase {
     func testARenewalCheckThatFindsOnlyTheStoredSessionSendsNothingAndKeepsIt() async throws {
         // Arrange
         let vault = MemorySessionVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
-        let chrome = FakeChrome([SessionCredential(value: "sess_fake_old", expires: oldEnd)])
+        let chrome = MenuChrome([SessionCredential(value: "sess_fake_old", expires: oldEnd)])
         let transport = try fixtureTransport(self)
         let session = makeSession(defaults: enrolledDefaults(), vault: vault, chrome: chrome, transport: transport)
 
@@ -199,7 +199,7 @@ final class CodeRabbitMenuSessionTests: XCTestCase {
     func testARenewalCheckDoesNotCopyChromesStoreAgainUntilChromeWritesIt() async throws {
         // Arrange
         let vault = MemorySessionVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
-        let chrome = FakeChrome([SessionCredential(value: "sess_fake_old", expires: oldEnd)], stamp: "stamp-1")
+        let chrome = MenuChrome([SessionCredential(value: "sess_fake_old", expires: oldEnd)], stamp: "stamp-1")
         let session = makeSession(defaults: enrolledDefaults(), vault: vault, chrome: chrome,
                                   transport: try fixtureTransport(self))
 
@@ -225,7 +225,7 @@ final class CodeRabbitMenuSessionTests: XCTestCase {
         // Arrange
         let defaults = enrolledDefaults()
         let vault = MemorySessionVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
-        let chrome = FakeChrome([SessionCredential(value: "sess_fake_old", expires: oldEnd)])
+        let chrome = MenuChrome([SessionCredential(value: "sess_fake_old", expires: oldEnd)])
         let transport = try fixtureTransport(self)
         let session = makeSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport)
 
@@ -250,7 +250,7 @@ final class CodeRabbitMenuSessionTests: XCTestCase {
         // Arrange
         let defaults = enrolledDefaults()
         let vault = KeepingVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
-        let session = makeSession(defaults: defaults, vault: vault, chrome: FakeChrome(),
+        let session = makeSession(defaults: defaults, vault: vault, chrome: MenuChrome(),
                                   transport: try fixtureTransport(self))
 
         // Act
@@ -273,7 +273,7 @@ final class CodeRabbitMenuSessionTests: XCTestCase {
         let vault = MemorySessionVault()
         let transport = HookedSiteTransport(try fixtureTransport(self))
         let session = makeSession(defaults: defaults, vault: vault,
-                                  chrome: FakeChrome([SessionCredential(value: "sess_fake_chrome", expires: newEnd)]),
+                                  chrome: MenuChrome([SessionCredential(value: "sess_fake_chrome", expires: newEnd)]),
                                   transport: transport)
         transport.beforeAnswering { request in
             if request.url?.lastPathComponent == "session.getUser" { try? await session.disconnect() }
@@ -481,7 +481,7 @@ final class CodeRabbitMenuSessionTests: XCTestCase {
         let defaults = isolatedDefaults()
         let markers = testCacheDirectory(for: defaults)
         let vault = MemorySessionVault()
-        let chrome = FakeChrome([SessionCredential(value: "sess_fake_chrome", expires: newEnd)])
+        let chrome = MenuChrome([SessionCredential(value: "sess_fake_chrome", expires: newEnd)])
         let transport = try fixtureTransport(self)
         let model = UsageModel(session: makeSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport),
                                defaults: defaults, now: { Date(timeIntervalSince1970: 1_795_860_000) },
@@ -522,7 +522,7 @@ final class CodeRabbitMenuSessionTests: XCTestCase {
         defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
         let vault = KeepingVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
         let log = DiagnosticRecorder()
-        let session = makeSession(defaults: defaults, vault: vault, chrome: FakeChrome(),
+        let session = makeSession(defaults: defaults, vault: vault, chrome: MenuChrome(),
                                   transport: try fixtureTransport(self))
         let model = makeModel(session, defaults: defaults, log: log)
         await model.refresh().value
@@ -593,7 +593,7 @@ final class CodeRabbitPasteSessionTests: XCTestCase {
         defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
         defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
         let vault = MemorySessionVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
-        let chrome = FakeChrome()
+        let chrome = MenuChrome()
         let transport = try fixtureTransport(self)
         let session = makeSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport)
 
@@ -617,7 +617,7 @@ final class CodeRabbitPasteSessionTests: XCTestCase {
     func testAPastedSessionAtTheFirstLaunchBindsItsAccountAndEnrolls() async throws {
         // Arrange
         let defaults = isolatedDefaults()
-        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: FakeChrome(),
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: MenuChrome(),
                                   transport: try fixtureTransport(self))
 
         // Act
@@ -640,7 +640,7 @@ final class CodeRabbitPasteSessionTests: XCTestCase {
         defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
         let vault = MemorySessionVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
         let transport = try transport(accepting: "sess_fake_old", self)
-        let session = makeSession(defaults: defaults, vault: vault, chrome: FakeChrome(), transport: transport)
+        let session = makeSession(defaults: defaults, vault: vault, chrome: MenuChrome(), transport: transport)
 
         // Act
         let pasted = await session.paste("sess_fake_refused")
@@ -670,7 +670,7 @@ final class CodeRabbitPasteSessionTests: XCTestCase {
             request.url?.lastPathComponent == "session.getUser" ? HTTPReply(status: 200, body: otherUser)
                 : HTTPReply(status: 200, body: sessionBody)
         }
-        let session = makeSession(defaults: defaults, vault: vault, chrome: FakeChrome(), transport: transport)
+        let session = makeSession(defaults: defaults, vault: vault, chrome: MenuChrome(), transport: transport)
 
         // Act
         let pasted = await session.paste("sess_fake_other_account")
@@ -687,7 +687,7 @@ final class CodeRabbitPasteSessionTests: XCTestCase {
     func testAPastedTextWithoutASessionValueSendsNothing() async throws {
         // Arrange
         let transport = try fixtureTransport(self)
-        let session = makeSession(defaults: isolatedDefaults(), vault: MemorySessionVault(), chrome: FakeChrome(),
+        let session = makeSession(defaults: isolatedDefaults(), vault: MemorySessionVault(), chrome: MenuChrome(),
                                   transport: transport)
 
         // Act
@@ -732,7 +732,7 @@ final class CodeRabbitPasteSessionTests: XCTestCase {
     func testPastingASessionThatPassesShowsTheReadingAtTheFirstLaunch() async throws {
         // Arrange
         let defaults = isolatedDefaults()
-        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: FakeChrome(),
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: MenuChrome(),
                                   transport: try fixtureTransport(self))
         let model = makeModel(session, defaults: defaults, clipboard: FakeClipboard(nil))
 
@@ -756,7 +756,7 @@ final class CodeRabbitPasteSessionTests: XCTestCase {
         defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
         let vault = MemorySessionVault(SessionCredential(value: "sess_fake_old", expires: oldEnd))
         let log = DiagnosticRecorder()
-        let session = makeSession(defaults: defaults, vault: vault, chrome: FakeChrome(),
+        let session = makeSession(defaults: defaults, vault: vault, chrome: MenuChrome(),
                                   transport: try transport(accepting: "sess_fake_old", self))
         let model = makeModel(session, defaults: defaults, clipboard: FakeClipboard(nil), log: log)
         await model.refresh().value
@@ -780,7 +780,7 @@ final class CodeRabbitPasteSessionTests: XCTestCase {
         // Arrange
         let defaults = isolatedDefaults()
         let clipboard = FakeClipboard("sess_fake_pasted\n")
-        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: FakeChrome(),
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: MenuChrome(),
                                   transport: try fixtureTransport(self))
         let model = makeModel(session, defaults: defaults, clipboard: clipboard)
 
@@ -798,7 +798,7 @@ final class CodeRabbitPasteSessionTests: XCTestCase {
         // Arrange
         let defaults = isolatedDefaults()
         let clipboard = FakeClipboard("a note copied afterwards")
-        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: FakeChrome(),
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: MenuChrome(),
                                   transport: try fixtureTransport(self))
         let model = makeModel(session, defaults: defaults, clipboard: clipboard)
 

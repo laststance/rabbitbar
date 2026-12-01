@@ -378,8 +378,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
     func connect(now: Date) async -> ProviderOutcome {
         let sessions: [SiteCookieSession]
         do {
-            sessions = try cookies.sessions(host: ClaudeConsole.host, required: ClaudeConsole.sessionCookieName,
-                                            only: [ClaudeConsole.sessionCookieName], interactive: true, now: now)
+            sessions = try await cookies.sessions(host: ClaudeConsole.host, required: ClaudeConsole.sessionCookieName,
+                                                  only: [ClaudeConsole.sessionCookieName], interactive: true, now: now)
         } catch ChromeStoreError.permissionNeeded {
             return ended(.permissionNeeded)
         } catch ChromeStoreError.dataBlocked {

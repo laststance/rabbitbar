@@ -410,7 +410,8 @@ actor MuseSession: QuotaSource {
     func connect(now: Date) async -> ProviderOutcome {
         let sessions: [SiteCookieSession]
         do {
-            sessions = try cookies.sessions(host: MuseUsage.host, required: nil, only: nil, interactive: true, now: now)
+            sessions = try await cookies.sessions(host: MuseUsage.host, required: nil, only: nil, interactive: true,
+                                                  now: now)
         } catch ChromeStoreError.permissionNeeded {
             return ended(.permissionNeeded)
         } catch ChromeStoreError.dataBlocked {
