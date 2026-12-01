@@ -26,7 +26,8 @@ enum ReadLogCode: String, CaseIterable {
 enum ReadingPresentation {
     /// With its retrieval date, as usual.
     case shown
-    /// With its retrieval date and dimmed, because it can no longer be refreshed without the owner.
+    /// With its retrieval date and dimmed, because the last read could not replace it: that read needs the owner, or
+    /// ended in an unexpected error.
     case dimmed
     /// Not at all.
     case hidden
@@ -62,8 +63,10 @@ enum UsageState: Equatable {
     /// macOS refused the read of Chrome's data folder. It does so without asking (macOS 27), until the owner turns on
     /// MyUsage's Google Chrome switch under Files & Folders in System Settings.
     case chromeDataBlocked
-    /// A valid session belongs to another account, or has another organization selected.
-    case differentAccount
+    /// A valid session belongs to another account, or has another organization selected. The mismatch says which,
+    /// and is `nil` while the state is only remembered from before this launch. `chromeDataBlocked` says that macOS
+    /// also kept MyUsage out of Chrome's data, so it could not look there for a session that passes.
+    case differentAccount(AccountMismatch?, chromeDataBlocked: Bool = false)
     /// A response broke the validation rule named here.
     case formatChanged(rule: String)
     /// The server refused or was busy.
@@ -103,9 +106,10 @@ enum UsageState: Equatable {
     /// How the last verified reading is drawn.
     var reading: ReadingPresentation {
         switch self {
-        case .ready, .unavailable, .offline, .unexpected:
+        case .ready, .unavailable, .offline:
             return .shown
-        case .signInExpired, .permissionNeeded, .chromeDataBlocked, .formatChanged:
+        case .signInExpired, .permissionNeeded, .chromeDataBlocked, .formatChanged, .unexpected:
+            // The sentence of an unexpected error says nothing of the numbers, so the dimming says they are old (#8).
             return .dimmed
         case .firstLaunch, .noSignIn, .differentAccount:
             // Expiry says nothing about whose data it is; another account does, so its reading is hidden.
@@ -133,8 +137,10 @@ enum UsageState: Equatable {
     /// - Parameters:
     ///   - showsReading: Whether a saved reading is on screen below the sentence.
     ///   - savedThisSession: Whether that reading could not be written to disk, so it lasts only until MyUsage quits.
+    ///   - enrolled: Whether the owner completed Use Chrome Sign-In. Until then Refresh is off, and the sentence
+    ///     names Use Chrome Sign-In instead.
     /// - Returns: The text, or an empty string when the state needs none.
-    func message(showsReading: Bool, savedThisSession: Bool = false) -> String {
+    func message(showsReading: Bool, savedThisSession: Bool = false, enrolled: Bool = true) -> String {
         switch self {
         case .ready:
             return ""
@@ -145,13 +151,36 @@ enum UsageState: Equatable {
         case .signInExpired:
             return "Your CodeRabbit sign-in has ended. Sign in again in Chrome."
         case .permissionNeeded:
-            return "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome."
+            // Allow instead of Always Allow brings this state back at the next read; the README said why, now the
+            // popover does too (#8).
+            return "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome. If you chose Allow before, that let it in for one read only."
         case .chromeDataBlocked:
-            return "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage."
-        case .differentAccount:
-            return "CodeRabbit is signed in to a different account or organization. Switch to laststance in CodeRabbit, then press Refresh."
+            // Open System Settings opens Files & Folders itself, so the sentence starts there.
+            return "macOS blocked MyUsage from Google Chrome’s data. In Files & Folders, turn on Google Chrome under MyUsage."
+        case .differentAccount(let mismatch, let chromeDataBlocked):
+            // Each case has its own step: one instruction for all three fitted only one of them (#8).
+            let step: String
+            switch mismatch {
+            case .anotherAccount?:
+                step = "Chrome is signed in to another CodeRabbit account. Sign in to your own account there, then press Refresh."
+            case .anotherOrganization?:
+                step = "CodeRabbit has another organization selected. Switch to laststance in CodeRabbit, then press Refresh."
+            case .twoAccounts?:
+                step = "Chrome is signed in to two CodeRabbit accounts, so MyUsage can’t tell which is yours. Sign out of the other one, then press Refresh."
+            case nil:
+                step = "When MyUsage last read it, CodeRabbit was signed in to another account or organization. Press Refresh to check again."
+            }
+            guard chromeDataBlocked else { return step }
+            return step + " macOS also blocks MyUsage from Google Chrome’s data, so it can’t look there for another sign-in. In Files & Folders, turn on Google Chrome under MyUsage."
+
         case .formatChanged:
             return "CodeRabbit changed its usage data. MyUsage needs an update before it can read it."
+        case .unavailable(let status) where status == Self.recordDateRule:
+            // A lone `current_record_date`: the day totals and the events disagree for a moment (#8).
+            guard showsReading else { return "CodeRabbit’s numbers are still being updated. MyUsage reads again in a minute." }
+            return savedThisSession
+                ? "CodeRabbit’s numbers are still being updated · Showing the last reading from this session. MyUsage reads again in a minute."
+                : "CodeRabbit’s numbers are still being updated · Showing the last saved reading. MyUsage reads again in a minute."
         case .unavailable:
             guard showsReading else { return "Couldn’t read Personal Usage. Refresh to try again." }
             // A reading that could not be written to disk is not a saved one.
@@ -164,12 +193,20 @@ enum UsageState: Equatable {
                 ? "Offline · Showing the last reading from this session. Refresh to retry."
                 : "Offline · Showing the last saved reading. Refresh to retry."
         case .unexpected:
-            return "MyUsage hit an unexpected error. The log has the details. Press Refresh to try again."
+            // Before the first read got through, Refresh is off and Use Chrome Sign-In is the button that reads (#8).
+            return enrolled
+                ? "MyUsage hit an unexpected error. The log has the details. Press Refresh to try again."
+                : "MyUsage hit an unexpected error. The log has the details. Press Use Chrome Sign-In to try again."
         }
     }
 
+    /// The rule whose lone failure `UsageModel` shows as unavailable and reads again, because CodeRabbit's day
+    /// totals can lag behind its event list for a moment. A second failure in a row is the format change (#8).
+    static let recordDateRule = "current_record_date"
     /// Shown under Use Chrome Sign-In, so the macOS prompt is expected and answered in the way that lasts.
     static let keychainHint = "macOS will ask for your Mac login password to use “Chrome Safe Storage”. Choose Always Allow."
     /// Shown instead of a state's sentence while MyUsage looks for a new sign-in every few seconds.
     static let waitingText = "Waiting for your sign-in in Chrome…"
+    /// Shown above Use Chrome Sign-In under Open System Settings, so the owner knows it is the step after the switch.
+    static let chromeSignInRetryCue = "Already turned on Google Chrome?"
 }

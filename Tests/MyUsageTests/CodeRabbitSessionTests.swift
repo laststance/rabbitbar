@@ -188,6 +188,8 @@ private final class ScriptedChromeStore: ChromeSessionStore, @unchecked Sendable
     private var currentStamp: String?
     private var flags: [Bool] = []
     private var removals = 0
+    /// What the next reads find before ``result``, oldest first.
+    private var queued: [[SessionCredential]] = []
 
     /// A store that holds `sessions`, newest first, and reports `stamp`.
     ///
@@ -205,6 +207,15 @@ private final class ScriptedChromeStore: ChromeSessionStore, @unchecked Sendable
         whileReading = nil
     }
 
+    /// A store whose reads find `reads` in turn, and the last of them after that, while its stamp stays `stamp`:
+    /// a profile that could not be read at first is read later, and Chrome wrote none of its files in between.
+    init(reads: [[SessionCredential]], stamp: String?) {
+        result = .success(reads.last ?? [])
+        queued = Array(reads.dropLast())
+        currentStamp = stamp
+        whileReading = nil
+    }
+
     /// The `interactive` flag of every read of the store, oldest first.
     var interactiveFlags: [Bool] { lock.withLock { flags } }
 
@@ -215,9 +226,12 @@ private final class ScriptedChromeStore: ChromeSessionStore, @unchecked Sendable
     func setStamp(_ stamp: String?) { lock.withLock { currentStamp = stamp } }
 
     func sessions(interactive: Bool, now: Date) throws -> [SessionCredential] {
-        lock.withLock { flags.append(interactive) }
+        let next: [SessionCredential]? = lock.withLock {
+            flags.append(interactive)
+            return queued.isEmpty ? nil : queued.removeFirst()
+        }
         whileReading?()
-        return try result.get()
+        return try next ?? result.get()
     }
 
     func stamp() -> String? { lock.withLock { currentStamp } }
@@ -1209,7 +1223,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherAccount))
         XCTAssertNil(try vault.load())
         XCTAssertEqual(defaults.string(forKey: CodeRabbitSession.ownerKey), "github:2000002")
         XCTAssertEqual(transport.requests.map(\.procedure), [getSession, getUser])
@@ -1262,7 +1276,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.signIn)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.twoAccounts))
         XCTAssertNil(defaults.string(forKey: CodeRabbitSession.ownerKey))
         XCTAssertNil(try vault.load())
         XCTAssertEqual(transport.requests.map(\.procedure), [getSession, getUser, getSession, getUser])
@@ -1319,7 +1333,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherOrganization))
         XCTAssertEqual(transport.requests.map(\.procedure), [getSession, getUser])
     }
 
@@ -1553,7 +1567,7 @@ final class CodeRabbitSessionTests: XCTestCase {
             .formatChanged(rule: "not_found"),
             .offline,
             .formatChanged(rule: "band_label"),
-            .differentAccount,
+            .differentAccount(.anotherAccount),
             .unexpected(code: "keychain:-25300")
         ])
         for outcome in outcomes {
@@ -1750,7 +1764,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.refresh)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherOrganization))
         XCTAssertEqual(try vault.load(), stored)
         XCTAssertEqual(transport.requests.map(\.procedure), [getSession, getUser])
     }
@@ -1778,7 +1792,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherOrganization))
         XCTAssertEqual(try vault.load(), stored)
     }
 
@@ -1805,7 +1819,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert: the reading of another organization stays hidden, whatever kept Chrome from being read.
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherOrganization, chromeDataBlocked: true))
         XCTAssertEqual(try vault.load(), stored)
     }
 
@@ -1956,7 +1970,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherOrganization))
         XCTAssertEqual(try vault.load(), stored)
         XCTAssertEqual(transport.requests.map(\.cookie), [
             "cr-session=sess_fake_stored", "cr-session=sess_fake_stored", "cr-session=sess_fake_second_profile"
@@ -1987,11 +2001,112 @@ final class CodeRabbitSessionTests: XCTestCase {
         let result = await session.read(.scheduled)
 
         // Assert
-        XCTAssertEqual(result.outcome, .differentAccount)
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherAccount))
         XCTAssertEqual(transport.requests.map(\.cookie), [
             "cr-session=sess_fake_other_account", "cr-session=sess_fake_other_account",
             "cr-session=sess_fake_unanswered"
         ])
+    }
+
+    // Value: protects=when Chrome holds another account's session and the owner's own session with another
+    //   organization, the popover asks for laststance, the step that makes the owner's session pass;
+    //   fails_when=another account is named instead; why_new=the mismatch kinds are new (#8); seam=none;
+    //   no_claim=the live server's behaviour (scripted replies)
+    func testTheOwnersSessionWithAnotherOrganizationIsNamedBeforeAnotherAccount() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock = TestClock(start)
+        let expiry = instant("2026-11-30T10:00:00Z")
+        let anotherAccount = HTTPReply(status: 200, body: userBody(
+            providerUserID: "2000002", userName: "other-user", organizationID: "org_test_1",
+            organizationName: "laststance"))
+        let ownerInAnotherOrganization = HTTPReply(status: 200, body: userBody(
+            providerUserID: "1000001", userName: "octo-user", organizationID: "org_test_1",
+            organizationName: "another-organization"))
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session")), .reply(try fixtureReply("session"))],
+            getUser: [.reply(anotherAccount), .reply(ownerInAnotherOrganization)]
+        ])
+        let chrome = ScriptedChromeStore([SessionCredential(value: "sess_fake_other_account", expires: expiry),
+                                          SessionCredential(value: "sess_fake_owner_other_org", expires: expiry)])
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: chrome,
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .differentAccount(.anotherOrganization))
+    }
+
+    // Value: protects=after another account was seen, a 429 on the next Chrome session keeps the different-account
+    //   state, with its sentence and button, for the whole wait; fails_when=reads during the wait report the bare
+    //   429, which the popover shows as "Couldn't read Personal Usage"; why_new=finding of the final review of #9
+    //   (#8); seam=none; no_claim=the live server's behaviour (scripted replies)
+    func testA429AfterAnotherAccountWasSeenKeepsTheDifferentAccountStateDuringItsWait() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock = TestClock(start)
+        let expiry = instant("2026-11-30T10:00:00Z")
+        let anotherAccount = HTTPReply(status: 200, body: userBody(
+            providerUserID: "2000002", userName: "other-user", organizationID: "org_test_1",
+            organizationName: "laststance"))
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session")),
+                         .reply(HTTPReply(status: 429, headers: ["Retry-After": "600"]))],
+            getUser: [.reply(anotherAccount)]
+        ])
+        let chrome = ScriptedChromeStore([SessionCredential(value: "sess_fake_other_account", expires: expiry),
+                                          SessionCredential(value: "sess_fake_slowed_down", expires: expiry)])
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: chrome,
+                                  transport: transport, clock: clock)
+        let first = await session.read(.scheduled)
+
+        // Act
+        clock.advance(by: 60)
+        let duringTheWait = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(first.outcome, .differentAccount(.anotherAccount))
+        XCTAssertEqual(duringTheWait.outcome, .differentAccount(.anotherAccount))
+        XCTAssertEqual(transport.requests.count, 3)
+    }
+
+    // Value: protects=the wait after Sign In to CodeRabbit looks in Chrome again when its last look found only a
+    //   session the server rejected, so a profile that could not be read then is read at a later step;
+    //   fails_when=the wait skips Chrome until Chrome writes its files; why_new=finding of #8;
+    //   seam=ScriptedChromeStore(reads:stamp:); no_claim=the real store's unreadable profile
+    func testTheWaitLooksInChromeAgainWhenItsLastLookFoundOnlyARejectedSession() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock = TestClock(start)
+        let expiry = instant("2026-11-30T10:00:00Z")
+        let rejected = SessionCredential(value: "sess_fake_rejected", expires: expiry)
+        let readableLater = SessionCredential(value: "sess_fake_readable_later", expires: expiry)
+        let chrome = ScriptedChromeStore(reads: [[rejected], [rejected, readableLater]], stamp: "stamp-1")
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("error_unauthorized", status: 401)),
+                         .reply(try fixtureReply("session"))],
+            getUser: [.reply(try fixtureReply("user"))],
+            getHistory: [.reply(try fixtureReply("history_bounded"))]
+        ])
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: chrome,
+                                  transport: transport, clock: clock)
+        let first = await session.read(.waiting)
+
+        // Act
+        let second = await session.read(.waiting)
+
+        // Assert
+        XCTAssertEqual(first.outcome, .signInExpired)
+        guard case .ready = second.outcome else { return XCTFail("Expected a reading, got \(second.outcome)") }
+        XCTAssertEqual(chrome.interactiveFlags, [false, false])
     }
 
     func testACookieTheServerReplacedAndThenRejectedIsNotSentAgainFromAnotherChromeProfile() async throws {

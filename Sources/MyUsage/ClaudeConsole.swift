@@ -295,6 +295,19 @@ enum ClaudeConsole {
     static func isRefusal(_ body: Data) -> Bool {
         (try? JSONSerialization.jsonObject(with: body)) is [String: Any]
     }
+
+    /// Whether the body of a 403 names `account_session_invalid` in `error.details.error_code`, the code the
+    /// Console gives a sign-in it no longer accepts.
+    ///
+    /// The field is not documented. ``ClaudeConsoleAccounts`` reads it so that an ended sign-in needs no second
+    /// request to be told from missing billing access. A refusal without it says nothing either way, and the
+    /// organization list is asked as before.
+    static func namesEndedSession(_ body: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let error = object["error"] as? [String: Any],
+              let details = error["details"] as? [String: Any] else { return false }
+        return details["error_code"] as? String == "account_session_invalid"
+    }
 }
 
 // MARK: - Accounts
@@ -334,6 +347,9 @@ actor ClaudeConsoleAccounts: QuotaSource {
     private let clock: @Sendable () -> Date
     /// End of a 429 wait, by account. Reads the owner did not ask for skip the account until then.
     private var retryAfter: [String: Date] = [:]
+    /// The accounts removed since the last press. That press adds them again only after every new organization it
+    /// found, so that at the limit a removal makes room for a new account.
+    private var removedSinceLastPress: Set<String> = []
 
     /// - Parameters:
     ///   - defaults: Preferences holding the account list.
@@ -372,6 +388,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
             return ended(.unexpected(code: storeErrorCode(error)))
         }
         guard !sessions.isEmpty else { return ended(.noSignIn) }
+        let removed = removedSinceLastPress
+        removedSinceLastPress = []
 
         // The limit covers the requests only: the time the owner spent at the macOS prompt is over by now.
         let deadline = clock().addingTimeInterval(Self.pressLimit)
@@ -381,15 +399,75 @@ actor ClaudeConsoleAccounts: QuotaSource {
         var firstProblem: QuotaProblem?
         var settled: Set<String> = []
         var events: [ProviderEvent] = []
+        // Organizations removed since the last press that this press could read. They wait for the others, and
+        // each is stored with what its sign-in (an index into `sessions`) ended the loop with.
+        var returning: [(organization: ClaudeConsole.Organization, signIn: Int,
+                         reading: ClaudeConsole.Credits, email: String?)] = []
 
-        for session in sessions {
+        /// Keeps one organization this press could read: renews its account, or adds one while there is room.
+        ///
+        /// - Returns: The Keychain's error code when the sign-in could not be saved, which ends the press.
+        func keep(_ organization: ClaudeConsole.Organization, _ session: SiteCookieSession,
+                  _ reading: ClaudeConsole.Credits, email: String?) -> String? {
+            let known = list().first { $0.id == organization.id }
+            let existing = known != nil
+            if !existing, list().count >= ProviderLimits.accounts {
+                overLimit += 1
+                return nil
+            }
+            // The record is written first and the sign-in second: a record without a sign-in can be seen and
+            // removed, a sign-in without a record could not. An account keeps the address it is known by when
+            // the label could not be asked for this time.
+            let title = email ?? known?.email ?? organization.name ?? ClaudeConsole.text.name
+            let card = ClaudeConsole.card(id: organization.id, title: title, credits: reading, now: clock())
+            update { accounts in
+                if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
+                    accounts[index].name = organization.name
+                    accounts[index].email = email ?? accounts[index].email
+                    accounts[index].card = card
+                    accounts[index].problem = nil
+                } else {
+                    accounts.append(StoredAccount(id: organization.id, name: organization.name, email: email,
+                                                  card: card, problem: nil))
+                }
+            }
+            do {
+                try secrets.save(try JSONEncoder().encode(session), account: Self.secretName(organization.id),
+                                 label: "MyUsage Claude Console session")
+            } catch {
+                // Without its sign-in a new account is of no use; an existing one shows that it ended.
+                update { accounts in
+                    if existing {
+                        if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
+                            accounts[index].problem = .signInEnded
+                        }
+                    } else {
+                        accounts.removeAll { $0.id == organization.id }
+                    }
+                }
+                return storeErrorCode(error)
+            }
+            retryAfter[organization.id] = nil
+            if existing { renewed += 1 } else { added += 1 }
+            if let position = list().firstIndex(where: { $0.id == organization.id }) {
+                events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
+            }
+            return nil
+        }
+
+        let agent = userAgent
+
+        // A cookie a reply renews replaces the one Chrome gave in `session`, and that is what is stored. `latest`
+        // keeps each sign-in as its turn left it, for the organizations that come back after the loop.
+        var latest = sessions
+        for (signIn, chromeSession) in sessions.enumerated() {
+            var session = chromeSession
+            defer { latest[signIn] = session }
             guard clock() < deadline else { unchecked += 1; continue }
             // A sign-in that has expired, or that the Console rejects, is passed over.
-            guard let cookie = session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) else {
-                continue
-            }
+            guard session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) != nil else { continue }
             let organizations: [ClaudeConsole.Organization]
-            switch await get(ClaudeConsole.organizationsRequest(cookie: cookie, userAgent: userAgent),
+            switch await get({ ClaudeConsole.organizationsRequest(cookie: $0, userAgent: agent) }, with: &session,
                              limit: Self.pressRequestLimit) {
             case .rejected, .forbidden:
                 continue
@@ -413,8 +491,8 @@ actor ClaudeConsoleAccounts: QuotaSource {
             for organization in organizations where !settled.contains(organization.id) {
                 guard clock() < deadline else { sessionUnchecked = true; break }
                 let reading: ClaudeConsole.Credits
-                switch await get(ClaudeConsole.creditsRequest(organization: organization.id, cookie: cookie,
-                                                              userAgent: userAgent), limit: Self.pressRequestLimit) {
+                switch await get({ ClaudeConsole.creditsRequest(organization: organization.id, cookie: $0, userAgent: agent) },
+                                 with: &session, limit: Self.pressRequestLimit) {
                 case .forbidden:
                     // This sign-in may not read the organization's billing. It is not used, and an account
                     // whose own stored sign-in still works stays as it is.
@@ -440,53 +518,24 @@ actor ClaudeConsoleAccounts: QuotaSource {
                 // The label is asked for once per sign-in, and only when it turned out to be of use.
                 if !askedForEmail {
                     askedForEmail = true
-                    email = await label(cookie: cookie, limit: Self.pressRequestLimit)
+                    email = await label(with: &session, limit: Self.pressRequestLimit)
                 }
-                let known = list().first { $0.id == organization.id }
-                let existing = known != nil
-                if !existing, list().count >= ProviderLimits.accounts {
-                    overLimit += 1
+                // At the limit a new organization takes the free place before one the owner just removed.
+                if removed.contains(organization.id), !isStored(organization.id) {
+                    returning.append((organization, signIn, reading, email))
                     continue
                 }
-                // The record is written first and the sign-in second: a record without a sign-in can be seen and
-                // removed, a sign-in without a record could not. An account keeps the address it is known by
-                // when the label could not be asked for this time.
-                let title = email ?? known?.email ?? organization.name ?? ClaudeConsole.text.name
-                let card = ClaudeConsole.card(id: organization.id, title: title, credits: reading, now: clock())
-                update { accounts in
-                    if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
-                        accounts[index].name = organization.name
-                        accounts[index].email = email ?? accounts[index].email
-                        accounts[index].card = card
-                        accounts[index].problem = nil
-                    } else {
-                        accounts.append(StoredAccount(id: organization.id, name: organization.name, email: email,
-                                                      card: card, problem: nil))
-                    }
-                }
-                do {
-                    try secrets.save(try JSONEncoder().encode(session), account: Self.secretName(organization.id),
-                                     label: "MyUsage Claude Console session")
-                } catch {
-                    // Without its sign-in a new account is of no use; an existing one shows that it ended.
-                    update { accounts in
-                        if existing {
-                            if let index = accounts.firstIndex(where: { $0.id == organization.id }) {
-                                accounts[index].problem = .signInEnded
-                            }
-                        } else {
-                            accounts.removeAll { $0.id == organization.id }
-                        }
-                    }
-                    return ended(.unexpected(code: storeErrorCode(error)))
-                }
-                retryAfter[organization.id] = nil
-                if existing { renewed += 1 } else { added += 1 }
-                if let position = list().firstIndex(where: { $0.id == organization.id }) {
-                    events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
+                if let code = keep(organization, session, reading, email: email) {
+                    return ended(.unexpected(code: code))
                 }
             }
             if sessionUnchecked { unchecked += 1 }
+        }
+        // The organizations removed since the last press come back last, each while there is room.
+        for entry in returning {
+            if let code = keep(entry.organization, latest[entry.signIn], entry.reading, email: entry.email) {
+                return ended(.unexpected(code: code))
+            }
         }
 
         // The press ends in exactly one result: the first of this list that applies.
@@ -519,37 +568,67 @@ actor ClaudeConsoleAccounts: QuotaSource {
     }
 
     func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome {
+        await refresh(trigger, now: now, progress: { _ in })
+    }
+
+    /// Reads every stored account at the same time, each with its own sign-in and its own request limits.
+    ///
+    /// Accounts that keep one sign-in are the exception: they are read one after another, because a cookie the
+    /// Console renews in a reply to one of them is written to all of them, and the next one has to send it. Each
+    /// account's result is written as soon as its read ends and handed to `progress`, so one slow account does not
+    /// hold back the other cards. The cards keep the order of the stored list, and so do the events.
+    func refresh(_ trigger: ReadTrigger, now: Date,
+                 progress: @escaping @MainActor @Sendable (ProviderSnapshot) -> Void) async -> ProviderOutcome {
         var events: [ProviderEvent] = []
-        for account in list() {
-            // A 429 holds back every read the owner did not ask for.
-            if let until = retryAfter[account.id], clock() < until, trigger != .refresh {
-                if let position = list().firstIndex(where: { $0.id == account.id }) {
-                    events.append(ProviderEvent(account: position + 1, code: .unavailable, detail: "status=429"))
+        await withTaskGroup(of: (StoredAccount, Reading?).self) { group in
+            var due: [StoredAccount] = []
+            for account in list() {
+                // A 429 holds back every read the owner did not ask for.
+                if let until = retryAfter[account.id], clock() < until, trigger != .refresh {
+                    if let position = list().firstIndex(where: { $0.id == account.id }) {
+                        events.append(ProviderEvent(account: position + 1, code: .unavailable, detail: "status=429"))
+                    }
+                    continue
                 }
-                continue
+                due.append(account)
             }
-            // The account may have been removed while a request was on its way; then the read stopped and its
-            // result is dropped.
-            guard let outcome = await read(account),
-                  let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
-            update { accounts in
-                guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+            // The first account of each sign-in starts now; each of the others waits for the one before it.
+            var next: [String: StoredAccount] = [:]
+            for chain in signInGroups(due) {
+                for (earlier, later) in zip(chain, chain.dropFirst()) { next[earlier.id] = later }
+                let first = chain[0]
+                group.addTask { (first, await self.read(first)) }
+            }
+            while let (account, outcome) = await group.next() {
+                // The next account of the same sign-in sends what this read kept, also when this one was removed.
+                if let following = next[account.id] {
+                    group.addTask { (following, await self.read(following)) }
+                }
+                // The account may have been removed while a request was on its way; then the read stopped and its
+                // result is dropped.
+                guard let outcome, let position = list().firstIndex(where: { $0.id == account.id }) else { continue }
+                update { accounts in
+                    guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+                    switch outcome {
+                    case .card(let card, let email):
+                        accounts[index].card = card
+                        accounts[index].email = email ?? accounts[index].email
+                        accounts[index].problem = nil
+                    case .problem(let problem):
+                        accounts[index].problem = problem
+                    }
+                }
                 switch outcome {
-                case .card(let card, let email):
-                    accounts[index].card = card
-                    accounts[index].email = email ?? accounts[index].email
-                    accounts[index].problem = nil
+                case .card:
+                    events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
                 case .problem(let problem):
-                    accounts[index].problem = problem
+                    events.append(ProviderEvent(account: position + 1, code: problem.logCode, detail: problem.logDetail))
                 }
-            }
-            switch outcome {
-            case .card:
-                events.append(ProviderEvent(account: position + 1, code: .ready, detail: nil))
-            case .problem(let problem):
-                events.append(ProviderEvent(account: position + 1, code: problem.logCode, detail: problem.logDetail))
+                await progress(current())
             }
         }
+        // The reads end in any order; the log names the accounts in the order of their cards.
+        events.sort { ($0.account ?? 0) < ($1.account ?? 0) }
         return ProviderOutcome(snapshot: current(), events: events)
     }
 
@@ -567,7 +646,29 @@ actor ClaudeConsoleAccounts: QuotaSource {
         }
         update { $0.removeAll { $0.id == id } }
         retryAfter[id] = nil
+        removedSinceLastPress.insert(id)
         return RemovalOutcome(snapshot: current())
+    }
+
+    /// Puts the accounts that keep the same sign-in into one group, in the order of the list.
+    ///
+    /// Called by ``refresh(_:now:progress:)``, which reads the accounts of a group one after another. An account whose
+    /// Keychain item cannot be read or understood forms a group of its own, and its read says why.
+    ///
+    /// - Returns: The groups, none of them empty, in the order of their first account.
+    private func signInGroups(_ accounts: [StoredAccount]) -> [[StoredAccount]] {
+        var groups: [(session: SiteCookieSession?, accounts: [StoredAccount])] = []
+        for account in accounts {
+            let session = (try? secrets.load(Self.secretName(account.id))).flatMap { data in
+                try? JSONDecoder().decode(SiteCookieSession.self, from: data)
+            }
+            if let session, let index = groups.firstIndex(where: { $0.session == session }) {
+                groups[index].accounts.append(account)
+            } else {
+                groups.append((session, [account]))
+            }
+        }
+        return groups.map(\.accounts)
     }
 
     // MARK: One account
@@ -588,20 +689,22 @@ actor ClaudeConsoleAccounts: QuotaSource {
         catch VaultError.locked { return .problem(.keychainLocked) }
         catch { return .problem(.unexpected(code: storeErrorCode(error))) }
         // An item that is gone, cannot be understood or holds only expired cookies is a sign-in that ended.
-        guard let stored, let session = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
-              let cookie = session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) else {
+        guard let stored, var session = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
+              session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) != nil else {
             return .problem(.signInEnded)
         }
-        switch await get(ClaudeConsole.creditsRequest(organization: account.id, cookie: cookie, userAgent: userAgent),
-                         limit: Self.requestLimit, account: account.id) {
+        let agent = userAgent
+        switch await get({ ClaudeConsole.creditsRequest(organization: account.id, cookie: $0, userAgent: agent) },
+                         with: &session, limit: Self.requestLimit, account: account.id) {
         case .rejected:
             return .problem(.signInEnded)
         case .problem(let problem):
             return .problem(problem)
         case .forbidden:
-            // A 403 can mean an ended sign-in or a sign-in without billing access; the list tells them apart.
+            // A 403 that names no ended session can mean an ended sign-in or a sign-in without billing access;
+            // the list tells them apart.
             guard isStored(account.id) else { return nil }
-            switch await get(ClaudeConsole.organizationsRequest(cookie: cookie, userAgent: userAgent),
+            switch await get({ ClaudeConsole.organizationsRequest(cookie: $0, userAgent: agent) }, with: &session,
                              limit: Self.requestLimit) {
             case .body: return .problem(.accessDenied)
             case .rejected, .forbidden: return .problem(.signInEnded)
@@ -614,16 +717,17 @@ actor ClaudeConsoleAccounts: QuotaSource {
             guard isStored(account.id) else { return nil }
             retryAfter[account.id] = nil
             // The label is asked for until it is known.
-            let email = account.email == nil ? await label(cookie: cookie, limit: Self.requestLimit) : nil
+            let email = account.email == nil ? await label(with: &session, limit: Self.requestLimit) : nil
             let title = email ?? account.email ?? account.name ?? ClaudeConsole.text.name
             return .card(ClaudeConsole.card(id: account.id, title: title, credits: reading, now: clock()), email: email)
         }
     }
 
     /// Asks who the sign-in belongs to. Any failure gives no label and changes nothing else.
-    private func label(cookie: String, limit: TimeInterval) async -> String? {
-        guard case .body(let body) = await get(ClaudeConsole.bootstrapRequest(cookie: cookie, userAgent: userAgent),
-                                               limit: limit) else { return nil }
+    private func label(with session: inout SiteCookieSession, limit: TimeInterval) async -> String? {
+        let agent = userAgent
+        guard case .body(let body) = await get({ ClaudeConsole.bootstrapRequest(cookie: $0, userAgent: agent) },
+                                               with: &session, limit: limit) else { return nil }
         return ClaudeConsole.email(fromBootstrap: body)
     }
 
@@ -631,22 +735,33 @@ actor ClaudeConsoleAccounts: QuotaSource {
 
     private enum Fetch {
         case body(Data)
-        /// 401: the sign-in was rejected.
+        /// 401, or a 403 that names an ended session: the sign-in was rejected.
         case rejected
-        /// 403: rejected for the list, possibly "no billing access" for credits.
+        /// Any other 403 of the Console's own: rejected for the list, possibly "no billing access" for credits.
         case forbidden
         case problem(QuotaProblem)
     }
 
-    /// Sends one request and sorts its reply.
+    /// Sends one request with a sign-in and sorts its reply.
     ///
     /// - Parameters:
+    ///   - request: Builds the request for the sign-in's `Cookie` header.
+    ///   - session: The sign-in sent. A cookie the reply renews replaces it in place, and in the Keychain item of
+    ///     every account that keeps this sign-in.
     ///   - limit: The longest the request may take.
     ///   - account: The account a 429 wait belongs to, when the request reads a stored account.
-    private func get(_ request: URLRequest, limit: TimeInterval, account: String? = nil) async -> Fetch {
+    private func get(_ request: (String) -> URLRequest, with session: inout SiteCookieSession, limit: TimeInterval,
+                     account: String? = nil) async -> Fetch {
+        // A sign-in whose cookie expired meanwhile is one the Console would reject.
+        guard let cookie = session.header(now: clock(), requiring: ClaudeConsole.sessionCookieName) else { return .rejected }
         let reply: HTTPReply
-        do { reply = try await transport.send(request, timeout: limit) }
+        do { reply = try await transport.send(request(cookie), timeout: limit) }
         catch { return .problem(.offline) }
+        let renewed = session.renewed(by: reply.cookies, now: clock())
+        if renewed != session {
+            keep(renewed, replacing: session)
+            session = renewed
+        }
         // A bot-challenge page says nothing about the sign-in, whatever its status.
         if reply.isBotChallenge { return .problem(.unavailable(status: "challenge")) }
         switch reply.status {
@@ -655,7 +770,10 @@ actor ClaudeConsoleAccounts: QuotaSource {
         case 403:
             // The Console words its own refusal as JSON. Any other 403 comes from the network in front of it
             // and says nothing about the sign-in.
-            return ClaudeConsole.isRefusal(reply.body) ? .forbidden : .problem(.unavailable(status: "403"))
+            guard ClaudeConsole.isRefusal(reply.body) else { return .problem(.unavailable(status: "403")) }
+            // A refusal that names an ended session rejects the sign-in, as a 401 does. Any other one may be
+            // missing billing access, which only a second request can tell.
+            return ClaudeConsole.namesEndedSession(reply.body) ? .rejected : .forbidden
         case 429:
             if let account {
                 retryAfter[account] = CodeRabbitSession.retryDate(reply.header("Retry-After"), now: clock())
@@ -665,12 +783,57 @@ actor ClaudeConsoleAccounts: QuotaSource {
         }
     }
 
+    /// Keeps a cookie the Console renewed: every listed account whose stored sign-in is `old` gets `renewed`.
+    ///
+    /// One sign-in can be stored for several organizations, and all of them follow, so that none keeps a cookie the
+    /// Console may stop accepting. An account removed meanwhile is not listed any more, so nothing is written back
+    /// for it. A Keychain that fails here changes nothing: the stored sign-in works for as long as the Console
+    /// accepts it.
+    private func keep(_ renewed: SiteCookieSession, replacing old: SiteCookieSession) {
+        guard let data = try? JSONEncoder().encode(renewed) else { return }
+        for account in list() {
+            let name = Self.secretName(account.id)
+            guard let stored = try? secrets.load(name),
+                  (try? JSONDecoder().decode(SiteCookieSession.self, from: stored)) == old else { continue }
+            try? secrets.save(data, account: name, label: "MyUsage Claude Console session")
+        }
+    }
+
     // MARK: The stored list
 
-    private func list() -> [StoredAccount] {
+    /// One entry of the stored list, decoded on its own: the account, or `nil` when this build cannot read it.
+    private struct StoredEntry: Decodable {
+        let account: StoredAccount?
+
+        init(from decoder: Decoder) throws {
+            account = try? StoredAccount(from: decoder)
+        }
+    }
+
+    /// The accounts of the stored list that this build can read, in the stored order.
+    private func list() -> [StoredAccount] { storedList().accounts }
+
+    /// The stored list, read one account at a time.
+    ///
+    /// An entry this build cannot read, such as one that a later version wrote with a kind of card or problem
+    /// this build does not know, leaves out only itself. It comes back as JSON, so that ``update(_:)`` keeps it
+    /// for the version that wrote it.
+    ///
+    /// - Returns: The accounts this build reads, and the entries it cannot read.
+    private func storedList() -> (accounts: [StoredAccount], unreadable: [Any]) {
         guard let data = defaults.data(forKey: Self.listKey),
-              let accounts = try? JSONDecoder().decode([StoredAccount].self, from: data) else { return [] }
-        return accounts
+              let entries = try? JSONDecoder().decode([StoredEntry].self, from: data) else { return ([], []) }
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [Any] ?? []
+        var accounts: [StoredAccount] = []
+        var unreadable: [Any] = []
+        for (index, entry) in entries.enumerated() {
+            if let account = entry.account {
+                accounts.append(account)
+            } else if json.indices.contains(index) {
+                unreadable.append(json[index])
+            }
+        }
+        return (accounts, unreadable)
     }
 
     /// Whether the account is still listed. A read checks it before each further request, so that a removed
@@ -678,31 +841,53 @@ actor ClaudeConsoleAccounts: QuotaSource {
     private func isStored(_ id: String) -> Bool { list().contains { $0.id == id } }
 
     /// Changes the stored list in one step, so that nothing can run between its read and its write.
+    ///
+    /// The entries this build cannot read are written back after its own accounts, as they were, except one whose
+    /// id this build now keeps an account under: that account takes its place.
     private func update(_ change: (inout [StoredAccount]) -> Void) {
-        var accounts = list()
+        let stored = storedList()
+        var accounts = stored.accounts
         change(&accounts)
-        if accounts.isEmpty {
-            defaults.removeObject(forKey: Self.listKey)
-        } else if let data = try? JSONEncoder().encode(accounts) {
-            defaults.set(data, forKey: Self.listKey)
+        let ids = Set(accounts.map(\.id))
+        let kept = stored.unreadable.filter { entry in
+            guard let id = (entry as? [String: Any])?["id"] as? String else { return true }
+            return !ids.contains(id)
         }
+        if accounts.isEmpty, kept.isEmpty {
+            defaults.removeObject(forKey: Self.listKey)
+            return
+        }
+        // Each entry is written as JSON of its own and the list is joined around them: an entry this build cannot
+        // read has no StoredAccount to be encoded from.
+        guard let ours = try? accounts.map({ try JSONEncoder().encode($0) }),
+              let theirs = try? kept.map({ try JSONSerialization.data(withJSONObject: $0, options: .fragmentsAllowed) })
+        else { return }
+        defaults.set(Data("[".utf8) + Data((ours + theirs).joined(separator: Data(",".utf8))) + Data("]".utf8),
+                     forKey: Self.listKey)
     }
 
     /// The cards and problems as the section shows them.
     ///
-    /// Two cards with one title are told apart by the names of their organizations, and by a part of their ids
-    /// when the names do not tell them apart either.
+    /// Two cards with one title are told apart by a line under the title: the name of each organization, and a
+    /// part of its id where the name is missing, repeats the title or is shared by another card of the group.
     private func current() -> ProviderSnapshot {
         let accounts = list()
         var cards = accounts.compactMap(\.card)
         let names = Dictionary(accounts.map { ($0.id, $0.name ?? "") }, uniquingKeysWith: { first, _ in first })
         for (title, group) in Dictionary(grouping: cards.indices, by: { cards[$0].title }) where group.count > 1 {
             let groupNames = group.map { names[cards[$0].id] ?? "" }
-            // A name helps only when every card of the group has one, no two share it and none repeats the title.
-            let namesTellApart = Set(groupNames).count == group.count && !groupNames.contains("")
-                && !groupNames.contains(title)
             for (position, index) in group.enumerated() {
-                cards[index].title += " · " + (namesTellApart ? groupNames[position] : String(cards[index].id.prefix(4)))
+                let name = groupNames[position]
+                let id = String(cards[index].id.prefix(4))
+                if name.isEmpty || name == title {
+                    // A missing name, or one that repeats the title, says nothing: the id stands alone.
+                    cards[index].subtitle = id
+                } else if groupNames.filter({ $0 == name }).count > 1 {
+                    // A name that another card of the group shares stays, and the id tells the two apart.
+                    cards[index].subtitle = "\(name) · \(id)"
+                } else {
+                    cards[index].subtitle = name
+                }
             }
         }
         var problems: [String: QuotaProblem] = [:]

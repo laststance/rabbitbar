@@ -1,5 +1,4 @@
 import Foundation
-import LocalAuthentication
 import Security
 import SweetCookieKit
 
@@ -26,6 +25,19 @@ enum ReadTrigger: String, Sendable {
     case waiting
 }
 
+/// Why a valid session's reading is not shown: it is not the bound owner's, in laststance.
+///
+/// Each kind asks the owner to change something else, so the popover names the step that fits (#8).
+enum AccountMismatch: Equatable, Sendable {
+    /// The session belongs to another account than the bound owner.
+    case anotherAccount
+    /// The session has another organization than laststance selected: the owner's own session, or any session
+    /// before an owner is bound.
+    case anotherOrganization
+    /// Before an owner is bound, Chrome holds sessions of two accounts in laststance, so none could be bound.
+    case twoAccounts
+}
+
 /// How one read ended. `UsageModel` maps each case to a popover state and a log code.
 ///
 /// No case carries text from a response, a cookie or an error description: only rule names, status codes and
@@ -41,8 +53,9 @@ enum UsageOutcome: Equatable, Sendable {
     case permissionNeeded
     /// macOS refused the read of Chrome's data folder, so MyUsage cannot tell whether Chrome holds a sign-in.
     case chromeDataBlocked
-    /// A valid session belongs to another account, or has another organization selected.
-    case differentAccount
+    /// A valid session belongs to another account, or has another organization selected. `chromeDataBlocked` says
+    /// that macOS also kept MyUsage out of Chrome's data, so it could not look there for a session that passes.
+    case differentAccount(AccountMismatch, chromeDataBlocked: Bool = false)
     /// A response broke the validation rule named here.
     case formatChanged(rule: String)
     /// The server refused or was busy. `retryAfter` is set for a 429 and holds back unrequested reads until then.
@@ -239,6 +252,10 @@ actor CodeRabbitSession: UsageSession {
     private var number = 0
     /// End of a 429 wait.
     private var retryAfter: Date?
+    /// What the read that started the current 429 wait came to, when that was not the wait itself: another account
+    /// or organization it had seen before the 429. Reads during the wait report it, so the popover keeps that
+    /// state and its button instead of a bare 429 (#8).
+    private var waitOutcome: UsageOutcome?
     /// Session ids the server rejected since the current wait began. They are not requested again during it.
     private var rejected: Set<String> = []
     /// ``ChromeSessionStore/stamp()`` at the last scan that found nothing usable.
@@ -297,6 +314,8 @@ actor CodeRabbitSession: UsageSession {
     /// - Returns: The outcome and the status the model shows with it.
     func read(_ trigger: ReadTrigger) async -> SessionRead {
         let outcome = await outcome(for: trigger)
+        // A read that met a 429 after it had seen another account or organization ends as that account.
+        if retryAfter != nil, case .differentAccount = outcome { waitOutcome = outcome }
         return SessionRead(outcome: outcome,
                            status: SessionStatus(enrolled: enrolled, owner: owner, signedInUntil: expiry))
     }
@@ -337,9 +356,10 @@ actor CodeRabbitSession: UsageSession {
         // A 429 wait holds back every read the owner did not ask for. Refresh and the button end it.
         if let until = retryAfter {
             if now() < until, trigger != .refresh, !interactive {
-                return .unavailable(status: "429", retryAfter: until)
+                return waitOutcome ?? .unavailable(status: "429", retryAfter: until)
             }
             retryAfter = nil
+            waitOutcome = nil
         }
         // Outside the wait every read is a new scan, so earlier rejections no longer count.
         if trigger != .waiting { rejected.removeAll() }
@@ -353,11 +373,11 @@ actor CodeRabbitSession: UsageSession {
             catch { return .unexpected(code: Self.code(of: error)) }
             if let stored {
                 switch await usage(with: stored, pass: &pass) {
-                case .finished(.differentAccount):
+                case .finished(.differentAccount(let mismatch, _)):
                     // The stored session is valid but has another organization selected. Chrome may hold a session
                     // that passes, so this read looks there too and keeps the stored copy unless one does.
                     return await scan(interactive: false, waiting: trigger == .waiting, pass: &pass,
-                                      otherOrganization: stored.value)
+                                      stored: (stored.value, mismatch))
                 case .finished(let outcome): return outcome
                 case .unauthorized:
                     // The server ended this session: delete it and look in Chrome once (session rules 2 and 4).
@@ -384,7 +404,8 @@ actor CodeRabbitSession: UsageSession {
         case .stopped(let outcome): return .finished(outcome)
         case .user(let user, let organizationMatches):
             // Account rules: only the bound owner, with laststance selected.
-            guard organizationMatches, user.account == owner else { return .finished(.differentAccount) }
+            guard user.account == owner else { return .finished(.differentAccount(.anotherAccount)) }
+            guard organizationMatches else { return .finished(.differentAccount(.anotherOrganization)) }
             return await history(with: credential, user: user, pass: &pass)
         }
     }
@@ -398,21 +419,26 @@ actor CodeRabbitSession: UsageSession {
     ///   - interactive: Whether macOS may show its Keychain prompt.
     ///   - waiting: Whether this is a check during the wait for a sign-in.
     ///   - pass: The read this scan belongs to.
-    ///   - otherOrganization: The stored session's value, when this read already found it valid with another
-    ///     organization selected. It is not validated again, and it decides the outcome when nothing else passes.
+    ///   - stored: The stored session's value and why it does not pass, when this read already found it valid with
+    ///     another organization selected. It is not validated again, and it decides the outcome when nothing else
+    ///     passes.
     private func scan(interactive: Bool, waiting: Bool, pass: inout Pass,
-                      otherOrganization: String? = nil) async -> UsageOutcome {
+                      stored: (value: String, mismatch: AccountMismatch)? = nil) async -> UsageOutcome {
         let stamp = chrome.stamp()
         // Session rule 5: while waiting, a store Chrome has not written since the last look is not copied again.
         if waiting, let stamp, stamp == idleStamp {
-            return otherOrganization == nil ? nothingUsable : .differentAccount
+            return stored.map { .differentAccount($0.mismatch) } ?? nothingUsable
         }
         chrome.removeLeftoverCopies()
         let candidates: [SessionCredential]
         do { candidates = try chrome.sessions(interactive: interactive, now: now()) }
         catch {
-            // What the stored session already said stands when Chrome cannot be read.
-            if otherOrganization != nil { return .differentAccount }
+            // What the stored session already said stands when Chrome cannot be read. A blocked data folder is
+            // named with it: MyUsage could not look there for a session that passes.
+            if let stored {
+                return .differentAccount(stored.mismatch,
+                                         chromeDataBlocked: (error as? ChromeStoreError) == .dataBlocked)
+            }
             if case ChromeStoreError.permissionNeeded = error { return .permissionNeeded }
             // A blocked data folder says nothing about the sign-in, so it must not end as a missing or ended one.
             if case ChromeStoreError.dataBlocked = error { return .chromeDataBlocked }
@@ -426,8 +452,9 @@ actor CodeRabbitSession: UsageSession {
         }
 
         var passing: [(credential: SessionCredential, user: CodeRabbitUsage.UserInfo)] = []
-        var sawAnotherAccount = otherOrganization != nil
-        var tried: Set<String> = otherOrganization.map { [$0] } ?? []
+        // Why the sessions seen so far do not pass, the stored one included.
+        var mismatch = stored?.mismatch
+        var tried: Set<String> = stored.map { [$0.value] } ?? []
         for candidate in candidates {
             // Each session is validated at most once per scan, and a rejected one not again during a wait.
             guard !rejected.contains(candidate.value), tried.insert(candidate.value).inserted else { continue }
@@ -437,26 +464,32 @@ actor CodeRabbitSession: UsageSession {
                 // A validation that failed or timed out does not count as tried; the read ends here.
                 // What this read already saw stands, as it does when Chrome cannot be read: a session of another
                 // account or organization keeps the saved reading hidden.
-                return sawAnotherAccount ? .differentAccount : outcome
+                return mismatch.map { .differentAccount($0) } ?? outcome
             case .unauthorized:
                 // The server may have replaced the cookie before it rejected the session, so both values are spent.
                 rejected.insert(candidate.value)
                 rejected.insert(credential.value)
             case .user(let user, let organizationMatches):
-                if organizationMatches, owner == nil || user.account == owner {
+                let ownersAccount = owner == nil || user.account == owner
+                if organizationMatches, ownersAccount {
                     passing.append((credential, user))
-                } else {
-                    sawAnotherAccount = true
+                } else if ownersAccount {
+                    // Selecting laststance makes the owner's own session pass, so that step is named first.
+                    mismatch = .anotherOrganization
+                } else if mismatch == nil {
+                    mismatch = .anotherAccount
                 }
             }
             // A bound owner takes the first session that passes. Without one every session has to be seen.
             if owner != nil, !passing.isEmpty { break }
         }
         // Cookie age never decides whose numbers appear: sessions of two accounts bind none.
-        if owner == nil, Set(passing.map(\.user.account)).count > 1 { return .differentAccount }
+        if owner == nil, Set(passing.map(\.user.account)).count > 1 { return .differentAccount(.twoAccounts) }
         guard let chosen = passing.first else {
-            if sawAnotherAccount { return .differentAccount }
-            idleStamp = stamp
+            if let mismatch { return .differentAccount(mismatch) }
+            // Only a Chrome without any session lets the wait skip its files until Chrome writes them. A session
+            // the server rejected can sit beside a profile that could not be read, so the wait looks again (#8).
+            idleStamp = candidates.isEmpty ? stamp : nil
             return nothingUsable
         }
         idleStamp = nil
@@ -733,75 +766,48 @@ private struct EmptyChromeStore: ChromeSessionStore {
     func removeLeftoverCopies() {}
 }
 
-/// MyUsage's own Keychain item: a generic password in the login keychain, service `io.laststance.MyUsage`,
-/// account `cr-session`, holding the session id and its expiry.
+/// MyUsage's own Keychain item for CodeRabbit: a generic password in the login keychain, service
+/// `io.laststance.MyUsage`, account `cr-session`, labelled "MyUsage CodeRabbit session", holding the session id and
+/// its expiry as JSON.
 ///
-/// Only CodeRabbit uses it. The Claude Console and Muse keep their sign-ins through ``KeychainSecretStore``,
-/// which holds named items of opaque data. Two stores exist because this one is CodeRabbit's working path,
-/// checked against the live service, and the change that added the other providers had no live check for it,
-/// so it was left as it is. Moving CodeRabbit onto the shared store is a follow-up.
+/// It stores through ``KeychainSecretStore``, the store of the Claude Console and Muse, so that one piece of code
+/// reads and writes every sign-in. The item is the one earlier versions wrote, with the same service, account,
+/// label and attributes, so a sign-in stored before an update is found after it. The store's errors are the ones
+/// this vault always threw: ``VaultError/locked`` when macOS would have to ask, and `keychain:read:…`,
+/// `keychain:add:…` or `keychain:delete:…` otherwise. ``CodeRabbitSession/make(_:defaults:)`` creates it for the
+/// installed app.
 ///
 /// Items in the login keychain are never synchronized, and `kSecAttrAccessible` has no effect there. What protects
 /// the item is its access control list, which names the app that created it by code signature. A build with
 /// another signature is a different app to macOS, so reading the item would raise a prompt; every read here
 /// forbids that prompt and reports ``VaultError/locked`` instead.
-private struct KeychainSessionVault: SessionVault {
-    private var item: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: CodeRabbitSession.installedBundleIdentifier,
-         kSecAttrAccount as String: CodeRabbitUsage.sessionCookieName]
-    }
+struct KeychainSessionVault: SessionVault {
+    /// The item's account: the cookie's own name.
+    static let account = CodeRabbitUsage.sessionCookieName
+    /// The name Keychain Access shows for the item.
+    static let label = "MyUsage CodeRabbit session"
+    /// The shared store. Tests pass one over a keychain in memory.
+    var store = KeychainSecretStore()
 
     func load() throws -> SessionCredential? {
-        var query = item
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        query[kSecReturnData as String] = true
-        // A background read must fail instead of asking. The two string keys are `kSecUseAuthenticationUI` and
-        // `kSecUseAuthenticationUIFail`; their symbols are deprecated, while the file-based keychain still needs them.
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        query[kSecUseAuthenticationContext as String] = context
-        query["u_AuthUI"] = "u_AuthUIF"
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        switch status {
-        case errSecSuccess:
-            guard let data = result as? Data,
-                  let credential = try? JSONDecoder().decode(SessionCredential.self, from: data),
-                  !credential.value.isEmpty else {
-                // An item MyUsage cannot understand is of no use; the next import replaces it.
-                try delete()
-                return nil
-            }
-            return credential
-        case errSecItemNotFound:
+        guard let data = try store.load(Self.account) else { return nil }
+        guard let credential = try? JSONDecoder().decode(SessionCredential.self, from: data),
+              !credential.value.isEmpty else {
+            // An item MyUsage cannot understand is of no use; the next import replaces it.
+            try delete()
             return nil
-        case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
-            throw VaultError.locked
-        default:
-            throw VaultError.failed(code: "keychain:read:\(status)")
         }
+        return credential
     }
 
     func save(_ credential: SessionCredential) throws {
         let data: Data
         do { data = try JSONEncoder().encode(credential) }
         catch { throw VaultError.failed(code: "keychain:encode") }
-        // Replacing by delete and add also takes over an item that an earlier signature created.
-        try delete()
-        var attributes = item
-        attributes[kSecValueData as String] = data
-        attributes[kSecAttrLabel as String] = "MyUsage CodeRabbit session"
-        let status = SecItemAdd(attributes as CFDictionary, nil)
-        guard status == errSecSuccess else { throw VaultError.failed(code: "keychain:add:\(status)") }
+        try store.save(data, account: Self.account, label: Self.label)
     }
 
-    func delete() throws {
-        let status = SecItemDelete(item as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw VaultError.failed(code: "keychain:delete:\(status)")
-        }
-    }
+    func delete() throws { try store.delete(Self.account) }
 }
 
 /// What listing Chrome's data folders says about MyUsage's access to them.

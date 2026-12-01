@@ -93,6 +93,8 @@ struct UsageReadDiagnostic {
     static let waitStep: TimeInterval = 3
     /// The number of looks in one wait: two minutes at 3 seconds.
     static let waitChecks = 40
+    /// How long MyUsage waits before it reads again after a lone `current_record_date`.
+    static let lagRetryDelay: TimeInterval = 60
     /// Preference key set once the leftovers of the 1.1.1 sources have been removed.
     static let legacyCleanupKey = "legacy-sources-removed-v1"
     /// Preference key set while the last valid session Chrome showed belonged to another account or organization.
@@ -157,6 +159,11 @@ struct UsageReadDiagnostic {
     private var checkAgainAfterRead = false
     /// End of a 429 wait. The schedule does not read before it.
     private var retryAfter: Date?
+    /// Whether the last read that reached the usage history failed the rule `current_record_date`. A lone failure
+    /// may be day totals that lag behind the events, so only a second one in a row is a format change (#8).
+    private var recordDateLagged = false
+    /// The read a minute after a lone `current_record_date`.
+    private var lagRetry: Task<Void, Never>?
     /// True only while `onShowRequested` runs: the popover it reopens shows the result just read.
     private var reopeningAfterSignIn = false
     private var lastReadEnded: Date?
@@ -166,14 +173,23 @@ struct UsageReadDiagnostic {
     /// The sentence for the current state, or the waiting line while MyUsage looks for a new sign-in.
     var message: String {
         if waitingForSignIn, state.awaitsSignIn { return UsageState.waitingText }
-        return state.message(showsReading: showsReading, savedThisSession: cacheFailure != nil)
+        return state.message(showsReading: showsReading, savedThisSession: cacheFailure != nil,
+                             enrolled: sessionStatus.enrolled)
     }
 
     /// Whether a reading is on screen.
     var showsReading: Bool { rate != nil || noActivity || activity != nil }
 
-    /// Whether the reading on screen is drawn dimmed.
-    var dimsReading: Bool { state.reading == .dimmed }
+    /// Whether the reading on screen is drawn dimmed: its state asks for it, or the reading was restored from disk
+    /// and no read of this run has verified it yet.
+    ///
+    /// A restored reading is the last one saved. A save that failed before a restart can leave an older one there
+    /// (#8), so a restored reading is never drawn as the current one.
+    var dimsReading: Bool { state.reading == .dimmed || (state == .ready && !verifiedThisRun && showsReading) }
+
+    /// The words above a dimmed reading. A reading whose save failed is not a saved one, so the label never stands
+    /// beside the warning that it could not be saved (#8).
+    var lastReadingLabel: String { cacheFailure == nil ? "Last saved reading" : "Last reading from this session" }
 
     /// Whether the owner completed Use Chrome Sign-In. Until then Refresh has nothing it may read.
     var enrolled: Bool { sessionStatus.enrolled }
@@ -195,6 +211,32 @@ struct UsageReadDiagnostic {
     /// owner would have to quit MyUsage to try again. ``PopoverView`` draws it under Open System Settings. An
     /// owner who completed a read tries again with Refresh.
     var offersChromeSignInRetry: Bool { state == .chromeDataBlocked && !sessionStatus.enrolled }
+
+    /// Whether the section offers Open Personal Usage. A state whose own button already leads into Chrome, Open
+    /// CodeRabbit or Sign In to CodeRabbit, shows that one route there and not a second. ``PopoverView`` draws the
+    /// link at the bottom of the section while the owner shows links to each service.
+    var showsPersonalUsageLink: Bool { action != .openCodeRabbit && action != .signIn }
+
+    /// Whether the footer's small indicator stands for CodeRabbit's read: a read runs over a reading on screen.
+    /// Without a reading the section shows its own progress line, and the read that Use Chrome Sign-In started
+    /// shows its row under that button, so the footer stays quiet then. ``PopoverView`` also shows the indicator
+    /// while a further provider reads.
+    var showsFooterProgress: Bool { busy && showsReading && !readingSignIn }
+
+    /// Whether the different-account state also offers Open System Settings, under Open CodeRabbit.
+    ///
+    /// It does when macOS kept MyUsage out of Chrome's data in the same read: the stored sign-in decided the state,
+    /// and MyUsage could not look in Chrome for one that passes (#8). ``PopoverView`` draws the second button.
+    var offersChromeDataSettings: Bool {
+        if case .differentAccount(_, chromeDataBlocked: true) = state { return true }
+        return false
+    }
+
+    /// The cue above the blocked state's second button, or `nil` while that button is not offered.
+    ///
+    /// Without it, Use Chrome Sign-In under Open System Settings did not say that it is the step after the switch
+    /// (#8). ``PopoverView`` draws it above that button.
+    var chromeSignInRetryCue: String? { offersChromeSignInRetry ? UsageState.chromeSignInRetryCue : nil }
 
     /// A warning that the reading on screen could not be saved for the next visit.
     var cacheWarning: String? {
@@ -220,7 +262,8 @@ struct UsageReadDiagnostic {
     ///   - legacyFiles: Files and folders the 1.1.1 sources left on disk, removed with the upgrade cleanup.
     ///   - openInChrome: Opens a URL in Google Chrome and reports how that went.
     ///   - openSettings: Opens a pane of System Settings and says whether macOS took the request.
-    ///   - pause: Waits between two looks into Chrome; tests step it by hand.
+    ///   - pause: Waits between two looks into Chrome, and before the read again after a lone `current_record_date`;
+    ///     tests step it by hand.
     ///   - version: The app version for the log line.
     ///   - recordDiagnostic: Receives one diagnostic per read.
     init(session: UsageSession, defaults: UserDefaults,
@@ -250,7 +293,8 @@ struct UsageReadDiagnostic {
         if !launch.enrolled {
             state = .firstLaunch
         } else {
-            state = hiddenForOtherAccount ? .differentAccount : .ready
+            // Which account or organization it was is not kept; the launch read finds out again.
+            state = hiddenForOtherAccount ? .differentAccount(nil) : .ready
         }
 
         removeLegacyState(files: legacyFiles)
@@ -472,6 +516,9 @@ struct UsageReadDiagnostic {
 
     /// Applies one read's outcome and returns what the log line says about it.
     private func receive(_ result: SessionRead) -> (ReadLogCode, String?) {
+        // A read that ended makes the read again after a lone `current_record_date` moot.
+        lagRetry?.cancel()
+        lagRetry = nil
         sessionStatus = result.status
         signedInUntil = result.status.signedInUntil
         switch result.outcome {
@@ -479,13 +526,22 @@ struct UsageReadDiagnostic {
             // The session changed under this read, so it wrote nothing and what is on screen stays.
             return (.superseded, nil)
         case .ready(let reading, let account, let organization):
+            recordDateLagged = false
             return (accept(reading, account: account, organization: organization), nil)
         case .noSignIn: settle(.noSignIn)
         case .signInExpired: settle(.signInExpired)
         case .permissionNeeded: settle(.permissionNeeded)
         case .chromeDataBlocked: settle(.chromeDataBlocked)
-        case .differentAccount: settle(.differentAccount)
-        case .formatChanged(let rule): settle(.formatChanged(rule: rule))
+        case .differentAccount(let mismatch, let blocked):
+            settle(.differentAccount(mismatch, chromeDataBlocked: blocked))
+        case .formatChanged(let rule) where rule == UsageState.recordDateRule && !recordDateLagged:
+            // The reading stays and MyUsage reads again in a minute; a second one in a row is the format change.
+            recordDateLagged = true
+            settle(.unavailable(status: rule))
+            readAgainSoon()
+        case .formatChanged(let rule):
+            recordDateLagged = rule == UsageState.recordDateRule
+            settle(.formatChanged(rule: rule))
         case .unavailable(let status, let until):
             settle(.unavailable(status: status))
             // Set after settling: this outcome is the one that carries a wait.
@@ -503,7 +559,7 @@ struct UsageReadDiagnostic {
         // schedule is not held back by a deadline the session has already dropped.
         retryAfter = nil
         // Another account's session hides the reading until the owner's account is verified again.
-        if next == .differentAccount {
+        if case .differentAccount = next {
             hiddenForOtherAccount = true
             defaults.set(true, forKey: Self.otherAccountKey)
         }
@@ -514,6 +570,16 @@ struct UsageReadDiagnostic {
         // The wait looks for a missing sign-in. In any other state it ends, and the normal schedule goes on:
         // a failing server or network is not asked again every 3 seconds.
         if !next.awaitsSignIn { endWait() }
+    }
+
+    /// Reads again a minute after a lone `current_record_date`, as the schedule would, unless another read ended
+    /// first. Called by ``receive(_:)``.
+    private func readAgainSoon() {
+        lagRetry = Task { [weak self] in
+            await self?.pause(Self.lagRetryDelay)
+            guard let self, !Task.isCancelled else { return }
+            self.scheduledRead()
+        }
     }
 
     /// Whether one more look into Chrome may follow by itself: a sign-in is still missing, or the network was in
@@ -532,11 +598,13 @@ struct UsageReadDiagnostic {
         if !same { visitAnchor = nil; displayedRate = nil }
         let timestamp = now()
         let rate = reading.refill.rate
+        // A band CodeRabbit did not name leaves the refill panel out; only an empty week is "no activity" (#8).
+        let noActivity = reading.refill == .noActivity
         let snapshot = SavedUsage(account: account, organization: organization,
-                                  rate: rate, rateRetrieved: timestamp,
+                                  rate: rate, rateRetrieved: rate != nil || noActivity ? timestamp : nil,
                                   activity: reading.activity, activityRetrieved: timestamp,
                                   previousVisitRate: same ? record?.previousVisitRate : nil,
-                                  noActivity: rate == nil ? true : nil)
+                                  noActivity: noActivity ? true : nil)
         record = snapshot
         verifiedThisRun = true
         hiddenForOtherAccount = false
@@ -556,9 +624,11 @@ struct UsageReadDiagnostic {
     }
 
     private var isFresh: Bool {
+        // A panel the reading does not have, such as the refill panel of a band CodeRabbit did not name, has no date
+        // and does not count.
         guard verifiedThisRun, state == .ready, cacheFailure == nil,
-              let rateRetrieved, let activityRetrieved else { return false }
-        let elapsed = now().timeIntervalSince(min(rateRetrieved, activityRetrieved))
+              let retrieved = [rateRetrieved, activityRetrieved].compactMap({ $0 }).min() else { return false }
+        let elapsed = now().timeIntervalSince(retrieved)
         return (0...60).contains(elapsed)
     }
 
@@ -586,7 +656,9 @@ struct UsageReadDiagnostic {
     /// Opens the Files & Folders pane of System Settings, where the owner turns on Google Chrome under MyUsage.
     /// Called by Open System Settings, the button of the state in which macOS blocks Chrome's data.
     func openChromeDataSettings() {
-        notice = openSettings(Self.filesAndFoldersSettingsURL) ? "" : "Couldn’t open System Settings."
+        // The state's sentence starts at Files & Folders. Without the button the owner needs the whole way there.
+        notice = openSettings(Self.filesAndFoldersSettingsURL)
+            ? "" : "Couldn’t open System Settings. Open it and go to Privacy & Security → Files & Folders."
     }
 
     /// Opens a page in Google Chrome, the only browser whose store MyUsage reads. A failure keeps what is on

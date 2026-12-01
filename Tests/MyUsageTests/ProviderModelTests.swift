@@ -257,6 +257,27 @@ private final class DiagnosticSink {
         XCTAssertFalse(model.connected)
     }
 
+    // Value: protects=the … menu's Remove items are off while a press runs and on again once it has ended;
+    //   fails_when=a Remove chosen during a press waits unseen, and the card and the item look unchanged until the
+    //   press ends; why_new=issue #16, from the outside design review of #15; seam=none; no_claim=the drawn menu
+    func testTheRemoveItemsAreOffWhileAPressRuns() async {
+        // Arrange
+        let source = ControlledSource(connected(["a", "b"]))
+        let model = makeModel(source)
+        await model.restore().value
+
+        // Act
+        let press = model.connect()
+        await settle { source.pendingConnects == 1 }
+        let whileThePressRuns = model.removals.map(\.enabled)
+        source.finishConnect(ProviderOutcome(snapshot: connected(["a", "b"]), result: .renewed(count: 2, unchecked: 0)))
+        await press.value
+
+        // Assert
+        XCTAssertEqual(whileThePressRuns, [false, false])
+        XCTAssertEqual(model.removals.map(\.enabled), [true, true])
+    }
+
     // Value: protects=a press shows in the section from the click on, also while it waits for a refresh that
     //   is still running; fails_when=the click looks as if nothing happened and the macOS prompt appears much
     //   later; why_new=found by the pre-landing review: the press showed only once the refresh had ended;
@@ -285,6 +306,33 @@ private final class DiagnosticSink {
         XCTAssertFalse(model.pressing)
     }
 
+    // Value: protects=a press that waits for a running refresh says that it waits, and says that it reads the
+    //   sign-in from Chrome once it does; fails_when=a waiting press already claims to read Chrome, where no macOS
+    //   prompt comes yet; why_new=issue #16, from the outside design review of #15; seam=none; no_claim=the drawn line
+    func testAPressThatWaitsForARunningRefreshSaysThatItWaits() async throws {
+        // Arrange
+        let source = ControlledSource(connected())
+        let model = makeModel(source)
+        await model.restore().value
+        let refresh = try XCTUnwrap(model.refresh())
+        await settle { source.pendingRefreshes == 1 }
+
+        // Act
+        let press = model.connect()
+        let whileTheRefreshRuns = model.pressProgress
+        source.finishRefresh(ProviderOutcome(snapshot: connected()))
+        await refresh.value
+        await settle { source.pendingConnects == 1 }
+        let whileThePressReads = model.pressProgress
+        source.finishConnect(ProviderOutcome(snapshot: connected(), result: .renewed(count: 1, unchecked: 0)))
+        await press.value
+
+        // Assert
+        XCTAssertEqual(whileTheRefreshRuns, "Waiting for the refresh to finish…")
+        XCTAssertEqual(whileThePressReads, "Reading your sign-in from Chrome…")
+        XCTAssertNil(model.pressProgress)
+    }
+
     // Value: protects=a grant's long name takes a second line and stays whole; fails_when=two grants that
     //   differ at the end of a long name look the same, because both are cut after one line;
     //   why_new=found by the outside design review; seam=none; no_claim=the drawn text itself (its height only)
@@ -309,6 +357,106 @@ private final class DiagnosticSink {
         // Assert: the card grows by one line of 12 pt text.
         XCTAssertGreaterThanOrEqual(long - short, 12)
         XCTAssertLessThanOrEqual(long - short, 20)
+    }
+
+    /// What VoiceOver reads of a view, element by element in its order, taken from SwiftUI's accessibility tree.
+    ///
+    /// SwiftUI builds the tree only while an assistive app asks for it, so the helper sets the attribute that
+    /// VoiceOver sets on an app, and takes it back at teardown. A date of the last reading reads `Last reading …`,
+    /// because its words depend on the Mac's time zone.
+    private func spokenOrder(of view: some View) -> [String] {
+        _ = NSApplication.shared
+        // The setter is deprecated in name only; it is what an assistive app still sends.
+        let setter = NSSelectorFromString("accessibilitySetValue:forAttribute:")
+        NSApp.perform(setter, with: NSNumber(value: true), with: "AXEnhancedUserInterface")
+        addTeardownBlock { @MainActor in
+            NSApp.perform(setter, with: NSNumber(value: false), with: "AXEnhancedUserInterface")
+        }
+        let hosting = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 400), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        var spoken: [String] = []
+        func walk(_ element: NSObject) {
+            // SwiftUI's nodes answer the accessibility messages without declaring the protocol, so they are sent by name.
+            func ask(_ message: String) -> Any? { element.perform(NSSelectorFromString(message))?.takeUnretainedValue() }
+            let label = ask("accessibilityLabel") as? String ?? ""
+            let words = label.isEmpty ? (ask("accessibilityValue") as? String ?? "") : label
+            if !words.isEmpty { spoken.append(words.hasPrefix("Last reading ") ? "Last reading …" : words) }
+            for case let child as NSObject in ask("accessibilityChildren") as? [Any] ?? [] { walk(child) }
+        }
+        walk(hosting)
+        return spoken
+    }
+
+    // Value: protects=VoiceOver reads that a card could not be refreshed, what to do and the date of its last
+    //   reading before its amounts; fails_when=the amounts are read first, as if they were current; why_new=issue
+    //   #16, from the outside design review of #15; seam=SwiftUI's accessibility tree; no_claim=VoiceOver's own
+    //   speech and the drawn colours
+    func testACardThatCouldNotBeRefreshedSaysSoBeforeItsAmounts() {
+        // Arrange
+        let clock = Date(timeIntervalSince1970: 1_796_000_000)
+        let card = QuotaCard(id: "a", title: "fake-account@example.invalid", badge: "Fake",
+                             lines: [.meter(label: "Fake credit", usedPercent: 25, value: "$75.00 left",
+                                            ends: Date(timeIntervalSince1970: 1_796_600_000), kind: .credit),
+                                     .amount(label: "Balance", value: "$1.00")],
+                             retrieved: clock)
+        let view = QuotaCardView(card: card, problem: .signInEnded, clock: clock, provider: "Fake Provider",
+                                 button: "Add Account")
+            .frame(width: 300)
+
+        // Act
+        let spoken = spokenOrder(of: view)
+
+        // Assert
+        XCTAssertEqual(spoken, ["fake-account@example.invalid", "Not refreshed", "Fake",
+                                "Sign-in ended. Sign in in Chrome, then press Add Account.", "Last reading …",
+                                "Fake credit, $75.00 left, 25% used, ends in 6d 22h", "Balance, $1.00"])
+    }
+
+    // Value: protects=an organization's name has a line of its own under a long address, so it is not cut short with
+    //   it; fails_when=the line is not drawn, or shares the title's line; why_new=issue #16; seam=none; no_claim=the
+    //   drawn text itself (its height only)
+    func testTheLineThatTellsTwoCardsApartHasALineOfItsOwn() {
+        // Arrange
+        let clock = Date(timeIntervalSince1970: 1_796_000_000)
+        func height(ofACardWithTheLine subtitle: String?) -> CGFloat {
+            let card = QuotaCard(id: "a", title: "a-very-long-fake-account-name@example.invalid", subtitle: subtitle,
+                                 badge: "Fake", lines: [.amount(label: "Balance", value: "$1.00")], retrieved: clock)
+            let view = QuotaCardView(card: card, problem: nil, clock: clock, provider: "Fake Provider",
+                                     button: "Add Account")
+                .frame(width: 300)
+            return NSHostingView(rootView: view).fittingSize.height
+        }
+
+        // Act
+        let without = height(ofACardWithTheLine: nil)
+        let with = height(ofACardWithTheLine: "Fake Organization With A Long Name")
+
+        // Assert: the card grows by one line of 11 pt text.
+        XCTAssertGreaterThanOrEqual(with - without, 11)
+        XCTAssertLessThanOrEqual(with - without, 20)
+    }
+
+    // Value: protects=the … menu's Remove items name the organization of each card that shares its title with
+    //   another; fails_when=two Remove items read alike; why_new=issue #16: the name left the title for a line of
+    //   its own; seam=none; no_claim=the drawn menu
+    func testTheRemoveItemsNameTheLineThatTellsTwoCardsApart() async {
+        // Arrange
+        var first = card("a", title: "fake-account@example.invalid")
+        first.subtitle = "Fake Org One"
+        var second = card("b", title: "fake-account@example.invalid")
+        second.subtitle = "Fake Org Two"
+        let model = makeModel(ControlledSource(ProviderSnapshot(cards: [first, second], problems: [:], connected: true)))
+
+        // Act
+        await model.restore().value
+
+        // Assert
+        XCTAssertEqual(model.removals.map(\.title), ["Remove fake-account@example.invalid · Fake Org One",
+                                                     "Remove fake-account@example.invalid · Fake Org Two"])
     }
 
     // Value: protects=after a press of any provider the popover is asked back through the hub, once;
@@ -566,8 +714,10 @@ private final class DiagnosticSink {
         XCTAssertEqual(Set(log.entries.map(\.requestID)).count, 1)
     }
 
-    // Value: protects=a card that could not be refreshed says what to do next; fails_when=a problem shows no
-    //   next step, as the access-denied caption first did; why_new=found by the DX review; seam=none; no_claim=popover layout
+    // Value: protects=a card that could not be refreshed says what to do next, and a Keychain that kept the sign-in
+    //   back says to unlock the login keychain before Refresh; fails_when=a problem shows no next step, as the
+    //   access-denied caption first did, or the Keychain row sends the owner to a Refresh that cannot help yet;
+    //   why_new=found by the DX review; the unlock step by issue #16; seam=none; no_claim=popover layout
     func testACardThatCouldNotBeRefreshedSaysWhatToDoNext() {
         // Arrange
         let problems: [QuotaProblem] = [.signInEnded, .accessDenied, .formatChanged(rule: "muse_action"),
@@ -584,7 +734,7 @@ private final class DiagnosticSink {
             "Muse changed its data. MyUsage needs an update. Rule: muse_action",
             "Muse couldn’t be read right now. Showing the last reading. Press Refresh to try again later.",
             "Couldn’t reach Muse. Showing the last reading. Check the connection, then press Refresh.",
-            "The Keychain didn’t release this sign-in. Showing the last reading. Press Refresh, or press Connect Muse to read it from Chrome again.",
+            "The Keychain didn’t release this sign-in. Showing the last reading. Unlock the login keychain and press Refresh, or press Connect Muse to read it from Chrome again.",
             "Unexpected error. The log has the details. Press Refresh to try again."
         ])
     }

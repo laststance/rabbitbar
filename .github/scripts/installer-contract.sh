@@ -12,6 +12,8 @@ work="$(mktemp -d)"
 standin_pid=""
 finish() {
     [[ -n "$standin_pid" ]] && kill -KILL "$standin_pid" 2>/dev/null || true
+    # A check may have left an install folder read-only.
+    chmod -R u+w "$work" 2>/dev/null || true
     rm -rf "$work"
 }
 trap finish EXIT
@@ -30,12 +32,20 @@ run_install() {
     ./Scripts/install.sh "$@" >"$work/out" 2>"$work/err" || status=$?
 }
 
-# A fake `open` that only records its arguments, placed first on PATH.
+# A fake `open`, placed first on PATH, that starts nothing. For each call it records what is at the path it was given,
+# a stand-in or the new build, then each argument on a line of its own, so that "--args --show" passed as one argument
+# and as two differ. It ends with the status the check chose. A check can have it make the install folder read-only, so
+# that nothing can be moved back, or send it Ctrl-C and a closed terminal's signals as the fake `arch` below does.
 mkdir -p "$work/bin"
 cat >"$work/bin/open" <<'EOF'
 #!/bin/sh
-echo "$*" >>"$FAKE_OPEN_LOG"
-exit 0
+if [ ! -e "$1/Contents/MacOS/MyUsage" ]; then found=nothing
+elif cmp -s "$1/Contents/MacOS/MyUsage" "$STANDIN_EXE"; then found=stand-in
+else found="new build"; fi
+{ echo "open: $found"; for argument in "$@"; do printf '%s\n' "$argument"; done; } >>"$FAKE_OPEN_LOG"
+[ -n "$FAKE_OPEN_READ_ONLY" ] && chmod a-w "$MYUSAGE_INSTALL_DIR"
+[ -n "$FAKE_INTERRUPT" ] && for s in INT HUP QUIT TERM PIPE; do kill -"$s" "$PPID"; done
+exit "${FAKE_OPEN_STATUS:-0}"
 EOF
 chmod +x "$work/bin/open"
 # A fake `arch` in front of the real one. Instead of running a MyUsage it records the step it was asked for, which
@@ -60,7 +70,8 @@ case "$3" in
 esac
 EOF
 chmod +x "$work/bin/arch"
-export FAKE_ARCH_LOG="$work/arch.log" STANDIN_PID="" FAKE_INTERRUPT=""
+export FAKE_ARCH_LOG="$work/arch.log" STANDIN_PID="" FAKE_INTERRUPT="" FAKE_OPEN_STATUS="" FAKE_OPEN_READ_ONLY=""
+export STANDIN_EXE="$work/standin"
 export PATH="$work/bin:$PATH"
 
 # A stand-in for the app: "ignore-term" ignores SIGTERM, otherwise SIGTERM ends it.
@@ -94,6 +105,11 @@ bundle_fingerprint() {
     (cd "$1" && find . -type f -exec shasum {} + | sort)
 }
 
+# Whether the fake open's log holds exactly the given lines: for each call, what was at the path, then its arguments.
+open_log_is() {
+    printf '%s\n' "$@" | diff - "$FAKE_OPEN_LOG" >&2
+}
+
 echo "check: an unknown flag exits 2 with the usage line" >&2
 run_install --bogus
 [[ "$status" -eq 2 ]] || fail "--bogus exited $status, expected 2"
@@ -106,7 +122,8 @@ echo "check: --help exits 0 and names the flags, the variables and the codes" >&
 run_install --help
 [[ "$status" -eq 0 ]] || fail "--help exited $status, expected 0"
 for word in --open --carry-over-from MYUSAGE_SIGN_IDENTITY MYUSAGE_INSTALL_DIR UNKNOWN_OPTION DESTINATION_OCCUPIED \
-    STILL_RUNNING PROCESS_CHECK_FAILED CARRY_OVER_FAILED RELAUNCH_FAILED ADHOC_SIGNING PREVIOUS_LEFT_BEHIND; do
+    STILL_RUNNING PROCESS_CHECK_FAILED CARRY_OVER_FAILED RELAUNCH_FAILED PREVIOUS_RESTORED RESTORE_FAILED ADHOC_SIGNING \
+    PREVIOUS_LEFT_BEHIND; do
     grep -q -- "$word" "$work/out" || fail "--help does not name $word"
 done
 
@@ -152,6 +169,28 @@ grep -q "(PROCESS_CHECK_FAILED)" "$work/err" || fail "stderr does not report PRO
 [[ "$(bundle_fingerprint "$dir/MyUsage.app")" == "$before" ]] || fail "the bundle was replaced although pgrep failed"
 [[ ! -s "$work/out" ]] || fail "PROCESS_CHECK_FAILED case printed on stdout"
 
+# Value: protects=a pgrep that fails after the swap neither deletes the MyUsage the new build replaced nor says that
+#   nothing was replaced; fails_when=the earlier app goes with the staging folder, or the message is the one of the
+#   first check; why_new=a failed check ended the launch wait with the first check's message, then the cleanup deleted
+#   the earlier app; seam=pgrep (it fails once open was called); no_claim=a real pgrep error
+echo "check: a pgrep that fails after the swap keeps the MyUsage it replaced and says where" >&2
+dir="$(mktemp -d "$work/pgreplate.XXXXXX")"
+make_standin_bundle "$dir"
+before="$(bundle_fingerprint "$dir/MyUsage.app")"
+export FAKE_OPEN_LOG="$work/open-pgrep-late.log"
+# No MyUsage runs before the new build is opened; from then on pgrep fails with its own error.
+printf '#!/bin/sh\n[ -e "$FAKE_OPEN_LOG" ] && exit 3\nexit 1\n' >"$work/bin/pgrep"
+chmod +x "$work/bin/pgrep"
+MYUSAGE_INSTALL_DIR="$dir" run_install --open
+rm -f "$work/bin/pgrep"
+[[ "$status" -eq 1 ]] || fail "a check that failed after the swap exited $status, expected 1"
+grep -q "(PROCESS_CHECK_FAILED)" "$work/err" || fail "stderr does not report PROCESS_CHECK_FAILED after the swap"
+grep -q "nothing was replaced" "$work/err" && fail "after the swap the message says that nothing was replaced"
+kept="$(echo "$dir"/.myusage-install.*/previous.app)"
+[[ -d "$kept" && "$before" == "$(bundle_fingerprint "$kept")" ]] || fail "the MyUsage it replaced was deleted"
+grep -qF "kept at $kept." "$work/err" || fail "the message does not say where the MyUsage it replaced is kept"
+codesign --verify --strict "$dir/MyUsage.app" || fail "the new build is not where the install left it"
+
 echo "check: a MyUsage that ignores SIGTERM stops the install with STILL_RUNNING" >&2
 dir="$(mktemp -d "$work/still.XXXXXX")"
 make_standin_bundle "$dir"
@@ -183,32 +222,89 @@ kill -KILL "$standin_pid"
 wait "$standin_pid" 2>/dev/null || true
 standin_pid=""
 
-echo "check: a build that does not start ends with RELAUNCH_FAILED" >&2
-dir="$(mktemp -d "$work/relaunch.XXXXXX")"
+# Value: protects=a new build that does not start never takes the place of the MyUsage that worked, and what ran runs
+#   again; fails_when=the new build stays, the earlier app is deleted or not opened again, or a failing open ends the
+#   script first; why_new=#8 and #16 asked for the earlier app back after a failed first launch; seam=open (it starts
+#   nothing and fails); no_claim=why a real build does not start
+echo "check: a build that does not start gives way to the MyUsage it replaced, which starts again if it ran" >&2
+for was_running in yes no; do
+    dir="$(mktemp -d "$work/restore.XXXXXX")"
+    make_standin_bundle "$dir"
+    before="$(bundle_fingerprint "$dir/MyUsage.app")"
+    option=""
+    if [[ "$was_running" == yes ]]; then
+        "$dir/MyUsage.app/Contents/MacOS/MyUsage" &
+        standin_pid=$!
+    else
+        # Without a running copy only --open starts the new build.
+        option=--open
+    fi
+    export FAKE_OPEN_LOG="$work/open-restore-$was_running.log"
+    FAKE_OPEN_STATUS=1 MYUSAGE_INSTALL_DIR="$dir" run_install ${option:+"$option"}
+    [[ "$status" -eq 1 ]] || fail "a build that did not start exited $status, expected 1"
+    grep -q "(PREVIOUS_RESTORED)" "$work/err" || fail "stderr does not report PREVIOUS_RESTORED"
+    [[ "$(cat "$work/out")" == "$dir/MyUsage.app" ]] || fail "stdout is not exactly the installed path"
+    [[ "$before" == "$(bundle_fingerprint "$dir/MyUsage.app")" ]] || fail "the MyUsage it replaced is not back in place"
+    rm -f "$dir/.myusage-install.lock"
+    [[ "$(ls -1A "$dir")" == "MyUsage.app" ]] || fail "the build that did not start was left in the install folder"
+    if [[ "$was_running" == yes ]]; then
+        open_log_is "open: new build" "$dir/MyUsage.app" "open: stand-in" "$dir/MyUsage.app" \
+            || fail "the new build was not started first and the MyUsage it replaced after it"
+        # A reaped process has no state and an unreaped one shows "Z"; anything else is still alive.
+        state="$(ps -o stat= -p "$standin_pid" || true)"
+        [[ -z "$state" || "$state" == Z* ]] || fail "the stand-in did not quit on SIGTERM"
+    else
+        open_log_is "open: new build" "$dir/MyUsage.app" --args --show \
+            || fail "a MyUsage that was not running was started"
+    fi
+    standin_pid=""
+done
+
+# Value: protects=Ctrl-C or a closed terminal while the start is awaited never deletes the MyUsage the new build
+#   replaced, which lies in a folder that goes with the script until then; fails_when=a signal ends the script before
+#   the earlier app is back; why_new=the earlier app now waits in that folder for the start; seam=open (it sends the
+#   signals); no_claim=SIGKILL and a power failure, after which the folder stays
+echo "check: a build that does not start gives way to the MyUsage it replaced also when the install is interrupted" >&2
+dir="$(mktemp -d "$work/restoreinterrupt.XXXXXX")"
 make_standin_bundle "$dir"
-"$dir/MyUsage.app/Contents/MacOS/MyUsage" &
-standin_pid=$!
-export FAKE_OPEN_LOG="$work/open-relaunch.log"
-MYUSAGE_INSTALL_DIR="$dir" run_install
-[[ "$status" -eq 1 ]] || fail "RELAUNCH_FAILED case exited $status, expected 1"
-grep -q "(RELAUNCH_FAILED)" "$work/err" || fail "stderr does not report RELAUNCH_FAILED"
-[[ "$(cat "$work/out")" == "$dir/MyUsage.app" ]] || fail "RELAUNCH_FAILED case did not print the installed path"
-[[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app" ]] || fail "open was not called once with the installed path"
-codesign --verify --strict "$dir/MyUsage.app" || fail "the new build is not in place"
-# A reaped process has no state and an unreaped one shows "Z"; anything else is still alive.
-state="$(ps -o stat= -p "$standin_pid" || true)"
-[[ -z "$state" || "$state" == Z* ]] || fail "the stand-in did not quit on SIGTERM"
-standin_pid=""
+before="$(bundle_fingerprint "$dir/MyUsage.app")"
+export FAKE_OPEN_LOG="$work/open-restore-interrupt.log"
+FAKE_INTERRUPT=yes FAKE_OPEN_STATUS=1 MYUSAGE_INSTALL_DIR="$dir" run_install --open
+[[ "$status" -eq 1 ]] || fail "an interrupted restore exited $status, expected 1"
+grep -q "(PREVIOUS_RESTORED)" "$work/err" || fail "an interrupted install did not report PREVIOUS_RESTORED"
+[[ "$before" == "$(bundle_fingerprint "$dir/MyUsage.app")" ]] || fail "the MyUsage it replaced is not back in place"
+rm -f "$dir/.myusage-install.lock"
+[[ "$(ls -1A "$dir")" == "MyUsage.app" ]] || fail "an interrupted restore left something in the install folder"
+
+# Value: protects=a MyUsage that cannot be put back is never deleted, and the message says where it is;
+#   fails_when=the staging folder goes with the script, or the message does not name the kept app; why_new=as above;
+#   seam=open (it makes the install folder read-only); no_claim=a disk that fails in another way
+echo "check: a MyUsage that cannot be put back stays where the message says" >&2
+dir="$(mktemp -d "$work/norestore.XXXXXX")"
+make_standin_bundle "$dir"
+before="$(bundle_fingerprint "$dir/MyUsage.app")"
+export FAKE_OPEN_LOG="$work/open-norestore.log"
+FAKE_OPEN_READ_ONLY=yes FAKE_OPEN_STATUS=1 MYUSAGE_INSTALL_DIR="$dir" run_install --open
+chmod u+w "$dir"
+[[ "$status" -eq 1 ]] || fail "a restore that failed exited $status, expected 1"
+grep -q "(RESTORE_FAILED)" "$work/err" || fail "stderr does not report RESTORE_FAILED"
+kept="$(echo "$dir"/.myusage-install.*/previous.app)"
+[[ -d "$kept" && "$before" == "$(bundle_fingerprint "$kept")" ]] || fail "the MyUsage it replaced was deleted"
+grep -qF "kept at $kept " "$work/err" || fail "the message does not say where the MyUsage it replaced is kept"
+codesign --verify --strict "$dir/MyUsage.app" || fail "the new build is not where the install left it"
+open_log_is "open: new build" "$dir/MyUsage.app" --args --show || fail "open was not called once, for the new build"
 
 echo "check: --open survives the lock re-exec and asks the new build to show its popover" >&2
 dir="$(mktemp -d "$work/open.XXXXXX")"
 export FAKE_OPEN_LOG="$work/open-flag.log"
 MYUSAGE_INSTALL_DIR="$dir" run_install --open
-# The fake open starts nothing, so the install ends with RELAUNCH_FAILED after the bundle is in place.
+# The fake open starts nothing, and nothing was installed before, so the new build stays with RELAUNCH_FAILED.
 [[ "$status" -eq 1 ]] || fail "--open case exited $status, expected 1 from RELAUNCH_FAILED"
 grep -q "(RELAUNCH_FAILED)" "$work/err" || fail "--open did not try to start the new build"
 [[ "$(cat "$work/out")" == "$dir/MyUsage.app" ]] || fail "--open case did not print the installed path"
-[[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app --args --show" ]] || fail "open was not asked to show the popover"
+# One line for each argument: "--args --show" as one argument would not show the popover.
+open_log_is "open: new build" "$dir/MyUsage.app" --args --show || fail "open was not asked to show the popover"
+codesign --verify --strict "$dir/MyUsage.app" || fail "a new build that replaced nothing did not stay"
 
 echo "check: --carry-over-from takes one bundle identifier that is not the app's own" >&2
 export FAKE_OPEN_LOG="$work/open-badmove.log"
@@ -249,11 +345,12 @@ make_standin_bundle "$dir" io.laststance.Before
 standin_pid=$!
 export STANDIN_PID="$standin_pid" FAKE_OPEN_LOG="$work/open-move.log"
 MYUSAGE_INSTALL_DIR="$dir" run_install --carry-over-from io.laststance.Before --open
-# The fake open starts nothing, so the install ends with RELAUNCH_FAILED after the bundle is in place.
+# The fake open starts nothing, so the install ends with RELAUNCH_FAILED after the bundle is in place. A move never
+# puts the earlier app back: its data now belongs to the new build.
 [[ "$status" -eq 1 ]] || fail "a move exited $status, expected 1 from RELAUNCH_FAILED"
 grep -q "(RELAUNCH_FAILED)" "$work/err" || fail "a move did not try to start the new build"
 [[ "$(cat "$work/out")" == "$dir/MyUsage.app" ]] || fail "a move did not print exactly the installed path"
-[[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app --args --show" ]] || fail "open was not asked to show the popover"
+open_log_is "open: new build" "$dir/MyUsage.app" --args --show || fail "open was not asked to show the popover"
 printf '%s\n' "--carry-over-from io.laststance.Before installed=io.laststance.Before running=no" \
     "--erase-previous io.laststance.Before installed=io.laststance.MyUsage running=no" >"$work/expected"
 diff "$work/expected" "$FAKE_ARCH_LOG" >&2 || fail "the steps of the move or their order changed"
@@ -283,7 +380,7 @@ for was_running in yes no; do
     [[ "$before" == "$(bundle_fingerprint "$dir/MyUsage.app")" ]] || fail "the earlier bundle was changed"
     [[ "$(wc -l <"$FAKE_ARCH_LOG" | tr -d ' ')" -eq 1 ]] || fail "something was erased after a failed copy"
     if [[ "$was_running" == yes ]]; then
-        [[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app" ]] || fail "the earlier app was not started again"
+        open_log_is "open: stand-in" "$dir/MyUsage.app" || fail "the earlier app was not started again"
     else
         [[ ! -e "$FAKE_OPEN_LOG" ]] || fail "an app that was not running was started"
     fi
@@ -321,7 +418,7 @@ for was_running in yes no; do
     [[ "$before" == "$(bundle_fingerprint "$dir/MyUsage.app")" ]] || fail "the earlier app is not back in place"
     [[ "$(ls -1 "$dir")" == "MyUsage.app" ]] || fail "the install folder holds something besides MyUsage.app"
     if [[ "$was_running" == yes ]]; then
-        [[ "$(cat "$FAKE_OPEN_LOG")" == "$dir/MyUsage.app" ]] || fail "the earlier app was not started again"
+        open_log_is "open: stand-in" "$dir/MyUsage.app" || fail "the earlier app was not started again"
     else
         [[ ! -e "$FAKE_OPEN_LOG" ]] || fail "an app that was not running was started"
     fi
@@ -370,7 +467,7 @@ standin_pid=$!
 export FAKE_OPEN_LOG="$work/open-noterminal.log"
 # Standard output is closed, so the line with the installed path cannot be written.
 MYUSAGE_INSTALL_DIR="$dir" ./Scripts/install.sh --carry-over-from io.laststance.Before >&- 2>"$work/err" || true
-[[ "$(cat "$FAKE_OPEN_LOG" 2>/dev/null)" == "$dir/MyUsage.app" ]] || fail "the new build was not started without a terminal"
+open_log_is "open: new build" "$dir/MyUsage.app" || fail "the new build was not started without a terminal"
 standin_pid=""
 rm -f "$FAKE_ARCH_LOG"
 

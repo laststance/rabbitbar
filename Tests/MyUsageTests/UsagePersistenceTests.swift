@@ -376,6 +376,50 @@ private struct UnregisteredLoginItem: LoginItemService {
         XCTAssertEqual(nextLaunch.rate?.hourly, 9)
     }
 
+    // Value: protects=a dimmed reading whose save failed is called the last reading from this session, never the
+    //   last saved one, beside the warning that it could not be saved; fails_when=the label says "Last saved
+    //   reading"; why_new=finding of #8; seam=UnwritablePreferences; no_claim=the label's look
+    func testAnEndedSignInCallsAReadingWhoseSaveFailedTheLastReadingFromThisSession() async throws {
+        // Arrange
+        let store = try unwritablePreferences()
+        let markers = testCacheDirectory(for: store)
+        let session = ControlledSession()
+        let model = launchModel(session, defaults: store, markers: markers)
+        store.rejectWrites = true
+        try await finish(model.refresh(), on: session,
+                         with: .ready(reading: liveReading(hourly: 7), account: "github:1001", organization: "laststance"))
+
+        // Act
+        try await finish(model.refresh(), on: session, with: .signInExpired)
+
+        // Assert
+        XCTAssertTrue(model.dimsReading)
+        XCTAssertEqual(model.cacheWarning, "Couldn’t save this reading for the next visit.")
+        XCTAssertEqual(model.lastReadingLabel, "Last reading from this session")
+    }
+
+    // Value: protects=the blocked state, too, calls a reading whose save failed the last reading from this session;
+    //   fails_when=it says "Last saved reading" over a reading that could not be saved; why_new=finding of the
+    //   review of #11 (#8); seam=UnwritablePreferences; no_claim=the label's look
+    func testTheBlockedStateCallsAReadingWhoseSaveFailedTheLastReadingFromThisSession() async throws {
+        // Arrange
+        let store = try unwritablePreferences()
+        let markers = testCacheDirectory(for: store)
+        let session = ControlledSession()
+        let model = launchModel(session, defaults: store, markers: markers)
+        store.rejectWrites = true
+        try await finish(model.refresh(), on: session,
+                         with: .ready(reading: liveReading(hourly: 7), account: "github:1001", organization: "laststance"))
+
+        // Act
+        try await finish(model.refresh(), on: session, with: .chromeDataBlocked)
+
+        // Assert
+        XCTAssertEqual(model.state, .chromeDataBlocked)
+        XCTAssertTrue(model.dimsReading)
+        XCTAssertEqual(model.lastReadingLabel, "Last reading from this session")
+    }
+
     func testRecordWithoutAGrantShowsNoPanelsUntilALiveSaveAndAnUnwritableMarkerFolderWithholdsIt() throws {
         // Arrange a record saved before grants existed, under a marker folder whose parent refuses writes.
         let files = FileManager.default

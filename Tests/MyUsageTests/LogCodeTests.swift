@@ -94,7 +94,7 @@ final class LogCodeTests: XCTestCase {
     func testEachStateWritesItsOwnCodeAndFirstLaunchWritesNone() {
         // Arrange
         let states: [UsageState] = [.firstLaunch, .ready, .noSignIn, .signInExpired, .permissionNeeded,
-                                    .chromeDataBlocked, .differentAccount, .formatChanged(rule: "band_label"),
+                                    .chromeDataBlocked, .differentAccount(.anotherAccount), .formatChanged(rule: "band_label"),
                                     .unavailable(status: "503"), .offline, .unexpected(code: "keychain:-1")]
 
         // Act
@@ -117,7 +117,7 @@ final class LogCodeTests: XCTestCase {
         let message = state.message(showsReading: true)
 
         // Assert
-        XCTAssertEqual(message, "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage.")
+        XCTAssertEqual(message, "macOS blocked MyUsage from Google Chrome’s data. In Files & Folders, turn on Google Chrome under MyUsage.")
         XCTAssertEqual(state.action, .openSystemSettings)
         XCTAssertEqual(state.reading, .dimmed)
         XCTAssertFalse(state.awaitsSignIn)

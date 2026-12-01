@@ -379,4 +379,57 @@ final class CodeRabbitUsageTests: XCTestCase {
                                                 observedText: "Nov 28, 2026 at 18:51"))
         XCTAssertEqual(reading.activity.days.count, 8)
     }
+
+    // MARK: Follow-ups of the 1.2.0 review (#8)
+
+    /// A history fixture with its `days` changed by `change`, re-encoded in the same envelope.
+    private func history(_ name: String, changingDays change: (inout [[String: Any]]) -> Void) throws -> Data {
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: try fixture(name)) as? [String: Any])
+        var result = try XCTUnwrap(root["result"] as? [String: Any])
+        var data = try XCTUnwrap(result["data"] as? [String: Any])
+        var days = try XCTUnwrap(data["days"] as? [[String: Any]])
+        change(&days)
+        data["days"] = days
+        result["data"] = data
+        root["result"] = result
+        return try JSONSerialization.data(withJSONObject: root)
+    }
+
+    // Value: protects=a week whose day totals count reviews never reads "No review activity", even when the
+    //   history names no event and no transition; fails_when=the refill says no activity beside a busy day;
+    //   why_new=decision on #8; seam=none; no_claim=how the live server fills its lists
+    func testDayTotalsWithReviewsButNoEventOrTransitionDoNotClaimNoActivity() throws {
+        // Arrange
+        let body = try history("history_no_activity") { days in
+            days[7]["total_decisions"] = 3
+            days[7]["within_capacity_decisions"] = 3
+        }
+
+        // Act
+        let reading = try CodeRabbitUsage.reading(from: body, locale: enUS)
+
+        // Assert
+        XCTAssertEqual(reading.refill, .bandUnknown)
+        XCTAssertNil(reading.refill.rate)
+        XCTAssertEqual(reading.activity.days.last, UsageDay(date: "2026-11-28", within: 3, limited: 0, credits: 0))
+    }
+
+    // Value: protects=a day the history leaves out is drawn as a day without reviews, so every later bar keeps
+    //   its date; fails_when=the chart closes the gap and shifts the bars; why_new=decision on #8; seam=none;
+    //   no_claim=days missing before the first or after the last day the history names
+    func testADayMissingFromTheHistoryIsDrawnAsADayWithoutReviews() throws {
+        // Arrange
+        let body = try history("history_bounded") { days in days.remove(at: 3) }
+
+        // Act
+        let reading = try CodeRabbitUsage.reading(from: body, locale: enUS)
+
+        // Assert
+        XCTAssertEqual(reading.activity.days.map(\.date), [
+            "2026-11-21", "2026-11-22", "2026-11-23", "2026-11-24",
+            "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-28"
+        ])
+        XCTAssertEqual(reading.activity.days[3], UsageDay(date: "2026-11-24", within: 0, limited: 0, credits: 0))
+        XCTAssertTrue(reading.activity.isValid)
+    }
 }

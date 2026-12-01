@@ -27,6 +27,9 @@ struct QuotaCard: Equatable, Codable, Sendable, Identifiable {
     let id: String
     /// The account label shown above the rows.
     var title: String
+    /// A line of its own under the title that tells this card from another with the same title: the organization's
+    /// name, a part of its id, or both. The provider sets it when it lists its cards; a stored reading has none.
+    var subtitle: String? = nil
     /// The plan name shown beside the title, when the service names one.
     var badge: String?
     var lines: [QuotaLine]

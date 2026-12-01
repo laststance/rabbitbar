@@ -34,6 +34,12 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         json(#"{"account": {"email_address": "\#(email)"}}"#)
     }
 
+    /// The Console's 403 for a sign-in it no longer accepts, in the shape public reports of its errors show.
+    private func endedSession() -> HTTPReply {
+        json(#"{"type": "error", "error": {"type": "permission_error", "message": "Invalid authorization", "details": {"error_visibility": "user_facing", "error_code": "account_session_invalid"}}}"#,
+             status: 403)
+    }
+
     /// A transport that answers by sign-in and path; anything else is a 404.
     private func transport(_ routes: [String: HTTPReply]) -> ScriptedSiteTransport {
         ScriptedSiteTransport { request in
@@ -231,6 +237,24 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(fakes.secrets.accounts, [])
     }
 
+    // Value: protects=a press whose credits request the Console refuses with the code of an ended session says
+    //   that the sign-in in Chrome ended, with the way to sign in again; fails_when=the press says the sign-in has
+    //   no organization whose billing it can read; why_new=issue #16; seam=none; no_claim=that the Console sends
+    //   this undocumented code at a press
+    func testAPressWhoseCreditsAreRefusedForAnEndedSessionSaysTheSignInEnded() async {
+        // Arrange: the list answers, and the credits of its one organization are refused for an ended session.
+        let fakes = make(sessions: [session("a")], transport: transport([
+            "\(cookieA) /api/organizations": organizations(orgA),
+            "\(cookieA) /api/organizations/\(orgA)/prepaid/credits": endedSession()]))
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .signInEnded)
+        XCTAssertEqual(fakes.secrets.accounts, [])
+    }
+
     // Value: protects=an organization one profile can read stays readable when a later profile is refused;
     //   fails_when=the result depends on the order of Chrome's profiles; why_new=found by the outside review;
     //   seam=none; no_claim=real Console roles (scripted replies)
@@ -296,6 +320,50 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertEqual(outcome.result, .overLimit(count: 1))
         XCTAssertEqual(outcome.snapshot.cards.count, 8)
         XCTAssertEqual(outcome.events, [ProviderEvent(account: nil, code: .unavailable, detail: "status=account_limit")])
+    }
+
+    // Value: protects=with eight accounts, removing one and pressing Add Account adds the new account, also when
+    //   the removed account's sign-in comes first in Chrome; fails_when=the removed account takes the free place
+    //   back and the new one hits the limit; why_new=issue #16, found by Devin's review of #15; seam=none;
+    //   no_claim=the order of real Chrome profiles
+    func testAtTheLimitANewAccountTakesThePlaceOfOneJustRemoved() async {
+        // Arrange: eight accounts; the first is removed; Chrome holds its sign-in first and a ninth account's next.
+        var all: [String: HTTPReply] = [:]
+        var sessions: [SiteCookieSession] = []
+        var organizations: [String] = []
+        for index in 1...9 {
+            let organization = "0000000\(index)-0000-4000-8000-000000000000"
+            all.merge(routes("sessionKey=fake-session-\(index)", organization)) { $1 }
+            sessions.append(session("\(index)"))
+            organizations.append(organization)
+        }
+        let fakes = make(sessions: Array(sessions.prefix(8)), transport: transport(all))
+        _ = await fakes.accounts.connect(now: fakes.clock.now)
+        _ = await fakes.accounts.remove(organizations[0])
+        fakes.cookies.hold([sessions[0], sessions[8]])
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .added(count: 1, overLimit: 1, unchecked: 0))
+        XCTAssertEqual(outcome.snapshot.cards.map(\.id), Array(organizations[1...8]))
+    }
+
+    // Value: protects=an account removed since the last press comes back at the next press while there is room;
+    //   fails_when=a removal by mistake cannot be undone with Add Account; why_new=issue #16: a removed account now
+    //   waits for the new ones; seam=none; no_claim=none beyond protects
+    func testAnAccountRemovedSinceTheLastPressComesBackWhileThereIsRoom() async {
+        // Arrange
+        let (fakes, _) = await twoAccounts()
+        _ = await fakes.accounts.remove(orgA)
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .added(count: 1, overLimit: 0, unchecked: 0))
+        XCTAssertEqual(outcome.snapshot.cards.map(\.id), [orgB, orgA])
     }
 
     // Value: protects=a press stops asking after 45 seconds, keeps what it added and counts the rest as not
@@ -379,9 +447,78 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         XCTAssertTrue(keychain.contains("fake-session-a"))
     }
 
-    // Value: protects=two accounts whose organizations share a name can be told apart; fails_when=two cards
-    //   carry the same title; why_new=new provider; seam=none; no_claim=the Console's real names
-    func testTwoAccountsWithTheSameOrganizationNameGetDifferentTitles() async {
+    /// Adds account a through a press, then stores beside it an entry of account b that this build cannot read:
+    /// its problem is a case that a later version might add. Chrome's sign-in b reads organization b.
+    private func accountBesideAnEntryThisBuildCannotRead() async throws -> Fakes {
+        let all = routes(cookieA, orgA, email: "fake-a@example.invalid").merging(routes(cookieB, orgB)) { $1 }
+        let fakes = make(sessions: [session("a")], transport: transport(all))
+        _ = await fakes.accounts.connect(now: fakes.clock.now)
+        let stored = try XCTUnwrap(fakes.defaults.data(forKey: ClaudeConsoleAccounts.listKey))
+        var entries = try XCTUnwrap(JSONSerialization.jsonObject(with: stored) as? [Any])
+        entries.append(["id": orgB, "name": "Fake Org Two", "problem": ["fakeLaterProblem": [String: Any]()]])
+        fakes.defaults.set(try JSONSerialization.data(withJSONObject: entries), forKey: ClaudeConsoleAccounts.listKey)
+        return fakes
+    }
+
+    /// Each entry of the stored list as `<id> <case of its problem>`, or `<id> none`, read as plain JSON.
+    private func storedEntries(_ defaults: UserDefaults) throws -> [String] {
+        let stored = try XCTUnwrap(defaults.data(forKey: ClaudeConsoleAccounts.listKey))
+        let entries = try XCTUnwrap(JSONSerialization.jsonObject(with: stored) as? [[String: Any]])
+        return entries.map { entry in
+            "\(entry["id"] as? String ?? "?") \((entry["problem"] as? [String: Any])?.keys.sorted().first ?? "none")"
+        }
+    }
+
+    // Value: protects=a stored account this build cannot read, as a later version may write one, leaves the other
+    //   accounts on screen; fails_when=one unknown problem or card hides every account until the later version
+    //   runs again; why_new=issue #16; seam=preferences; no_claim=what a later version will really store
+    func testAStoredAccountThisBuildCannotReadHidesOnlyItself() async throws {
+        // Arrange
+        let fakes = try await accountBesideAnEntryThisBuildCannotRead()
+
+        // Act
+        let snapshot = await fakes.accounts.snapshot()
+
+        // Assert
+        XCTAssertEqual(snapshot.cards.map(\.id), [orgA])
+        XCTAssertTrue(snapshot.connected)
+    }
+
+    // Value: protects=an entry this build cannot read is still stored after this build writes the list, so the
+    //   version that wrote it finds its account again; fails_when=a press of an earlier build drops a later
+    //   version's account for good; why_new=issue #16; seam=preferences; no_claim=the later version's own reading
+    func testAStoredAccountThisBuildCannotReadIsKeptWhenTheListIsWritten() async throws {
+        // Arrange
+        let fakes = try await accountBesideAnEntryThisBuildCannotRead()
+
+        // Act: a press renews account a and writes the list.
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .renewed(count: 1, unchecked: 0))
+        XCTAssertEqual(try storedEntries(fakes.defaults), ["\(orgA) none", "\(orgB) fakeLaterProblem"])
+    }
+
+    // Value: protects=an account this build adds under the id of an entry it cannot read takes that entry's place
+    //   and is not listed twice; fails_when=the later version finds two accounts with one id; why_new=issue #16;
+    //   seam=preferences; no_claim=none beyond protects
+    func testAnAccountAddedUnderTheIdOfAnEntryThisBuildCannotReadTakesItsPlace() async throws {
+        // Arrange: Chrome now holds sign-in b as well.
+        let fakes = try await accountBesideAnEntryThisBuildCannotRead()
+        fakes.cookies.hold([session("a"), session("b")])
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.result, .added(count: 1, overLimit: 0, unchecked: 0))
+        XCTAssertEqual(try storedEntries(fakes.defaults), ["\(orgA) none", "\(orgB) none"])
+    }
+
+    // Value: protects=two accounts whose organizations share a name can be told apart, by a part of their ids on
+    //   the line under the title; fails_when=two cards read alike; why_new=new provider; the line of its own: issue
+    //   #16; seam=none; no_claim=the Console's real names
+    func testTwoAccountsWithTheSameOrganizationNameAreToldApartByTheirIds() async {
         // Arrange: the label request fails for both, so the organization's name is the title.
         let all = routes(cookieA, orgA).merging(routes(cookieB, orgB)) { $1 }
         let fakes = make(sessions: [session("a"), session("b")], transport: transport(all))
@@ -390,13 +527,14 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         let outcome = await fakes.accounts.connect(now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(outcome.snapshot.cards.map(\.title), ["Fake Individual Org · aaaa", "Fake Individual Org · bbbb"])
+        XCTAssertEqual(outcome.snapshot.cards.map(\.title), ["Fake Individual Org", "Fake Individual Org"])
+        XCTAssertEqual(outcome.snapshot.cards.map(\.subtitle), ["aaaa", "bbbb"])
     }
 
-    // Value: protects=two organizations that one sign-in reads are told apart by their names;
-    //   fails_when=both cards and both Remove items carry the same address with four characters of an id,
-    //   which say nothing to the owner; why_new=found by the outside design review; seam=none;
-    //   no_claim=the Console's real names
+    // Value: protects=two organizations that one sign-in reads are told apart by their names, each on a line of
+    //   its own under the address; fails_when=both cards carry the same address with four characters of an id, or
+    //   the name follows the address in the title, where a long address cuts it short; why_new=found by the
+    //   outside design review; the line of its own: issue #16; seam=none; no_claim=the Console's real names
     func testTwoOrganizationsUnderOneAddressAreToldApartByTheirNames() async {
         // Arrange: one sign-in reads two organizations, and its address is the title of both.
         let list = json(#"[{"uuid": "\#(orgA)", "name": "Fake Org One", "capabilities": ["api", "api_individual"]}, {"uuid": "\#(orgB)", "name": "Fake Org Two", "capabilities": ["api", "api_individual"]}]"#)
@@ -410,8 +548,29 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         let outcome = await fakes.accounts.connect(now: fakes.clock.now)
 
         // Assert
-        XCTAssertEqual(outcome.snapshot.cards.map(\.title),
-                       ["fake-a@example.invalid · Fake Org One", "fake-a@example.invalid · Fake Org Two"])
+        XCTAssertEqual(outcome.snapshot.cards.map(\.title), ["fake-a@example.invalid", "fake-a@example.invalid"])
+        XCTAssertEqual(outcome.snapshot.cards.map(\.subtitle), ["Fake Org One", "Fake Org Two"])
+    }
+
+    // Value: protects=under one address each organization keeps its own name, and only a name that is missing or
+    //   repeated gets a part of the id; fails_when=one repeated name sends every card of the address back to ids;
+    //   why_new=issue #16; seam=none; no_claim=the Console's real names
+    func testOneRepeatedOrganizationNameLeavesTheOtherNamesAlone() async {
+        // Arrange: one sign-in reads four organizations: Research, Operations twice, and one without a name.
+        let orgC = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let orgD = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        let list = json(#"[{"uuid": "\#(orgA)", "name": "Research", "capabilities": ["api"]}, {"uuid": "\#(orgB)", "name": "Operations", "capabilities": ["api"]}, {"uuid": "\#(orgC)", "name": "Operations", "capabilities": ["api"]}, {"uuid": "\#(orgD)", "capabilities": ["api"]}]"#)
+        var all = ["\(cookieA) /api/organizations": list, "\(cookieA) /api/bootstrap": bootstrap("fake-a@example.invalid")]
+        for organization in [orgA, orgB, orgC, orgD] {
+            all["\(cookieA) /api/organizations/\(organization)/prepaid/credits"] = credits()
+        }
+        let fakes = make(sessions: [session("a")], transport: transport(all))
+
+        // Act
+        let outcome = await fakes.accounts.connect(now: fakes.clock.now)
+
+        // Assert
+        XCTAssertEqual(outcome.snapshot.cards.map(\.subtitle), ["Research", "Operations · bbbb", "Operations · cccc", "dddd"])
     }
 
     // MARK: Refresh and Remove
@@ -431,6 +590,79 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
             let cookie = request.value(forHTTPHeaderField: "Cookie") ?? ""
             return routes["\(cookie) \(request.url?.path ?? "")"] ?? HTTPReply(status: 404)
         }
+    }
+
+    /// Adds accounts a and b with $200.00 left each. At a refresh a's credits wait at the returned gate until the
+    /// test opens it, and b's answer at once with $50.00 left.
+    private func accountsWithASlowFirstAccount() async -> (ClaudeConsoleAccounts, Gate, ManualClock) {
+        let all = routes(cookieA, orgA).merging(routes(cookieB, orgB)) { $1 }
+        let scripted = transport(all)
+        let hooked = HookedSiteTransport(scripted)
+        let clock = ManualClock()
+        let accounts = ClaudeConsoleAccounts(defaults: isolatedDefaults(), secrets: CountingSecretStore(),
+                                             cookies: ScriptedSiteCookieStore([session("a"), session("b")]),
+                                             transport: hooked, userAgent: "MyUsage/9.9.9", clock: { clock.now })
+        _ = await accounts.connect(now: clock.now)
+        scripted.answer(routeHandler(all.merging(
+            ["\(cookieB) /api/organizations/\(orgB)/prepaid/credits": credits(left: 5_000)]) { $1 }))
+        let gate = Gate()
+        let slowPath = "/api/organizations/\(orgA)/prepaid/credits"
+        hooked.beforeAnswering { request in
+            if request.url?.path == slowPath { await gate.wait() }
+        }
+        return (accounts, gate, clock)
+    }
+
+    /// What is left on the first row of each card, in the order of the cards.
+    private func leftOnEachCard(_ cards: [QuotaCard]) -> [String] {
+        cards.map { card in
+            guard case .meter(_, _, let value, _, _) = card.lines.first else { return "" }
+            return value
+        }
+    }
+
+    // Value: protects=one slow account does not hold back the other cards: each card changes as soon as its own
+    //   read has ended, in its own place; fails_when=the accounts are read one after the other, or the section
+    //   shows nothing until the last read ends; why_new=issue #16; seam=none; no_claim=real network timing
+    //   (account a's request waits at a gate that the test opens)
+    @MainActor func testASlowAccountDoesNotHoldBackTheOtherAccountsCard() async throws {
+        // Arrange
+        let (accounts, gate, clock) = await accountsWithASlowFirstAccount()
+        let model = ProviderModel(source: accounts, text: ClaudeConsole.text, now: { clock.now },
+                                  openInChrome: { _ in .opened }, openSettings: { _ in true }, version: "9.9.9",
+                                  recordDiagnostic: { _ in })
+        await model.restore().value
+
+        // Act
+        let read = try XCTUnwrap(model.refresh())
+        await settle { self.leftOnEachCard(model.cards) == ["$200.00 left", "$50.00 left"] }
+        let whileAWaits = leftOnEachCard(model.cards)
+        gate.open()
+        await read.value
+
+        // Assert
+        XCTAssertEqual(whileAWaits, ["$200.00 left", "$50.00 left"])
+        XCTAssertEqual(model.cards.map(\.id), [orgA, orgB])
+    }
+
+    // Value: protects=the log lines of a refresh name the accounts in the order of their cards, also when a later
+    //   account's read ends first; fails_when=the lines follow the order in which the reads ended;
+    //   why_new=issue #16: the reads now run at the same time; seam=none; no_claim=the unified log itself
+    @MainActor func testTheLogOfARefreshKeepsTheOrderOfTheCardsWhenALaterAccountEndsFirst() async {
+        // Arrange
+        let (accounts, gate, clock) = await accountsWithASlowFirstAccount()
+        var shown: [ProviderSnapshot] = []
+
+        // Act: b's read ends and is shown before a's request is let through.
+        let refresh = Task { await accounts.refresh(.refresh, now: clock.now) { shown.append($0) } }
+        await settle { !shown.isEmpty }
+        gate.open()
+        let outcome = await refresh.value
+
+        // Assert
+        XCTAssertEqual(leftOnEachCard(shown.first?.cards ?? []), ["$200.00 left", "$50.00 left"])
+        XCTAssertEqual(outcome.events, [ProviderEvent(account: 1, code: .ready, detail: nil),
+                                        ProviderEvent(account: 2, code: .ready, detail: nil)])
     }
 
     // Value: protects=an ended sign-in dims that account only and keeps its last reading; fails_when=the
@@ -466,6 +698,26 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(problems, [.accessDenied, .signInEnded, .unavailable(status: "503")])
+    }
+
+    // Value: protects=a refused credits request whose body names an ended session reads as an ended sign-in
+    //   without a second request; fails_when=every ended session costs a request for the organization list, or the
+    //   code is not read and a list that still answers turns the card into "cannot read billing"; why_new=issue
+    //   #16; seam=none; no_claim=that the Console keeps sending this undocumented code (without it the list is
+    //   asked as before, see testAForbiddenAnswerIsToldApartByTheOrganizationList)
+    func testARefusalThatNamesAnEndedSessionReadsAsEndedWithoutASecondRequest() async {
+        // Arrange: a's credits are refused for an ended session; its organization list would still answer.
+        let (fakes, scripted) = await twoAccounts(["\(cookieA) /api/organizations/\(orgA)/prepaid/credits": endedSession()])
+        let sentByThePress = scripted.requests.count
+
+        // Act
+        let outcome = await fakes.accounts.refresh(.refresh, now: fakes.clock.now)
+
+        // Assert
+        let sentWithSignInA = scripted.requests.dropFirst(sentByThePress)
+            .filter { $0.value(forHTTPHeaderField: "Cookie") == cookieA }.map { $0.url?.path ?? "" }
+        XCTAssertEqual(outcome.snapshot.problems[orgA], .signInEnded)
+        XCTAssertEqual(sentWithSignInA, ["/api/organizations/\(orgA)/prepaid/credits"])
     }
 
     // Value: protects=a bot-challenge page reads as unavailable, never as an ended sign-in; fails_when=a
@@ -660,8 +912,9 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         let outcome = await accounts.refresh(.refresh, now: clock.now)
 
         // Assert
+        // The two reads run at the same time, so their requests may come in either order.
         let sent = scripted.requests.dropFirst(sentByThePress)
-            .map { "\($0.value(forHTTPHeaderField: "Cookie") ?? "") \($0.url?.path ?? "")" }
+            .map { "\($0.value(forHTTPHeaderField: "Cookie") ?? "") \($0.url?.path ?? "")" }.sorted()
         XCTAssertEqual(sent, ["\(cookieA) /api/organizations/\(orgA)/prepaid/credits",
                               "\(cookieB) /api/organizations/\(orgB)/prepaid/credits"])
         XCTAssertEqual(outcome.snapshot, ProviderSnapshot())
@@ -706,5 +959,36 @@ final class ClaudeConsoleAccountsTests: XCTestCase {
         // Assert
         XCTAssertEqual(readsAfterThePress, 1)
         XCTAssertEqual(fakes.cookies.readCount, 1)
+    }
+}
+
+/// A gate that scripted requests wait at until the test opens it, so that a test can hold one account's read on
+/// its way while another's ends.
+private final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    /// Returns once ``open()`` was called, at once when it already was.
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let passes = lock.withLock { () -> Bool in
+                if isOpen { return true }
+                waiting.append(continuation)
+                return false
+            }
+            if passes { continuation.resume() }
+        }
+    }
+
+    /// Lets every waiting request through, and every later one.
+    func open() {
+        let released = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            isOpen = true
+            let released = waiting
+            waiting = []
+            return released
+        }
+        released.forEach { $0.resume() }
     }
 }

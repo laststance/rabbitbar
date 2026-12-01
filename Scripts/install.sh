@@ -10,7 +10,9 @@ print_help() {
 $usage_line
 
 Builds MyUsage, signs it and installs MyUsage.app. A running MyUsage from the
-install folder is quit before the swap and started again afterwards.
+install folder is quit before the swap and started again afterwards. A new
+build that is started and does not run gives way to the MyUsage it replaced,
+except after --carry-over-from.
 
 Options:
   --open   Start the new build and show its popover when the install finishes.
@@ -41,11 +43,22 @@ Exit status:
        STILL_RUNNING         MyUsage did not quit within 5 s. Nothing was
                              replaced.
        PROCESS_CHECK_FAILED  pgrep or lsof failed, so whether MyUsage runs is
-                             not known. Nothing was replaced.
+                             not known. Before the swap nothing was replaced;
+                             after it the new build stays and the MyUsage it
+                             replaced is kept where the message says.
        CARRY_OVER_FAILED     The data of the earlier identifier was not moved.
                              Nothing of it was changed and the earlier app is in
                              place.
        RELAUNCH_FAILED       The new build is installed but did not start.
+                             Nothing was installed before it, or
+                             --carry-over-from moved the earlier app's data to
+                             it.
+       PREVIOUS_RESTORED     The new build did not start within 5 s, so the
+                             MyUsage it replaced is back in place, and opened
+                             again if it was running.
+       RESTORE_FAILED        The new build did not start, and the MyUsage it
+                             replaced could not be put back. The message says
+                             where it is kept.
   2  UNKNOWN_OPTION: an argument this script does not know. Nothing was done.
 EOF
 }
@@ -130,18 +143,26 @@ pids_to_quit() {
 running_pids() {
     local pids
     if ! pids="$(pids_to_quit)"; then
-        echo "install: could not check whether MyUsage is running; nothing was replaced (PROCESS_CHECK_FAILED). fix: quit MyUsage from its … menu, check that pgrep and lsof run in Terminal, then rerun ./Scripts/install.sh" >&2
+        check_failed_before_swap
         return 1
     fi
     printf '%s' "$pids"
 }
 
-# Polls every 0.2 s for up to 5 s until nothing is left to quit ("gone") or the new build runs ("running").
+# Says that whether MyUsage runs could not be checked while nothing has been replaced yet. Called by running_pids and
+# quit_running; relaunch, which runs after the swap, says it in its own words.
+check_failed_before_swap() {
+    echo "install: could not check whether MyUsage is running; nothing was replaced (PROCESS_CHECK_FAILED). fix: quit MyUsage from its … menu, check that pgrep and lsof run in Terminal, then rerun ./Scripts/install.sh" >&2
+}
+
+# Polls every 0.2 s for up to 5 s until nothing is left to quit ("gone") or the new build runs ("running"). Returns 1
+# when the time ran out and 2 when the check itself failed. What a failed check means depends on whether the new build
+# has already taken the earlier app's place, so each caller says it.
 wait_for() {
     local want="$1" tries=0
     local pids
     while (( tries < 25 )); do
-        pids="$(running_pids)" || exit 1
+        pids="$(pids_to_quit)" || return 2
         [[ "$want" == gone && -z "$pids" ]] && return 0
         [[ "$want" == running && -n "$pids" ]] && return 0
         sleep 0.2
@@ -183,22 +204,68 @@ quit_running() {
     for pid in $pids; do
         kill -TERM "$pid" 2>/dev/null || true
     done
-    wait_for gone && return 0
+    local waited=0
+    wait_for gone || waited=$?
+    if (( waited == 0 )); then return 0; fi
+    if (( waited == 2 )); then
+        check_failed_before_swap
+        exit 1
+    fi
     pids="$(running_pids)" || exit 1
     pid="${pids%%$'\n'*}"
     echo "install: MyUsage (pid $pid) did not quit within 5 s; nothing was replaced (STILL_RUNNING). fix: quit MyUsage from its … menu, then rerun ./Scripts/install.sh" >&2
     exit 1
 }
 
-# Starts the new build through `open` on PATH (CI replaces it) and confirms that it runs.
+# Starts the new build through `open` on PATH (CI replaces it) and confirms that it runs. A new build that does not
+# start gives way to the MyUsage it replaced (restore_previous). It stays when it replaced nothing, and after a move,
+# which gave it the earlier app's data.
 relaunch() {
+    # Until the start is confirmed, what the new build replaced lies in the staging folder, which goes when this script
+    # ends. Nothing cuts the script off before then, not Ctrl-C and not a closed terminal.
+    trap '' HUP INT QUIT TERM PIPE
     if (( open_after )); then
         open "$dest" --args --show >&2 || true
     else
         open "$dest" >&2 || true
     fi
-    wait_for running && return 0
+    local waited=0 kept="" fix="open \"$dest\""
+    wait_for running || waited=$?
+    if (( waited == 0 )); then return 0; fi
+    if (( waited == 2 )); then
+        # After the swap a failed check says nothing about the new build, which may be running: it stays in place, and
+        # the MyUsage it replaced is kept beside it instead of going with the staging folder.
+        if [[ -e "$stage/previous.app" ]]; then
+            trap - EXIT
+            kept=" The MyUsage it replaced is kept at $stage/previous.app."
+            fix="open \"$dest\"; if it does not start, put the kept MyUsage in its place and open that"
+        fi
+        echo "install: installed, but whether MyUsage started could not be checked (PROCESS_CHECK_FAILED).$kept fix: $fix" >&2
+        exit 1
+    fi
+    if [[ -e "$stage/previous.app" && -z "$previous" ]]; then restore_previous; fi
     echo "install: installed, but MyUsage did not start (RELAUNCH_FAILED). fix: open \"$dest\"" >&2
+    exit 1
+}
+
+# Puts the MyUsage that the new build replaced back in place and opens it again if it was running. Called by relaunch
+# when the new build did not start; it ends the script. An earlier app that cannot be put back keeps the staging
+# folder, and the message names it.
+restore_previous() {
+    local reopened=""
+    # The new build makes way first: it goes back into the staging folder, which goes when this script ends.
+    if mv "$dest" "$app" && mv "$stage/previous.app" "$dest"; then
+        # The message is last: writing to a closed terminal fails.
+        if (( was_running )); then
+            open "$dest" >&2 || true
+            reopened=" and opened again"
+        fi
+        echo "install: the new build did not start within 5 s, so the MyUsage it replaced is back in place$reopened (PREVIOUS_RESTORED). fix: rerun ./Scripts/install.sh, and if this repeats, look in Console.app for a MyUsage crash report" >&2
+        exit 1
+    fi
+    # The staging folder now holds the only copy of the earlier app, so nothing deletes it when the script ends.
+    trap - EXIT
+    echo "install: the new build did not start, and the MyUsage it replaced could not be put back; it is kept at $stage/previous.app (RESTORE_FAILED). fix: put it in place of \"$dest\" and open it, then delete \"$stage\"" >&2
     exit 1
 }
 

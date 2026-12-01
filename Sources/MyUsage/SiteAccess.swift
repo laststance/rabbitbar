@@ -41,6 +41,36 @@ struct SiteCookieSession: Equatable, Codable, Sendable, CustomStringConvertible,
         guard !live.isEmpty else { return nil }
         return live.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
     }
+
+    /// The sign-in after a reply: each of its cookies that the reply sets anew takes the new value and expiry.
+    ///
+    /// The Claude Console and muse.ai may renew a session cookie in any reply. MyUsage used to send the value it
+    /// took from Chrome until the service stopped accepting it, so a stored sign-in could end before the one in
+    /// Chrome. ``ClaudeConsoleAccounts`` and ``MuseSession`` call this after every request that carried the
+    /// sign-in, keep the result, and send it from then on, as CodeRabbit's session does with its cookie.
+    ///
+    /// Only cookies the sign-in holds are taken over: a reply's other cookies are not part of it. A cookie the
+    /// reply deletes, with an empty value or an expiry that has passed, is ignored; the next request shows whether
+    /// the service still accepts the sign-in. A cookie whose value stays is taken over only when its expiry moves
+    /// a day or more later, so that a service that renews the expiry in every reply does not cause a Keychain
+    /// write every time.
+    ///
+    /// - Parameters:
+    ///   - cookies: The reply's `Set-Cookie`s, as ``URLSessionTransport`` reduced them.
+    ///   - now: The moment an expiry is judged against.
+    /// - Returns: The renewed sign-in, or this one when the reply renews nothing.
+    func renewed(by cookies: [ReplyCookie], now: Date) -> SiteCookieSession {
+        var kept = self.cookies
+        for cookie in cookies {
+            guard !cookie.value.isEmpty, cookie.expires.map({ $0 > now }) ?? true,
+                  let index = kept.firstIndex(where: { $0.name == cookie.name }) else { continue }
+            // A cookie without an expiry counts as the latest one.
+            let later = (cookie.expires ?? .distantFuture).timeIntervalSince(kept[index].expires ?? .distantFuture)
+            guard cookie.value != kept[index].value || later >= 86_400 else { continue }
+            kept[index] = SiteCookie(name: cookie.name, value: cookie.value, expires: cookie.expires)
+        }
+        return SiteCookieSession(cookies: kept)
+    }
 }
 
 // MARK: - Chrome's cookies for a site
@@ -195,11 +225,11 @@ struct ChromeSiteCookieStore: SiteCookieStore {
 
 // MARK: - Where sign-ins are kept
 
-/// The place the new providers keep their sign-ins: named items that hold opaque data.
+/// The place the providers keep their sign-ins: named items that hold opaque data.
 ///
 /// The installed app uses the login keychain through ``KeychainSecretStore``; every other run and every test
-/// uses ``MemorySecretStore``. CodeRabbit keeps its own ``SessionVault`` for now, for the reason given at
-/// ``SiteCookieStore``.
+/// uses ``MemorySecretStore``. CodeRabbit keeps its ``SessionVault``, whose Keychain item ``KeychainSessionVault``
+/// stores through the same ``KeychainSecretStore``.
 protocol SecretStore: Sendable {
     /// - Returns: The item's data, or `nil` when there is no such item.
     /// - Throws: ``VaultError/locked`` when macOS would have to ask, ``VaultError/failed(code:)`` otherwise.
@@ -219,15 +249,53 @@ final class MemorySecretStore: SecretStore, @unchecked Sendable {
     func delete(_ account: String) throws { lock.withLock { items[account] = nil } }
 }
 
+/// The four calls into the login keychain that ``KeychainSecretStore`` makes.
+///
+/// It exists so that the store's tests can stand a keychain in memory in for the real one: each test sees every
+/// query, including whether it let macOS ask, and scripts every status, and no test reads or writes the login
+/// keychain. The installed app uses ``SystemKeychain``.
+protocol KeychainCalls: Sendable {
+    /// `SecItemCopyMatching` for one item's data.
+    func copyData(_ query: [String: Any]) -> (status: OSStatus, data: Data?)
+    /// `SecItemAdd`.
+    func add(_ attributes: [String: Any]) -> OSStatus
+    /// `SecItemUpdate`: changes the item the query finds.
+    func update(_ query: [String: Any], _ changes: [String: Any]) -> OSStatus
+    /// `SecItemDelete`.
+    func delete(_ query: [String: Any]) -> OSStatus
+}
+
+/// The login keychain itself, through the Security framework.
+struct SystemKeychain: KeychainCalls {
+    func copyData(_ query: [String: Any]) -> (status: OSStatus, data: Data?) {
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return (status, result as? Data)
+    }
+
+    func add(_ attributes: [String: Any]) -> OSStatus { SecItemAdd(attributes as CFDictionary, nil) }
+
+    func update(_ query: [String: Any], _ changes: [String: Any]) -> OSStatus {
+        SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus { SecItemDelete(query as CFDictionary) }
+}
+
 /// Generic-password items in the login keychain, service `io.laststance.MyUsage`, one per stored sign-in.
 ///
-/// It follows ``CodeRabbitSession``'s own Keychain item: reads never prompt and report ``VaultError/locked``
-/// instead, and a save deletes and then adds, so the item always belongs to the build that wrote it. That
-/// matters after an ad hoc build, whose items the next build may not read. A sign-in is saved only inside a
-/// press, after it was seen to work, so a failed add loses nothing that still worked.
+/// All three providers keep their sign-ins here: the Claude Console and Muse directly, CodeRabbit through
+/// ``KeychainSessionVault``. Reads never prompt and report ``VaultError/locked`` instead. A save replaces an item
+/// that this build can already read in place, without a prompt and without a moment in which no item exists. An
+/// item this build cannot read, such as one an earlier build signed ad hoc wrote, is deleted and added anew, so
+/// that it belongs to the build that wrote it and the next read gets it; every save worked that way before.
+/// Whether the real login keychain lets a build change its own item without asking was not checked on a real
+/// Keychain (#7, #14); an update it refuses falls back to the delete and add.
 struct KeychainSecretStore: SecretStore {
     /// The app's own service. Only ``CarryOver`` names another one.
     var service = CodeRabbitSession.installedBundleIdentifier
+    /// The calls into the login keychain. Tests pass a keychain in memory.
+    var keychain: KeychainCalls = SystemKeychain()
 
     private func item(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -235,21 +303,27 @@ struct KeychainSecretStore: SecretStore {
          kSecAttrAccount as String: account]
     }
 
-    func load(_ account: String) throws -> Data? {
+    /// The item's query with macOS's prompt forbidden: a call that would need it fails instead of asking.
+    private func silent(_ account: String) -> [String: Any] {
         var query = item(account)
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        query[kSecReturnData as String] = true
-        // A background read must fail instead of asking. The two string keys are `kSecUseAuthenticationUI` and
-        // `kSecUseAuthenticationUIFail`; their symbols are deprecated, while the file-based keychain needs them.
+        // The two string keys are `kSecUseAuthenticationUI` and `kSecUseAuthenticationUIFail`; their symbols are
+        // deprecated, while the file-based keychain needs them.
         let context = LAContext()
         context.interactionNotAllowed = true
         query[kSecUseAuthenticationContext as String] = context
         query["u_AuthUI"] = "u_AuthUIF"
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return query
+    }
+
+    func load(_ account: String) throws -> Data? {
+        // A background read must fail instead of asking.
+        var query = silent(account)
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecReturnData as String] = true
+        let (status, data) = keychain.copyData(query)
         switch status {
         case errSecSuccess:
-            return result as? Data
+            return data
         case errSecItemNotFound:
             return nil
         case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
@@ -259,18 +333,41 @@ struct KeychainSecretStore: SecretStore {
         }
     }
 
+    /// Stores the data under `account`: in place when this build can read the item, otherwise by delete and add.
+    ///
+    /// Called by the presses of Add Account and Connect Muse, by CodeRabbit's session whenever its cookie changes,
+    /// and when a service renews a cookie of a stored sign-in. It lets macOS ask nowhere a save did not ask
+    /// before: the read and the update forbid the prompt, and the delete and add are what every save did.
     func save(_ data: Data, account: String, label: String) throws {
-        // Replacing by delete and add also takes over an item that an earlier signature created.
-        try delete(account)
+        let readable: Bool
+        do {
+            readable = try load(account) != nil
+        } catch {
+            // This build may not read the item: an earlier signature wrote it, or the keychain is locked. Only a
+            // delete and add makes it this build's.
+            try delete(account)
+            try add(data, account: account, label: label)
+            return
+        }
+        if readable {
+            let status = keychain.update(silent(account), [kSecValueData as String: data, kSecAttrLabel as String: label])
+            if status == errSecSuccess { return }
+            // An update the keychain refuses falls back to the delete and add; an item gone since the read is added.
+            if status != errSecItemNotFound { try delete(account) }
+        }
+        try add(data, account: account, label: label)
+    }
+
+    private func add(_ data: Data, account: String, label: String) throws {
         var attributes = item(account)
         attributes[kSecValueData as String] = data
         attributes[kSecAttrLabel as String] = label
-        let status = SecItemAdd(attributes as CFDictionary, nil)
+        let status = keychain.add(attributes)
         guard status == errSecSuccess else { throw VaultError.failed(code: "keychain:add:\(status)") }
     }
 
     func delete(_ account: String) throws {
-        let status = SecItemDelete(item(account) as CFDictionary)
+        let status = keychain.delete(item(account))
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw VaultError.failed(code: "keychain:delete:\(status)")
         }

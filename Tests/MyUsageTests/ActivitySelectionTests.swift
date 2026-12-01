@@ -186,4 +186,21 @@ final class ActivitySelectionTests: XCTestCase {
         XCTAssertEqual(rejected, [false, false, false, false, false, false])
         XCTAssertEqual(accepted, [true, true])
     }
+
+    // Value: protects=a dimmed reading dims the chart's bars and numbers, and keeps its 9-point labels and the
+    //   period button at full strength, so they stay legible and the button does not look disabled;
+    //   fails_when=the labels or the button are dimmed with the bars; why_new=finding of #8; seam=none;
+    //   no_claim=that PopoverView passes the dimming on, which the drawn states show
+    @MainActor func testADimmedReadingKeepsTheChartLabelsAndThePeriodButtonAtFullStrength() {
+        // Arrange
+        let parts: [DailyActivityView.Part] = [.bars, .numbers, .labels, .periodButton]
+
+        // Act
+        let dimmed = parts.map { DailyActivityView.opacity(of: $0, dimmed: true) }
+        let shown = parts.map { DailyActivityView.opacity(of: $0, dimmed: false) }
+
+        // Assert
+        XCTAssertEqual(dimmed, [0.6, 0.6, 1, 1])
+        XCTAssertEqual(shown, [1, 1, 1, 1])
+    }
 }

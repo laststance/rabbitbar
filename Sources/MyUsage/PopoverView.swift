@@ -114,6 +114,7 @@ struct PopoverView: View {
                     Divider()
                     ForEach(removable, id: \.1.id) { provider, removal in
                         Button(removal.title) { provider.remove(removal.id) }
+                            .disabled(!removal.enabled)
                     }
                 }
                 Divider()
@@ -186,26 +187,25 @@ struct PopoverView: View {
                 if model.showsReading {
                     if model.dimsReading {
                         // Says in words what the dimming means, for the eye and for VoiceOver alike.
-                        Label("Last saved reading", systemImage: "clock")
+                        Label(model.lastReadingLabel, systemImage: "clock")
                             .font(.caption).foregroundStyle(.secondary)
                             .padding(.horizontal, 17).padding(.top, 8)
                             .accessibilityIdentifier("MyUsage.lastReading")
                     }
                     VStack(alignment: .leading, spacing: 0) {
-                        ratePanel
+                        // A reading that can no longer be refreshed without the owner is drawn dimmed, and stays legible.
+                        ratePanel.opacity(model.dimsReading ? 0.6 : 1)
                         Divider()
                         if let activity = model.activity, !activity.days.isEmpty {
                             DailyActivityView(activity: activity, showsPeriod: Binding(
                                 get: { detail == .period }, set: { detail = $0 ? .period : nil }
-                            ))
+                            ), dimmed: model.dimsReading)
                                 .id(model.visitID)
                                 .padding(.horizontal, 17).padding(.vertical, 10)
                         } else {
                             unavailable("Daily activity")
                         }
                     }
-                    // A reading that can no longer be refreshed without the owner is drawn dimmed, and stays legible.
-                    .opacity(model.dimsReading ? 0.6 : 1)
                 } else if model.busy, !model.readingSignIn {
                     // The read that Use Chrome Sign-In started already reports its progress under that button.
                     HStack(spacing: 8) {
@@ -280,6 +280,14 @@ struct PopoverView: View {
                         HStack(spacing: 3) { Text("Open CodeRabbit"); Image(systemName: "arrow.up.right") }
                     }
                     .buttonStyle(.borderedProminent)
+                    // macOS also keeps MyUsage out of Chrome's data: the switch that lets it look there again.
+                    if model.offersChromeDataSettings {
+                        Button {
+                            model.openChromeDataSettings()
+                        } label: {
+                            HStack(spacing: 3) { Text("Open System Settings"); Image(systemName: "arrow.up.right") }
+                        }
+                    }
                 case .openSystemSettings:
                     Button {
                         model.openChromeDataSettings()
@@ -287,8 +295,10 @@ struct PopoverView: View {
                         HStack(spacing: 3) { Text("Open System Settings"); Image(systemName: "arrow.up.right") }
                     }
                     .buttonStyle(.borderedProminent)
-                    // The second step for an owner who never completed a read: Refresh is not theirs yet.
-                    if model.offersChromeSignInRetry {
+                    // The second step for an owner who never completed a read: Refresh is not theirs yet. The cue
+                    // above it says when it is the one to press.
+                    if let cue = model.chromeSignInRetryCue {
+                        Text(cue).font(.caption).foregroundStyle(.secondary).padding(.top, 4)
                         Button("Use Chrome Sign-In") { model.useChromeSignIn() }
                             .disabled(model.readingSignIn)
                         readingSignInRow
@@ -357,9 +367,16 @@ struct PopoverView: View {
                     }
                 }
                 .font(.system(size: 11.5))
-                // An open-ended band has no threshold, so its bar is full, as on the official card.
-                ProgressView(value: rate.percent ?? 100, total: 100)
-                    .tint(.secondary).controlSize(.small).accessibilityHidden(true)
+                switch rate.gauge {
+                case .share(let percent):
+                    ProgressView(value: percent, total: 100)
+                        .tint(.secondary).controlSize(.small).accessibilityHidden(true)
+                case .highestBand:
+                    // No threshold to measure against: a note, where a full bar could read as "all used".
+                    Label(RateReading.highestBandText, systemImage: "arrow.up.to.line")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("MyUsage.highestBand")
+                }
                 if detail == .refill, let threshold = rate.threshold {
                     Text("\(rate.used) included reviews count toward the current refill-rate band’s threshold of \(threshold).")
                         .font(.caption).foregroundStyle(.secondary)
@@ -400,7 +417,7 @@ struct PopoverView: View {
     private var codeRabbitLinks: some View {
         VStack(alignment: .leading, spacing: 6) {
             // A state that offers its own button into Chrome shows one route there, not two.
-            if appearance.showsLinks, model.action != .openCodeRabbit, model.action != .signIn {
+            if appearance.showsLinks, model.showsPersonalUsageLink {
                 ServiceLink(title: "Open Personal Usage", theme: appearance.theme) { model.openDashboard() }
             }
             VStack(alignment: .leading, spacing: 2) {
@@ -427,7 +444,7 @@ struct PopoverView: View {
         HStack {
             Spacer()
             // One indicator per read: the footer's only when no progress line is on screen above.
-            if (model.busy && model.showsReading && !model.readingSignIn) || hub.busy {
+            if model.showsFooterProgress || hub.busy {
                 ProgressView().controlSize(.mini).accessibilityLabel("Refreshing")
             }
             Button {
@@ -481,9 +498,25 @@ struct DailyActivityView: View {
     @State private var selectedDate: String?
     @State private var lastHoverLocation = NSEvent.mouseLocation
     @Binding var showsPeriod: Bool
+    /// Whether the reading is drawn dimmed. Only its bars and numbers are; see ``opacity(of:dimmed:)``.
+    var dimmed = false
     @FocusState private var graphFocused: Bool
     @FocusState private var periodFocused: Bool
     @AccessibilityFocusState private var periodAccessibilityFocused: Bool
+
+    /// The parts of the chart that a dimmed reading draws differently.
+    enum Part { case bars, numbers, labels, periodButton }
+
+    /// How strongly a part of the chart is drawn. A dimmed reading dims its bars and the selected day's numbers.
+    /// The 9-point labels and the period button keep full strength: dimmed, the labels were hard to read and the
+    /// button looked disabled although it works (#8).
+    static func opacity(of part: Part, dimmed: Bool) -> Double {
+        guard dimmed else { return 1 }
+        switch part {
+        case .bars, .numbers: return 0.6
+        case .labels, .periodButton: return 1
+        }
+    }
 
     private var days: [UsageDay] { activity.days }
     private var selection: UsageDay? { activity.selectedDay(for: selectedDate) }
@@ -513,6 +546,7 @@ struct DailyActivityView: View {
             .buttonStyle(.plain).focusable().focused($periodFocused)
             .accessibilityFocused($periodAccessibilityFocused)
             .font(.system(size: 12)).foregroundStyle(.secondary)
+            .opacity(Self.opacity(of: .periodButton, dimmed: dimmed))
             .accessibilityLabel("Activity period, \(shortPeriod())")
             .accessibilityValue(showsPeriod ? "Expanded" : "Collapsed")
             if showsPeriod {
@@ -539,6 +573,7 @@ struct DailyActivityView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 5).padding(.horizontal, 8)
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                .opacity(Self.opacity(of: .numbers, dimmed: dimmed))
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("MyUsage.selectedDay")
             }
@@ -584,6 +619,7 @@ struct DailyActivityView: View {
                 ForEach(ticks, id: \.self) { tick in
                     let y = plotHeight * (1 - CGFloat(tick) / CGFloat(scale))
                     Text(verbatim: "\(tick)").font(.system(size: 9)).foregroundStyle(.secondary)
+                        .opacity(Self.opacity(of: .labels, dimmed: dimmed))
                         .frame(width: left - 4, alignment: .trailing)
                         .position(x: (left - 4) / 2, y: y)
                     Path { p in
@@ -631,11 +667,13 @@ struct DailyActivityView: View {
                     Rectangle().fill(.blue).frame(height: height * CGFloat(day.within) / CGFloat(scale))
                 }
                 .frame(width: barWidth)
+                .opacity(Self.opacity(of: .bars, dimmed: dimmed))
             }
             .frame(height: height)
             Text(verbatim: showLabel ? dayTick(day.date) : "")
                 .font(.system(size: 9, weight: selected ? .bold : .regular))
                 .foregroundStyle(selected ? .primary : .secondary)
+                .opacity(Self.opacity(of: .labels, dimmed: dimmed))
                 .lineLimit(1).fixedSize().frame(height: 13)
         }
         .frame(width: width).contentShape(Rectangle())

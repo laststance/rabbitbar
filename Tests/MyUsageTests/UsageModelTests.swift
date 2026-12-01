@@ -293,7 +293,7 @@ private final class DiagnosticLog {
         // Act
         let other = model.refresh()
         try await waitUntil { session.pendingCount == 1 }
-        session.complete(.differentAccount)
+        session.complete(.differentAccount(.anotherAccount))
         await other.value
         XCTAssertNil(model.rate)
         XCTAssertNil(model.activity)
@@ -321,7 +321,7 @@ private final class DiagnosticLog {
         await first.value
         let other = model.refresh()
         try await waitUntil { session.pendingCount == 1 }
-        session.complete(.differentAccount)
+        session.complete(.differentAccount(.anotherAccount))
         await other.value
 
         // Act
@@ -586,7 +586,7 @@ private final class DiagnosticLog {
         XCTAssertTrue(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.rateRetrieved, Self.launchDate)
-        XCTAssertEqual(model.message, "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome.")
+        XCTAssertEqual(model.message, "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome. If you chose Allow before, that let it in for one read only.")
     }
 
     func testAnotherAccountOrOrganizationHidesTheReadingAndOffersOpenCodeRabbit() async throws {
@@ -601,17 +601,17 @@ private final class DiagnosticLog {
         // Act
         let read = model.refresh()
         try await waitUntil { session.pendingCount == 1 }
-        session.complete(.differentAccount)
+        session.complete(.differentAccount(.anotherAccount))
         await read.value
 
         // Assert
-        XCTAssertEqual(model.state, .differentAccount)
+        XCTAssertEqual(model.state, .differentAccount(.anotherAccount))
         XCTAssertEqual(model.state.action, .openCodeRabbit)
         XCTAssertFalse(model.showsReading)
         XCTAssertNil(model.account)
         XCTAssertNil(model.rate)
         XCTAssertNil(model.activity)
-        XCTAssertEqual(model.message, "CodeRabbit is signed in to a different account or organization. Switch to laststance in CodeRabbit, then press Refresh.")
+        XCTAssertEqual(model.message, "Chrome is signed in to another CodeRabbit account. Sign in to your own account there, then press Refresh.")
     }
 
     func testAChangedDataFormatShowsNoPartialNumbersAndKeepsTheEarlierReadingDimmed() async throws {
@@ -709,7 +709,7 @@ private final class DiagnosticLog {
         XCTAssertEqual(model.state, .unexpected(code: "keychain:-1"))
         XCTAssertNil(model.state.action)
         XCTAssertTrue(model.showsReading)
-        XCTAssertFalse(model.dimsReading)
+        XCTAssertTrue(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
         XCTAssertEqual(model.rateRetrieved, Self.launchDate)
         XCTAssertEqual(model.message, "MyUsage hit an unexpected error. The log has the details. Press Refresh to try again.")
@@ -896,10 +896,11 @@ private final class DiagnosticLog {
         XCTAssertEqual(model.state, .chromeDataBlocked)
         XCTAssertEqual(model.action, .openSystemSettings)
         XCTAssertFalse(model.offersChromeSignInRetry)
+        XCTAssertNil(model.chromeSignInRetryCue)
         XCTAssertTrue(model.showsReading)
         XCTAssertTrue(model.dimsReading)
         XCTAssertEqual(model.rate?.hourly, 10)
-        XCTAssertEqual(model.message, "macOS blocked MyUsage from Google Chrome’s data. In System Settings, open Privacy & Security, then Files & Folders, and turn on Google Chrome under MyUsage.")
+        XCTAssertEqual(model.message, "macOS blocked MyUsage from Google Chrome’s data. In Files & Folders, turn on Google Chrome under MyUsage.")
     }
 
     func testChromeDataBlockedAtTheFirstPressOffersOpenSystemSettingsFirstAndUseChromeSignInAsTheNextStep() async throws {
@@ -975,7 +976,7 @@ private final class DiagnosticLog {
         model.openChromeDataSettings()
 
         // Assert
-        XCTAssertEqual(model.notice, "Couldn’t open System Settings.")
+        XCTAssertEqual(model.notice, "Couldn’t open System Settings. Open it and go to Privacy & Security → Files & Folders.")
     }
 
     func testTheScheduleDoesNotReadWhileMacOSBlocksChromesData() async throws {
@@ -1540,7 +1541,7 @@ private final class DiagnosticLog {
         await read.value
         let other = first.refresh()
         try await waitUntil { firstSession.pendingCount == 1 }
-        firstSession.complete(.differentAccount)
+        firstSession.complete(.differentAccount(.anotherAccount))
         await other.value
 
         // Act
@@ -1560,7 +1561,7 @@ private final class DiagnosticLog {
         let third = makeModel(session: ControlledSession(), defaults: defaults, markers: markers)
 
         // Assert
-        XCTAssertEqual(stateAtLaunch, .differentAccount)
+        XCTAssertEqual(stateAtLaunch, .differentAccount(nil))
         XCTAssertNil(rateAtLaunch)
         XCTAssertNil(rateWhileOffline)
         XCTAssertEqual(second.rate?.hourly, 8)
@@ -1697,5 +1698,393 @@ private final class DiagnosticLog {
         XCTAssertTrue(presentAfterTheFailedRemoval)
         XCTAssertFalse(FileManager.default.fileExists(atPath: webKitFolder.path))
         XCTAssertTrue(defaults.bool(forKey: UsageModel.legacyCleanupKey))
+    }
+
+    // MARK: Follow-ups of the 1.2.0 review (#8)
+
+    // Value: protects=a reading whose band CodeRabbit did not name shows the chart and no rate, and does not say
+    //   there was no activity; fails_when=the card reads "No review activity" beside a busy chart;
+    //   why_new=decision on #8; seam=none; no_claim=the decoder's rule (CodeRabbitUsageTests)
+    func testAReadingWithoutANamedBandShowsTheChartAndNoRateWithoutClaimingNoActivity() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let unnamed = CodeRabbitUsage.UsageReading(
+            refill: .bandUnknown,
+            activity: ActivityReading(period: "Nov 21 – Nov 28 (Asia/Tokyo)", timezone: "Asia/Tokyo",
+                                      days: [UsageDay(date: "2026-11-28", within: 3, limited: 0, credits: 0)]))
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.ready(reading: unnamed, account: "github:1001", organization: "laststance"))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertFalse(model.noActivity)
+        XCTAssertNil(model.rate)
+        XCTAssertNil(model.rateRetrieved)
+        XCTAssertEqual(model.activityRetrieved, Self.launchDate)
+        XCTAssertTrue(model.showsReading)
+    }
+
+    // Value: protects=a reading whose band CodeRabbit did not name stays fresh for a minute, as every other reading
+    //   does, so opening the popover again asks CodeRabbit nothing; fails_when=every opening sends the three requests
+    //   and shows the footer's progress; why_new=found by the review of #37 (the band decision of #8 left the refill
+    //   panel without a date); seam=none; no_claim=the decoder's rule (CodeRabbitUsageTests)
+    func testAReadingWithoutANamedBandIsNotReadAgainWhenThePopoverOpensWithinAMinute() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let unnamed = CodeRabbitUsage.UsageReading(
+            refill: .bandUnknown,
+            activity: ActivityReading(period: "Nov 21 – Nov 28 (Asia/Tokyo)", timezone: "Asia/Tokyo",
+                                      days: [UsageDay(date: "2026-11-28", within: 3, limited: 0, credits: 0)]))
+        model.willOpen()
+        model.didShow()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.ready(reading: unnamed, account: "github:1001", organization: "laststance"))
+        try await waitUntil { !model.busy }
+        model.willClose()
+        model.didClose()
+
+        // Act
+        model.willOpen()
+
+        // Assert
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(session.triggers, [.popover])
+    }
+
+    // Value: protects=day totals that lag behind the events once keep the reading and say CodeRabbit is still
+    //   updating, logged as unavailable with the rule's name; fails_when=a lone current_record_date shows the
+    //   format change; why_new=decision on #8; seam=none; no_claim=the live server's lag (scripted outcomes)
+    func testALoneCurrentRecordDateKeepsTheReadingAndSaysCodeRabbitIsStillUpdating() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let log = DiagnosticLog()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), log: log)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.formatChanged(rule: "current_record_date"))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .unavailable(status: "current_record_date"))
+        XCTAssertFalse(model.dimsReading)
+        XCTAssertEqual(model.rate?.hourly, 10)
+        XCTAssertEqual(model.message, "CodeRabbit’s numbers are still being updated · Showing the last saved reading. MyUsage reads again in a minute.")
+        XCTAssertEqual(log.entries.map(\.detail), [nil, "status=current_record_date"])
+    }
+
+    // Value: protects=after a lone current_record_date MyUsage reads again a minute later by itself;
+    //   fails_when=the next read waits for the 30-minute schedule; why_new=decision on #8; seam=ControlledPause;
+    //   no_claim=the length of the real pause
+    func testALoneCurrentRecordDateReadsAgainAMinuteLater() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let pause = ControlledPause()
+        let model = makeModel(session: session, defaults: isolatedDefaults(), pause: pause)
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.formatChanged(rule: "current_record_date"))
+        await first.value
+
+        // Act
+        try await waitUntil { pause.pendingCount == 1 }
+        pause.step()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(11))
+        try await waitUntil { model.state == .ready && !model.busy }
+
+        // Assert
+        XCTAssertEqual(session.triggers, [.refresh, .scheduled])
+        XCTAssertEqual(model.rate?.hourly, 11)
+    }
+
+    // Value: protects=current_record_date twice in a row is shown as the format change it then is;
+    //   fails_when=a lasting break is read again every minute without ever being named; why_new=decision on #8;
+    //   seam=none; no_claim=how long CodeRabbit's lag can last
+    func testCurrentRecordDateTwiceInARowIsShownAsAFormatChange() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.formatChanged(rule: "current_record_date"))
+        await first.value
+
+        // Act
+        let second = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.formatChanged(rule: "current_record_date"))
+        await second.value
+
+        // Assert
+        XCTAssertEqual(model.state, .formatChanged(rule: "current_record_date"))
+    }
+
+    // Value: protects=before the first Use Chrome Sign-In got through, an unexpected error names the button that
+    //   reads, Use Chrome Sign-In, and not the Refresh that is off; fails_when=the sentence says "Press Refresh";
+    //   why_new=finding of #8; seam=none; no_claim=the enrolled sentence, which the state tests above pin
+    func testAnUnexpectedErrorBeforeTheFirstSignInNamesUseChromeSignInNotTheDisabledRefresh() async throws {
+        // Arrange
+        let notEnrolled = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)
+        let session = ControlledSession(launchStatus: notEnrolled)
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let press = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.unexpected(code: "chrome:load_failed"), status: notEnrolled)
+        await press.value
+
+        // Assert
+        XCTAssertFalse(model.enrolled)
+        XCTAssertEqual(model.message, "MyUsage hit an unexpected error. The log has the details. Press Use Chrome Sign-In to try again.")
+    }
+
+    // Value: protects=the permission sentence says why it came back after Allow, as the README does;
+    //   fails_when=the popover asks again without the reason; why_new=finding of #8; seam=none;
+    //   no_claim=what macOS shows at the prompt
+    func testPermissionNeededSaysThatAllowLetMyUsageInForOneReadOnly() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.permissionNeeded)
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.message, "MyUsage needs your permission to read the CodeRabbit sign-in from Chrome. If you chose Allow before, that let it in for one read only.")
+        XCTAssertEqual(model.action, .useChromeSignIn)
+    }
+
+    // Value: protects=after an unexpected error the earlier numbers are dimmed and called the last saved reading,
+    //   as in the other states that keep them; fails_when=they stay at full strength with no word that they are
+    //   old; why_new=finding of #8; seam=none; no_claim=the retrieval date, which the section always shows
+    func testAnUnexpectedErrorDimsTheEarlierNumbersAndCallsThemTheLastSavedReading() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.unexpected(code: "chrome:load_failed"))
+        await read.value
+
+        // Assert
+        XCTAssertTrue(model.dimsReading)
+        XCTAssertEqual(model.lastReadingLabel, "Last saved reading")
+        XCTAssertEqual(model.rate?.hourly, 10)
+    }
+
+    // Value: protects=a reading restored from disk is never drawn as the current one: dimmed and called the last
+    //   saved reading until a read of this run verifies the account, so a save that failed before a restart cannot
+    //   pass an older reading off as the latest; fails_when=the restored reading is drawn at full strength before
+    //   any read, or stays dimmed after a verified one; why_new=decision on #8; seam=the cache shared by two models;
+    //   no_claim=which record the cache returns after a restart (UsagePersistenceTests)
+    func testAReadingRestoredAtLaunchIsDrawnAsTheLastSavedReadingUntilAReadVerifiesIt() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let markers = testCacheDirectory(for: defaults)
+        try saveRecord(account: "github:1001", hourly: 10, retrieved: Date(timeIntervalSince1970: 1_764_200_000),
+                       previousVisitRate: nil, defaults: defaults, markers: markers)
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: defaults, markers: markers)
+        let restoredDimmed = model.dimsReading
+        let restoredLabel = model.lastReadingLabel
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(11))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.state, .ready)
+        XCTAssertTrue(restoredDimmed)
+        XCTAssertEqual(restoredLabel, "Last saved reading")
+        XCTAssertFalse(model.dimsReading)
+        XCTAssertEqual(model.rate?.hourly, 11)
+    }
+
+    // Value: protects=a state whose own button leads into Chrome shows that one route, and a reading keeps Open
+    //   Personal Usage; fails_when=the link stands beside Sign In to CodeRabbit or Open CodeRabbit, or leaves a
+    //   reading; why_new=the rule lived only in the view (#8); seam=none; no_claim=the owner's choice to hide links
+    func testOpenPersonalUsageGivesWayToTheStatesOwnButtonIntoChrome() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+        let first = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(ready(10))
+        await first.value
+        let besideAReading = model.showsPersonalUsageLink
+
+        // Act
+        let expired = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.signInExpired)
+        await expired.value
+        let besideSignIn = model.showsPersonalUsageLink
+        let other = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.differentAccount(.anotherAccount))
+        await other.value
+        let besideOpenCodeRabbit = model.showsPersonalUsageLink
+
+        // Assert
+        XCTAssertTrue(besideAReading)
+        XCTAssertFalse(besideSignIn)
+        XCTAssertFalse(besideOpenCodeRabbit)
+    }
+
+    // Value: protects=one progress indicator per read: the footer's only while a read runs over a reading;
+    //   fails_when=the footer spins beside the "Reading Personal Usage…" line or the Use Chrome Sign-In row, or not
+    //   at all over a reading; why_new=the rule lived only in the view (#8); seam=none; no_claim=further providers
+    func testTheFooterShowsCodeRabbitsProgressOnlyWhileAReadRunsOverAReading() async throws {
+        // Arrange
+        let session = ControlledSession(launchStatus: SessionStatus(enrolled: false, owner: nil, signedInUntil: nil))
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let press = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        let duringTheSignInRead = model.showsFooterProgress
+        session.complete(.noSignIn, status: SessionStatus(enrolled: true, owner: nil, signedInUntil: nil))
+        await press.value
+        let withoutAReading = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        let overNoReading = model.showsFooterProgress
+        session.complete(ready(10), status: SessionStatus(enrolled: true, owner: "github:1001", signedInUntil: nil))
+        await withoutAReading.value
+        let overAReading = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        let overTheReading = model.showsFooterProgress
+        session.complete(ready(11))
+        await overAReading.value
+
+        // Assert
+        XCTAssertFalse(duringTheSignInRead)
+        XCTAssertFalse(overNoReading)
+        XCTAssertTrue(overTheReading)
+        XCTAssertFalse(model.showsFooterProgress)
+    }
+
+    // Value: protects=the blocked state's second button says when to press it; fails_when=Use Chrome Sign-In
+    //   under Open System Settings has no cue above it; why_new=the cue is new (#8); seam=none;
+    //   no_claim=where the cue is drawn, and the enrolled case, which the blocked-state test above pins
+    func testTheBlockedFirstPressAsksAlreadyTurnedOnGoogleChromeAboveItsSecondButton() async throws {
+        // Arrange
+        let notEnrolled = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)
+        let session = ControlledSession(launchStatus: notEnrolled)
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let press = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.chromeDataBlocked, status: notEnrolled)
+        await press.value
+
+        // Assert
+        XCTAssertTrue(model.offersChromeSignInRetry)
+        XCTAssertEqual(model.chromeSignInRetryCue, "Already turned on Google Chrome?")
+    }
+
+    // Value: protects=another organization asks for laststance and nothing else; fails_when=the sentence of
+    //   another account or of two accounts shows instead; why_new=one sentence served three cases (#8); seam=none;
+    //   no_claim=how the session tells the cases apart (CodeRabbitSessionTests)
+    func testAnotherOrganizationAsksTheOwnerToSwitchToLaststance() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.differentAccount(.anotherOrganization))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.message, "CodeRabbit has another organization selected. Switch to laststance in CodeRabbit, then press Refresh.")
+        XCTAssertFalse(model.offersChromeDataSettings)
+    }
+
+    // Value: protects=two accounts at the first sign-in ask the owner to sign out of the other one;
+    //   fails_when=the popover asks for laststance, which both accounts already have; why_new=one sentence served
+    //   three cases (#8); seam=none; no_claim=which account the owner keeps
+    func testTwoAccountsAtTheFirstSignInAskTheOwnerToSignOutOfTheOtherOne() async throws {
+        // Arrange
+        let session = ControlledSession(launchStatus: SessionStatus(enrolled: false, owner: nil, signedInUntil: nil))
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let press = model.useChromeSignIn()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.differentAccount(.twoAccounts), status: SessionStatus(enrolled: true, owner: nil, signedInUntil: nil))
+        await press.value
+
+        // Assert
+        XCTAssertEqual(model.message, "Chrome is signed in to two CodeRabbit accounts, so MyUsage can’t tell which is yours. Sign out of the other one, then press Refresh.")
+        XCTAssertEqual(model.action, .openCodeRabbit)
+    }
+
+    // Value: protects=a relaunch that only remembers another account or organization does not guess which, and
+    //   asks for a read; fails_when=the remembered state names one case as if it had been checked; why_new=the
+    //   cases are told apart now and the memory keeps none of them (#8); seam=the preferences;
+    //   no_claim=the launch read that follows
+    func testARelaunchThatRemembersAnotherAccountAsksForARefreshWithoutNamingACase() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        let markers = testCacheDirectory(for: defaults)
+        let firstSession = ControlledSession()
+        let first = makeModel(session: firstSession, defaults: defaults, markers: markers)
+        let read = first.refresh()
+        try await waitUntil { firstSession.pendingCount == 1 }
+        firstSession.complete(.differentAccount(.anotherOrganization))
+        await read.value
+
+        // Act
+        let relaunched = makeModel(session: ControlledSession(), defaults: defaults, markers: markers)
+
+        // Assert
+        XCTAssertEqual(relaunched.state, .differentAccount(nil))
+        XCTAssertEqual(relaunched.message, "When MyUsage last read it, CodeRabbit was signed in to another account or organization. Press Refresh to check again.")
+    }
+
+    // Value: protects=another organization found while macOS blocks Chrome's data says that MyUsage could not
+    //   look in Chrome, and offers Open System Settings under Open CodeRabbit; fails_when=the block goes unsaid or
+    //   the second button is missing; why_new=proposal of #8; seam=none; no_claim=the buttons' look
+    func testAnotherOrganizationWhileMacOSBlocksChromesDataSaysSoAndOffersOpenSystemSettingsToo() async throws {
+        // Arrange
+        let session = ControlledSession()
+        let model = makeModel(session: session, defaults: isolatedDefaults())
+
+        // Act
+        let read = model.refresh()
+        try await waitUntil { session.pendingCount == 1 }
+        session.complete(.differentAccount(.anotherOrganization, chromeDataBlocked: true))
+        await read.value
+
+        // Assert
+        XCTAssertEqual(model.message, "CodeRabbit has another organization selected. Switch to laststance in CodeRabbit, then press Refresh. macOS also blocks MyUsage from Google Chrome’s data, so it can’t look there for another sign-in. In Files & Folders, turn on Google Chrome under MyUsage.")
+        XCTAssertEqual(model.action, .openCodeRabbit)
+        XCTAssertTrue(model.offersChromeDataSettings)
     }
 }

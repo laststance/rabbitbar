@@ -48,10 +48,13 @@ enum MuseUsage {
     static let text = ProviderText(
         name: "Muse", logName: "muse", subtitle: "Weekly usage", button: "Connect Muse",
         invitation: "MyUsage can show your weekly Muse usage. It reads your muse.ai sign-in from Google Chrome when you press Connect Muse.",
-        addHint: nil, signInTitle: "Sign In to Muse", signInURL: URL(string: "https://muse.ai")!,
-        removeTitle: { _ in "Disconnect Muse" },
-        removalFailed: "MyUsage couldn’t delete the Muse sign-in from the Keychain, so Muse stays connected. Choose Disconnect Muse again, and allow it if macOS asks.",
-        dashboardTitle: "Open Muse", dashboardURL: URL(string: origin)!, accent: .violet)
+        addHint: "To add another account, sign in to it in another Chrome profile, then press Connect Muse.",
+        signInTitle: "Sign In to Muse", signInURL: URL(string: "https://muse.ai")!,
+        // A card's title is its plan; the section's own name stands for a sign-in without a card.
+        removeTitle: { title in title.isEmpty || title == "Muse" ? "Disconnect Muse" : "Disconnect Muse (\(title))" },
+        removalFailed: "MyUsage couldn’t delete this Muse sign-in from the Keychain, so the account stays connected. Choose Disconnect again, and allow it if macOS asks.",
+        dashboardTitle: "Open Muse", dashboardURL: URL(string: origin)!, accent: .violet,
+        removeAllTitle: "Disconnect All Muse Accounts")
 
     // MARK: Results
 
@@ -65,6 +68,22 @@ enum MuseUsage {
         let plan: String?
         /// The tokens left, as muse.ai words them for paid plans, such as `2.8B`.
         let tokensLeft: String?
+        /// Tokens bought on top of the plan; `nil` when the answer names none.
+        var topUp: TopUp? = nil
+    }
+
+    /// Tokens bought on top of the plan, which muse.ai keeps apart from the weekly allowance.
+    ///
+    /// ``subscription(fromFlight:now:)`` reads them from `topupBalance`, `topupTotal`, `topupRowLabel` and
+    /// `topupRowValueLabel`, as CodexBar's provider does; ``card(_:now:)`` shows them as their own row.
+    struct TopUp: Equatable, Sendable {
+        /// The row's name, muse.ai's own when it gives one, such as `Additional tokens`.
+        let label: String
+        /// The share of the bought tokens that is used, from 0 to 100.
+        let usedPercent: Double
+        /// What is left, as muse.ai words it, such as `1.5B tokens left`, or the balance in dollars, such as
+        /// `$60.00 left`.
+        let value: String
     }
 
     /// The single failure the decoder throws when the answer is not what MyUsage expects. It carries the rule
@@ -227,19 +246,45 @@ enum MuseUsage {
         let tokensLeft = ClaudeConsole.text(found["usageRowValueLabel"]).flatMap {
             matches(of: #"\(([^()]+) tokens left\)"#, in: $0, group: 1).first
         }
-        return Subscription(percentUsed: min(100, max(0, percent)), resetsAt: resetsAt, plan: plan, tokensLeft: tokensLeft)
+        return Subscription(percentUsed: min(100, max(0, percent)), resetsAt: resetsAt, plan: plan, tokensLeft: tokensLeft,
+                            topUp: topUp(in: found))
     }
 
-    /// Builds the Muse card: the weekly allowance, and the tokens left when muse.ai names them.
+    /// The tokens bought on top of the plan, when the subscription gives both amounts and a total above zero.
+    ///
+    /// `topupRowValueLabel` such as `25% used (1.5B tokens left)` names what is left. Without that wording the
+    /// balance is in millionths of a dollar, as CodexBar reads it. Called by ``subscription(fromFlight:now:)``.
+    private static func topUp(in subscription: [String: Any]) -> TopUp? {
+        guard let balance = number(subscription["topupBalance"]), let total = number(subscription["topupTotal"]),
+              total > 0 else { return nil }
+        let wording = ClaudeConsole.text(subscription["topupRowValueLabel"])
+        let tokens = wording.flatMap { matches(of: #"\(([^()]+ tokens left)\)"#, in: $0, group: 1).first }
+        // A balance too large for any account is not shown as money.
+        let dollars = Int(exactly: max(0, balance).rounded()).map { "\(Quota.money(minor: $0, exponent: 6, currency: "USD")) left" }
+        guard let value = tokens ?? wording ?? dollars else { return nil }
+        return TopUp(label: ClaudeConsole.text(subscription["topupRowLabel"]) ?? "Additional tokens",
+                     usedPercent: min(100, max(0, (total - balance) / total * 100)), value: value)
+    }
+
+    /// Builds the Muse card: the weekly allowance, the tokens left when muse.ai names them, and the tokens bought on
+    /// top of the plan when there are any.
     ///
     /// The section is already headed "Muse", so the card is titled with the plan, such as `Free plan`, and has
     /// no title while the plan is not known.
-    static func card(_ subscription: Subscription, now: Date) -> QuotaCard {
+    ///
+    /// - Parameter id: The card's id: ``MuseSession/cardID(slot:)`` of the account's place. Without one the card has
+    ///   the provider's id, as the popover's snapshot tests draw it.
+    static func card(_ subscription: Subscription, id: String = "muse", now: Date) -> QuotaCard {
         var lines: [QuotaLine] = [.meter(label: "Weekly", usedPercent: subscription.percentUsed,
                                          value: "\(Quota.percent(subscription.percentUsed)) used",
                                          ends: subscription.resetsAt, kind: .allowance)]
         if let tokensLeft = subscription.tokensLeft { lines.append(.amount(label: "Tokens left", value: tokensLeft)) }
-        return QuotaCard(id: "muse", title: subscription.plan.map { "\($0) plan" } ?? "", badge: nil, lines: lines,
+        // Bought tokens do not reset, so their row has no countdown; like a credit it names what is left.
+        if let topUp = subscription.topUp {
+            lines.append(.meter(label: topUp.label, usedPercent: topUp.usedPercent, value: topUp.value, ends: nil,
+                                kind: .credit))
+        }
+        return QuotaCard(id: id, title: subscription.plan.map { "\($0) plan" } ?? "", badge: nil, lines: lines,
                          retrieved: now)
     }
 
@@ -253,21 +298,27 @@ enum MuseUsage {
 
 // MARK: - Session
 
-/// Owns the Muse sign-in: where it comes from, where it is kept, and the action id of muse.ai's current deploy.
+/// Owns the Muse accounts: their sign-ins, where they are kept, and the action id of muse.ai's current deploy.
 ///
-/// It exists so that every rule about this sign-in sits behind ``QuotaSource``. A press of Connect Muse is the
-/// only moment it looks in Chrome; it then keeps the sign-in in the Keychain and reads with it. When muse.ai
+/// It exists so that every rule about these sign-ins sits behind ``QuotaSource``. A press of Connect Muse is the
+/// only moment it looks in Chrome; it then keeps one sign-in per account in the Keychain, up to eight, and reads
+/// with those. One account's failure never changes another account's card. When muse.ai
 /// has deployed, the stored action id is refused, and the session finds the new one in the site's script files:
 /// once per read, and after a failed search not again for six hours unless the owner asks.
 actor MuseSession: QuotaSource {
     /// Name of the Keychain item that holds the sign-in.
     static let secretName = "muse"
     /// Preference keys: the last card with its problem, whether a sign-in is stored, the action id that last
-    /// worked, and until when reads the owner did not ask for leave the search for the action alone.
+    /// worked, until when reads the owner did not ask for leave the search for the action alone, and what the
+    /// search that set that wait ended with.
     static let readingKey = "muse-reading-v1"
     static let connectedKey = "muse-connected-v1"
     static let actionKey = "muse-action-id-v1"
     static let searchHeldUntilKey = "muse-search-held-until-v1"
+    static let searchProblemKey = "muse-search-problem-v1"
+    /// The accounts with their last cards and problems, each encoded on its own. Versions with one account kept
+    /// that account under ``readingKey``.
+    static let accountsKey = "muse-accounts-v1"
     /// The longest one request may take.
     static let requestLimit: TimeInterval = 20
     /// The longest a whole search for the action may take.
@@ -279,10 +330,28 @@ actor MuseSession: QuotaSource {
     /// interval, so a popover that opens in between does not download the script files again.
     static let searchRetryWait: TimeInterval = 30 * 60
 
-    /// The last card and what kept it from being refreshed, as preferences hold them. No sign-in is in it.
+    /// The last card and what kept it from being refreshed, as versions with one Muse account kept them under
+    /// ``readingKey``. It is read as the account in place 1 until the list of accounts is first written.
     private struct StoredReading: Codable {
         var card: QuotaCard?
         var problem: QuotaProblem?
+    }
+
+    /// One Muse account as preferences keep it: its place, its last card and what kept the card from being
+    /// refreshed. It has no field for a sign-in, on purpose.
+    struct StoredAccount: Codable, Equatable {
+        /// The account's place, 1 to 8. Its card's id and its Keychain item follow from it.
+        let slot: Int
+        var card: QuotaCard?
+        var problem: QuotaProblem?
+    }
+
+    /// An account a press found in Chrome: the sign-in to store, muse.ai's answer, and the profiles that hold it.
+    private struct Found {
+        var session: SiteCookieSession
+        let subscription: MuseUsage.Subscription
+        /// The sign-in of every profile that muse.ai answered alike, as Chrome holds it.
+        var profiles: [SiteCookieSession]
     }
 
     private let defaults: UserDefaults
@@ -295,10 +364,13 @@ actor MuseSession: QuotaSource {
     /// Counts the Disconnects. A read remembers the count it began with and sends nothing more once it moved on,
     /// so a forgotten sign-in is not used by a read that was already on its way.
     private var generation = 0
+    /// Counts the searches for the action that failed, so that a press or a refresh of several accounts searches
+    /// once.
+    private var searchFailures = 0
 
     /// - Parameters:
-    ///   - defaults: Preferences holding the last card, the action id and the marks.
-    ///   - secrets: Where the sign-in is kept.
+    ///   - defaults: Preferences holding the accounts with their last cards, the action id and the marks.
+    ///   - secrets: Where the sign-ins are kept.
     ///   - cookies: Chrome's cookie store, read only inside a press.
     ///   - transport: The connection to muse.ai.
     ///   - clock: The current time, for limits and waits; tests pin it.
@@ -311,10 +383,30 @@ actor MuseSession: QuotaSource {
         self.clock = clock
     }
 
+    /// The card id of the account in a place: `muse:1` to `muse:8`.
+    static func cardID(slot: Int) -> String { "muse:\(slot)" }
+
+    /// The Keychain item of the account in a place: `muse` for the first, the item of versions with one account,
+    /// and `muse:2` to `muse:8` for the others.
+    static func secretName(slot: Int) -> String { slot == 1 ? secretName : "muse:\(slot)" }
+
+    /// The place a card id names, or `nil` for an id that names no account, such as the provider's own.
+    private static func slot(ofCardID id: String) -> Int? {
+        guard id.hasPrefix("muse:"), let slot = Int(id.dropFirst(5)),
+              (1...ProviderLimits.accounts).contains(slot) else { return nil }
+        return slot
+    }
+
     // MARK: QuotaSource
 
     func snapshot() async -> ProviderSnapshot { current() }
 
+    /// The press of Connect Muse: each Chrome profile's sign-in is asked, and every account muse.ai accepts gets a
+    /// card of its own, up to eight.
+    ///
+    /// Two sign-ins that muse.ai answers alike, moments apart, belong to one account; the first profile's is kept.
+    /// ``places(for:since:)`` decides which account each found one renews or whether it is new. An account that no
+    /// profile holds any more stays as it is.
     func connect(now: Date) async -> ProviderOutcome {
         let sessions: [SiteCookieSession]
         do {
@@ -327,87 +419,217 @@ actor MuseSession: QuotaSource {
             return ended(.unexpected(code: storeErrorCode(error)))
         }
         let started = generation
+        var found: [Found] = []
+        var firstProblem: QuotaProblem?
+        var unchecked = 0
+        var mayDiscover = true
         // Each profile's sign-in is tried in turn; a signed-out one does not hide a working one.
-        for session in sessions {
-            guard let cookie = session.header(now: clock()) else { continue }
-            switch await read(cookie: cookie, mayDiscover: true, since: started) {
+        for chrome in sessions {
+            guard chrome.header(now: clock()) != nil else { continue }
+            // The sign-in in hand: a cookie a reply renews replaces the one Chrome gave, and that is what is stored.
+            var session = chrome
+            let failures = searchFailures
+            let reading = await read(&session, mayDiscover: mayDiscover, since: started, otherwise: nil)
+            // One failed search is enough for a press: the next profile's would find the same.
+            if searchFailures != failures { mayDiscover = false }
+            switch reading {
             case .signedOut:
                 continue
             case .stopped:
                 // Disconnect Muse ran while the press read: nothing is stored.
                 return ProviderOutcome(snapshot: current())
             case .problem(let problem):
-                return ended(.problem(problem))
+                firstProblem = firstProblem ?? problem
+                unchecked += 1
             case .subscription(let subscription):
-                // What the press puts back when it cannot keep the new sign-in.
-                let earlier = (connected: defaults.bool(forKey: Self.connectedKey), card: reading().card)
-                // The record is written first and the sign-in second, so no sign-in is kept that nothing shows.
-                store(StoredReading(card: MuseUsage.card(subscription, now: clock()), problem: nil))
-                defaults.set(true, forKey: Self.connectedKey)
-                do {
-                    try secrets.save(try JSONEncoder().encode(session), account: Self.secretName,
-                                     label: "MyUsage Muse session")
-                } catch {
-                    // Nothing of the new sign-in is kept, so neither is its reading. A connected Muse keeps its last
-                    // card and shows that its sign-in ended, as an existing Console account does; the card then
-                    // belongs to whatever the Keychain still holds, and Disconnect Muse can remove that. A first
-                    // press leaves Muse not connected.
-                    if earlier.connected {
-                        store(StoredReading(card: earlier.card, problem: .signInEnded))
-                    } else {
-                        defaults.removeObject(forKey: Self.connectedKey)
-                        defaults.removeObject(forKey: Self.readingKey)
-                    }
-                    return ended(.unexpected(code: storeErrorCode(error)))
+                if let index = found.firstIndex(where: { $0.subscription == subscription }) {
+                    found[index].profiles.append(chrome)
+                } else {
+                    found.append(Found(session: session, subscription: subscription, profiles: [chrome]))
                 }
-                retryAfter = nil
-                return ended(.connected)
             }
         }
-        return ended(.noSignIn)
+        guard !found.isEmpty else { return ended(firstProblem.map { .problem($0) } ?? .noSignIn) }
+        guard let places = await places(for: found, since: started) else { return ProviderOutcome(snapshot: current()) }
+
+        var added = 0, renewed = 0, overLimit = 0
+        var events: [ProviderEvent] = []
+        for (index, account) in found.enumerated() {
+            guard let slot = places[index] else { overLimit += 1; continue }
+            let earlier = accounts().first { $0.slot == slot }
+            // The record is written first and the sign-in second, so no sign-in is kept that nothing shows.
+            update { accounts in
+                accounts.removeAll { $0.slot == slot }
+                accounts.append(StoredAccount(slot: slot, card: MuseUsage.card(account.subscription, id: Self.cardID(slot: slot),
+                                                                               now: clock()), problem: nil))
+            }
+            do {
+                try secrets.save(try JSONEncoder().encode(account.session), account: Self.secretName(slot: slot),
+                                 label: "MyUsage Muse session")
+            } catch {
+                // Nothing of the new sign-in is kept, so neither is its reading. An account that was there keeps its
+                // last card and shows that its sign-in ended, as an existing Console account does: the card belongs
+                // to whatever the Keychain still holds, and its Disconnect can remove that. A new place stays free.
+                update { accounts in
+                    accounts.removeAll { $0.slot == slot }
+                    if let earlier { accounts.append(StoredAccount(slot: slot, card: earlier.card, problem: .signInEnded)) }
+                }
+                return ended(.unexpected(code: storeErrorCode(error)))
+            }
+            if earlier == nil { added += 1 } else { renewed += 1 }
+            if let position = position(of: slot) { events.append(ProviderEvent(account: position, code: .ready, detail: nil)) }
+        }
+        // muse.ai answered, so a wait that an earlier 429 asked for is over.
+        if added + renewed > 0 { retryAfter = nil }
+        // The press ends in exactly one result: the first of this list that applies.
+        let result: ConnectResult
+        if added + renewed == 0 {
+            result = .overLimit(count: overLimit)
+        } else if overLimit == 0, unchecked == 0 {
+            result = .connected
+        } else if added > 0 {
+            result = .added(count: added, overLimit: overLimit, unchecked: unchecked)
+        } else if overLimit > 0 {
+            result = .overLimit(count: overLimit)
+        } else {
+            result = .renewed(count: renewed, unchecked: unchecked)
+        }
+        if events.isEmpty {
+            events = [result.event]
+        } else if let firstProblem {
+            // A press that stored accounts still says why another sign-in could not be checked.
+            events.append(ProviderEvent(account: nil, code: firstProblem.logCode, detail: firstProblem.logDetail))
+        }
+        return ProviderOutcome(snapshot: current(), events: events, result: result)
+    }
+
+    /// Decides the place of each account a press found.
+    ///
+    /// A found account renews the stored account whose cookies a profile of it holds, or whose stored sign-in
+    /// muse.ai still answers alike. Failing that it takes the place of an account whose sign-in ended, as the one
+    /// account did before, so a renewal adds no second card; then a free place. A stored account whose read fails
+    /// otherwise keeps its place, because whose account it is cannot be told. Called by ``connect(now:)``.
+    ///
+    /// - Returns: The place of each found account in their order, `nil` for one the limit of eight leaves out, or
+    ///   `nil` as a whole when Disconnect ran meanwhile.
+    private func places(for found: [Found], since started: Int) async -> [Int?]? {
+        var places = [Int?](repeating: nil, count: found.count)
+        var free: [Int] = []
+        func unplaced(_ matches: (Found) -> Bool) -> Int? { found.indices.first { places[$0] == nil && matches(found[$0]) } }
+        for account in accounts() {
+            // An item that is gone, cannot be read or holds only expired cookies is a sign-in that ended.
+            guard let data = try? secrets.load(Self.secretName(slot: account.slot)),
+                  var stored = try? JSONDecoder().decode(SiteCookieSession.self, from: data),
+                  stored.header(now: clock()) != nil else { free.append(account.slot); continue }
+            // The same sign-in: a profile holds the cookies this account stores.
+            let cookies = stored.cookies.map { [$0.name, $0.value] }
+            if let index = unplaced({ $0.profiles.contains { $0.cookies.map { [$0.name, $0.value] } == cookies } }) {
+                places[index] = account.slot
+                continue
+            }
+            // The same account: muse.ai still accepts the stored sign-in and answers as for a found one.
+            let kept = stored
+            let reading = await read(&stored, mayDiscover: false, since: started, otherwise: account.problem)
+            guard generation == started else { return nil }
+            if stored != kept { keep(stored, slot: account.slot) }
+            switch reading {
+            case .subscription(let subscription):
+                if let index = unplaced({ $0.subscription == subscription }) {
+                    places[index] = account.slot
+                } else {
+                    // Another account, which no profile holds any more: its card is brought up to date.
+                    update { accounts in
+                        guard let at = accounts.firstIndex(where: { $0.slot == account.slot }) else { return }
+                        accounts[at].card = MuseUsage.card(subscription, id: Self.cardID(slot: account.slot), now: clock())
+                        accounts[at].problem = nil
+                    }
+                }
+            case .signedOut:
+                free.append(account.slot)
+            case .problem, .stopped:
+                break
+            }
+        }
+        let taken = Set(accounts().map(\.slot))
+        free += (1...ProviderLimits.accounts).filter { !taken.contains($0) }
+        for index in found.indices where places[index] == nil && !free.isEmpty {
+            places[index] = free.removeFirst()
+        }
+        return places
     }
 
     func refresh(_ trigger: ReadTrigger, now: Date) async -> ProviderOutcome {
         guard defaults.bool(forKey: Self.connectedKey) else { return ProviderOutcome(snapshot: current()) }
-        // A 429 holds back every read the owner did not ask for.
-        if let retryAfter, clock() < retryAfter, trigger != .refresh {
-            return finished(.unavailable(status: "429"))
+        var events: [ProviderEvent] = []
+        // After a failed search the schedule and the popover wait; Refresh always may search, once.
+        var mayDiscover = trigger == .refresh || searchIsDue()
+        for account in accounts() {
+            let slot = account.slot
+            // A 429 holds back every read the owner did not ask for.
+            if let retryAfter, clock() < retryAfter, trigger != .refresh {
+                events += finish(slot, .unavailable(status: "429"))
+                continue
+            }
+            let stored: Data?
+            do { stored = try secrets.load(Self.secretName(slot: slot)) }
+            // Only Connect Muse stores the sign-in anew; Refresh cannot get past a Keychain that would have to ask.
+            catch VaultError.locked { events += finish(slot, .keychainLocked); continue }
+            catch { events += finish(slot, .unexpected(code: storeErrorCode(error))); continue }
+            // An item that is gone, cannot be understood or holds only expired cookies is a sign-in that ended.
+            guard let stored, let kept = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
+                  kept.header(now: clock()) != nil else { events += finish(slot, .signInEnded); continue }
+            let started = generation
+            var session = kept
+            let failures = searchFailures
+            let reading = await read(&session, mayDiscover: mayDiscover, since: started, otherwise: account.problem)
+            // One failed search is enough for a refresh: the next account's would find the same.
+            if searchFailures != failures { mayDiscover = false }
+            // A cookie muse.ai renewed is kept whatever the read came to, so the stored sign-in lasts as Chrome's does.
+            // A Disconnect of another account during the read does not drop it; this account's own forgot its sign-in.
+            if session != kept, accounts().contains(where: { $0.slot == slot }) { keep(session, slot: slot) }
+            // A Disconnect may have run while a request was on its way; then the read stopped and its result is
+            // dropped.
+            guard generation == started else { continue }
+            switch reading {
+            case .subscription(let subscription):
+                // muse.ai answered, so a wait that an earlier 429 asked for is over.
+                retryAfter = nil
+                update { accounts in
+                    guard let at = accounts.firstIndex(where: { $0.slot == slot }) else { return }
+                    accounts[at].card = MuseUsage.card(subscription, id: Self.cardID(slot: slot), now: clock())
+                    accounts[at].problem = nil
+                }
+                if let position = position(of: slot) { events.append(ProviderEvent(account: position, code: .ready, detail: nil)) }
+            case .signedOut:
+                events += finish(slot, .signInEnded)
+            case .problem(let problem):
+                events += finish(slot, problem)
+            case .stopped:
+                continue
+            }
         }
-        let stored: Data?
-        do { stored = try secrets.load(Self.secretName) }
-        // Only Connect Muse stores the sign-in anew; Refresh cannot get past a Keychain that would have to ask.
-        catch VaultError.locked { return finished(.keychainLocked) }
-        catch { return finished(.unexpected(code: storeErrorCode(error))) }
-        // An item that is gone, cannot be understood or holds only expired cookies is a sign-in that ended.
-        guard let stored, let session = try? JSONDecoder().decode(SiteCookieSession.self, from: stored),
-              let cookie = session.header(now: clock()) else { return finished(.signInEnded) }
-        let started = generation
-        // After a failed search the schedule and the popover wait; Refresh always may search.
-        let outcome = await read(cookie: cookie, mayDiscover: trigger == .refresh || searchIsDue(), since: started)
-        // Disconnect may have run while a request was on its way; then the read stopped and its result is dropped.
-        guard generation == started else { return ProviderOutcome(snapshot: current()) }
-        switch outcome {
-        case .subscription(let subscription):
-            // muse.ai answered, so a wait that an earlier 429 asked for is over.
-            retryAfter = nil
-            store(StoredReading(card: MuseUsage.card(subscription, now: clock()), problem: nil))
-            return ProviderOutcome(snapshot: current(), events: [ProviderEvent(account: nil, code: .ready, detail: nil)])
-        case .signedOut:
-            return finished(.signInEnded)
-        case .problem(let problem):
-            return finished(problem)
-        case .stopped:
-            return ProviderOutcome(snapshot: current())
-        }
+        return ProviderOutcome(snapshot: current(), events: events)
     }
 
+    /// Forgets one account, or every account for an id that names none, such as the provider's own.
+    ///
+    /// The sign-in goes first: an account whose sign-in the Keychain keeps stays, so that its Disconnect is still
+    /// offered. Forgetting all also deletes the items of places no readable record names.
     func remove(_ id: String) async -> RemovalOutcome {
-        do {
-            try forget()
-        } catch {
-            return RemovalOutcome(snapshot: current(),
-                                  kept: ProviderEvent(account: nil, code: .unexpected, detail: "error=\(storeErrorCode(error))"))
+        let slots = Self.slot(ofCardID: id).map { [$0] } ?? Array(1...ProviderLimits.accounts)
+        for slot in slots {
+            do {
+                try secrets.delete(Self.secretName(slot: slot))
+            } catch {
+                return RemovalOutcome(snapshot: current(),
+                                      kept: ProviderEvent(account: position(of: slot), code: .unexpected,
+                                                          detail: "error=\(storeErrorCode(error))"))
+            }
+            // A read that is on its way stops at its next request.
+            generation += 1
+            update { $0.removeAll { $0.slot == slot } }
         }
+        if accounts().isEmpty { retryAfter = nil }
         return RemovalOutcome(snapshot: current())
     }
 
@@ -424,15 +646,19 @@ actor MuseSession: QuotaSource {
     /// Asks for the subscription with the stored action id, and finds the action again when that id is stale.
     ///
     /// - Parameters:
-    ///   - cookie: The `Cookie` header of the sign-in.
+    ///   - session: The sign-in sent. A cookie a reply renews replaces it in place.
     ///   - mayDiscover: Whether a search for the action may run when the stored id is refused or missing.
     ///   - started: The count of Disconnects when the read began. Once it moved on, the read sends nothing more.
-    private func read(cookie: String, mayDiscover: Bool, since started: Int) async -> Reading {
+    ///   - fallback: What a read that may not search repeats when the held-back search stored no problem: the
+    ///     account's own, for a wait an earlier version set.
+    private func read(_ session: inout SiteCookieSession, mayDiscover: Bool, since started: Int,
+                      otherwise fallback: QuotaProblem?) async -> Reading {
         let changed = QuotaProblem.formatChanged(rule: ProviderRule.museAction.rawValue)
-        // While a failed search holds the next one back, a read repeats what that search ended with.
-        let cannotSearch = Reading.problem(reading().problem ?? changed)
+        // While a failed search holds the next one back, a read repeats what that search ended with. A wait that an
+        // earlier version set has no problem beside it; the card's own stands in for it.
+        let cannotSearch = Reading.problem(heldSearchProblem() ?? fallback ?? changed)
         if let action = defaults.string(forKey: Self.actionKey) {
-            switch await ask(action: action, cookie: cookie, since: started) {
+            switch await ask(action: action, session: &session, since: started) {
             case .stale: break
             case .settled(let reading): return reading
             }
@@ -442,7 +668,7 @@ actor MuseSession: QuotaSource {
             // No id is known yet. A visitor muse.ai does not know gets its public page with status 200, in which
             // a search finds nothing and would end as "changed its data". So the sign-in is checked first, with
             // an id no build has: only a sign-in muse.ai accepts gets past the 401.
-            switch await ask(action: MuseUsage.unknownAction, cookie: cookie, since: started) {
+            switch await ask(action: MuseUsage.unknownAction, session: &session, since: started) {
             case .settled(.signedOut):
                 return .signedOut
             case .settled(.stopped):
@@ -460,7 +686,7 @@ actor MuseSession: QuotaSource {
         guard generation == started else { return .stopped }
         defaults.removeObject(forKey: Self.actionKey)
         let action: String
-        switch await discover(cookie: cookie, since: started) {
+        switch await discover(session: &session, since: started) {
         case .signedOut: return .signedOut
         case .stopped: return .stopped
         case .problem(let problem):
@@ -469,7 +695,7 @@ actor MuseSession: QuotaSource {
             return .problem(problem)
         case .action(let found): action = found
         }
-        switch await ask(action: action, cookie: cookie, since: started) {
+        switch await ask(action: action, session: &session, since: started) {
         case .stale, .settled(.problem(.unavailable(status: "403"))):
             // The action that was just found is refused as well: the site changed more than its id.
             holdSearch(after: changed)
@@ -480,6 +706,7 @@ actor MuseSession: QuotaSource {
                 // The id is kept only once a subscription came back with it.
                 defaults.set(action, forKey: Self.actionKey)
                 defaults.removeObject(forKey: Self.searchHeldUntilKey)
+                defaults.removeObject(forKey: Self.searchProblemKey)
             case .problem(let problem):
                 // The id was found and its answer was not: without a kept id the next read would search again.
                 holdSearch(after: problem)
@@ -494,11 +721,20 @@ actor MuseSession: QuotaSource {
     ///
     /// Without it every scheduled read and every opening of the popover would download muse.ai's script files
     /// again for as long as the search keeps failing. The wait is six hours after a search that showed that
-    /// muse.ai changed, and half an hour after one that the network cut short.
+    /// muse.ai changed, and half an hour after one that the network cut short. The search's own problem is kept
+    /// beside the wait, because the card's problem may come from somewhere else: a press does not store its
+    /// problem on the card, and a Keychain problem during the wait replaces it.
     private func holdSearch(after problem: QuotaProblem) {
         var wait = Self.searchRetryWait
         if case .formatChanged = problem { wait = Self.discoveryWait }
+        searchFailures += 1
         defaults.set(clock().addingTimeInterval(wait), forKey: Self.searchHeldUntilKey)
+        if let data = try? JSONEncoder().encode(problem) { defaults.set(data, forKey: Self.searchProblemKey) }
+    }
+
+    /// What the search that holds the next one back ended with; `nil` when no search stored its problem.
+    private func heldSearchProblem() -> QuotaProblem? {
+        defaults.data(forKey: Self.searchProblemKey).flatMap { try? JSONDecoder().decode(QuotaProblem.self, from: $0) }
     }
 
     /// Whether a read the owner did not ask for may search for the action: not while a failed search holds it back.
@@ -524,13 +760,18 @@ actor MuseSession: QuotaSource {
 
     /// Sends the subscription request with one action id and sorts its reply.
     ///
-    /// - Parameter started: The count of Disconnects when the read began; a Disconnect since then sends nothing.
-    private func ask(action: String, cookie: String, since started: Int) async -> Asked {
+    /// - Parameters:
+    ///   - session: The sign-in sent. A cookie the reply renews replaces it in place.
+    ///   - started: The count of Disconnects when the read began; a Disconnect since then sends nothing.
+    private func ask(action: String, session: inout SiteCookieSession, since started: Int) async -> Asked {
         guard generation == started else { return .settled(.stopped) }
+        // A sign-in whose cookies expired meanwhile is one muse.ai would not accept.
+        guard let cookie = session.header(now: clock()) else { return .settled(.signedOut) }
         let reply: HTTPReply
         do { reply = try await transport.send(MuseUsage.subscriptionRequest(action: action, cookie: cookie),
                                               timeout: Self.requestLimit) }
         catch { return .settled(.problem(.offline)) }
+        session = session.renewed(by: reply.cookies, now: clock())
         if reply.isBotChallenge { return .settled(.problem(.unavailable(status: "challenge"))) }
         if MuseUsage.isSignedOut(reply) { return .settled(.signedOut) }
         if MuseUsage.isStale(reply) { return .stale }
@@ -567,15 +808,16 @@ actor MuseSession: QuotaSource {
     /// A search that read every file and found no action ends as `muse_action`, and so does one that met a page
     /// longer than 2 MB or read more than 8 MB of script text. A search that the network kept
     /// a file from ends as that network problem: it says nothing about muse.ai's build. Either way
-    /// ``read(cookie:mayDiscover:since:)`` holds the next search back for a while. A Disconnect during the search
+    /// ``read(_:mayDiscover:since:)`` holds the next search back for a while. A Disconnect during the search
     /// stops it before its next batch of script files.
-    private func discover(cookie: String, since started: Int) async -> Discovery {
+    private func discover(session: inout SiteCookieSession, since started: Int) async -> Discovery {
         let failed = Discovery.problem(.formatChanged(rule: ProviderRule.museAction.rawValue))
         let deadline = clock().addingTimeInterval(Self.discoveryLimit)
         // The latest end of a wait that a 429 on the page or on a script file asked for. It holds back the reads
         // the owner did not ask for, as one on the action does, whatever the search ends with.
         var waitAsked: Date?
         defer { holdReads(until: waitAsked) }
+        guard let cookie = session.header(now: clock()) else { return .signedOut }
         let page: HTTPReply
         do {
             page = try await transport.send(MuseUsage.pageRequest(cookie: cookie), timeout: Self.requestLimit,
@@ -585,6 +827,7 @@ actor MuseSession: QuotaSource {
         } catch {
             return .problem(.offline)
         }
+        session = session.renewed(by: page.cookies, now: clock())
         if page.isBotChallenge { return .problem(.unavailable(status: "challenge")) }
         if MuseUsage.isSignedOut(page) { return .signedOut }
         if page.status == 429 { waitAsked = CodeRabbitSession.retryDate(page.header("Retry-After"), now: clock()) }
@@ -685,49 +928,82 @@ actor MuseSession: QuotaSource {
 
     // MARK: What is kept
 
-    private func store(_ reading: StoredReading) {
-        if let data = try? JSONEncoder().encode(reading) { defaults.set(data, forKey: Self.readingKey) }
-    }
-
-    private func reading() -> StoredReading {
-        guard let data = defaults.data(forKey: Self.readingKey),
-              let reading = try? JSONDecoder().decode(StoredReading.self, from: data) else { return StoredReading() }
-        return reading
-    }
-
-    /// Forgets the sign-in and the reading. The action id stays: it is a fact about muse.ai, not about the owner.
+    /// Keeps the sign-in of one account after muse.ai renewed one of its cookies.
     ///
-    /// - Throws: The Keychain's failure when it would not delete the sign-in. Then nothing is forgotten, so Muse
-    ///   stays connected and Disconnect Muse is still offered.
-    private func forget() throws {
-        try secrets.delete(Self.secretName)
-        // A read that is on its way stops at its next request.
-        generation += 1
-        // The mark goes before the reading: a stop in between leaves Muse disconnected, not connected without a card.
-        defaults.removeObject(forKey: Self.connectedKey)
-        defaults.removeObject(forKey: Self.readingKey)
-        retryAfter = nil
+    /// A Keychain that fails here changes nothing: the stored sign-in works for as long as muse.ai accepts it.
+    private func keep(_ session: SiteCookieSession, slot: Int) {
+        guard let data = try? JSONEncoder().encode(session) else { return }
+        try? secrets.save(data, account: Self.secretName(slot: slot), label: "MyUsage Muse session")
     }
 
+    /// The stored accounts in the order of their places.
+    ///
+    /// Each is decoded on its own, so one that this version cannot read does not hide the others. Before the first
+    /// list is written, the one account of earlier versions stands in place 1, with its card under the place's id.
+    private func accounts() -> [StoredAccount] {
+        if let list = defaults.array(forKey: Self.accountsKey) as? [Data] {
+            return list.compactMap { try? JSONDecoder().decode(StoredAccount.self, from: $0) }.sorted { $0.slot < $1.slot }
+        }
+        guard defaults.bool(forKey: Self.connectedKey) else { return [] }
+        let legacy = defaults.data(forKey: Self.readingKey).flatMap { try? JSONDecoder().decode(StoredReading.self, from: $0) }
+        let card = legacy?.card.map {
+            QuotaCard(id: Self.cardID(slot: 1), title: $0.title, badge: $0.badge, lines: $0.lines, retrieved: $0.retrieved)
+        }
+        return [StoredAccount(slot: 1, card: card, problem: legacy?.problem)]
+    }
+
+    /// Changes the stored accounts in one step, so that nothing can run between their read and their write.
+    ///
+    /// The mark that Muse is connected follows the list: it is set while any account is stored. The reading of
+    /// versions with one account goes once the list holds it.
+    private func update(_ change: (inout [StoredAccount]) -> Void) {
+        var accounts = accounts()
+        change(&accounts)
+        if accounts.isEmpty {
+            // The mark goes first: a stop in between leaves Muse disconnected, not connected without a card.
+            defaults.removeObject(forKey: Self.connectedKey)
+            defaults.removeObject(forKey: Self.accountsKey)
+        } else {
+            defaults.set(accounts.compactMap { try? JSONEncoder().encode($0) }, forKey: Self.accountsKey)
+            defaults.set(true, forKey: Self.connectedKey)
+        }
+        defaults.removeObject(forKey: Self.readingKey)
+    }
+
+    /// The account's position in the section, counted from 1, for the log line.
+    private func position(of slot: Int) -> Int? { accounts().firstIndex { $0.slot == slot }.map { $0 + 1 } }
+
+    /// The cards and problems as the section shows them. Cards of one plan carry their place, as `Free plan · 2`.
     private func current() -> ProviderSnapshot {
         guard defaults.bool(forKey: Self.connectedKey) else { return ProviderSnapshot() }
-        let reading = reading()
+        var cards: [QuotaCard] = []
         var problems: [String: QuotaProblem] = [:]
-        if let card = reading.card, let problem = reading.problem { problems[card.id] = problem }
-        return ProviderSnapshot(cards: reading.card.map { [$0] } ?? [], problems: problems, connected: true)
+        for account in accounts() {
+            guard let card = account.card else { continue }
+            cards.append(card)
+            problems[card.id] = account.problem
+        }
+        for (title, group) in Dictionary(grouping: cards.indices, by: { cards[$0].title }) where group.count > 1 {
+            for index in group {
+                cards[index].title = (title.isEmpty ? MuseUsage.text.name : title) + " · " + cards[index].id.dropFirst(5)
+            }
+        }
+        return ProviderSnapshot(cards: cards, problems: problems, connected: true)
     }
 
-    /// A press that ended: its result, the state to show and its log event.
+    /// A press that ended before any account was stored: its result, the state to show and its log event.
     private func ended(_ result: ConnectResult) -> ProviderOutcome {
         ProviderOutcome(snapshot: current(), events: [result.event], result: result)
     }
 
-    /// A refresh that could not read: the card keeps its last reading and gets this problem.
-    private func finished(_ problem: QuotaProblem) -> ProviderOutcome {
-        var reading = reading()
-        reading.problem = problem
-        store(reading)
-        return ProviderOutcome(snapshot: current(),
-                               events: [ProviderEvent(account: nil, code: problem.logCode, detail: problem.logDetail)])
+    /// A read of one account that could not refresh it: the card keeps its last reading and gets this problem.
+    ///
+    /// - Returns: The read's log event.
+    private func finish(_ slot: Int, _ problem: QuotaProblem) -> [ProviderEvent] {
+        update { accounts in
+            guard let at = accounts.firstIndex(where: { $0.slot == slot }) else { return }
+            accounts[at].problem = problem
+        }
+        return position(of: slot).map { [ProviderEvent(account: $0, code: problem.logCode, detail: problem.logDetail)] } ?? []
     }
 }
