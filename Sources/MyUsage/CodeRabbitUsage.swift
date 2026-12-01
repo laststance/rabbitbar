@@ -298,6 +298,33 @@ enum CodeRabbitUsage {
         return code
     }
 
+    /// The message of an error body when it is a code itself, such as `SESSION_ROTATED`, otherwise `nil`.
+    ///
+    /// A message in words can quote what was asked for, so it is never passed on. Used by the log only.
+    /// - Parameter data: The response body.
+    static func errorMessageCode(from data: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var error = root["error"] as? [String: Any] else { return nil }
+        // Some tRPC transformers wrap the error shape in `json`.
+        if let wrapped = error["json"] as? [String: Any] { error = wrapped }
+        guard let message = error["message"] as? String,
+              message.wholeMatch(of: #/[A-Z][A-Z_]{0,63}/#) != nil else { return nil }
+        return message
+    }
+
+    /// Whether a body carries a `rotatedAccessToken`. The token itself is not read. Used by the log only.
+    ///
+    /// CodeRabbit's web app takes this field from the replies of the `session` procedures and sends it from then on.
+    /// - Parameter data: The response body.
+    static func carriesRotatedToken(_ data: Data) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = root["result"] as? [String: Any],
+              var payload = result["data"] as? [String: Any] else { return false }
+        // A transformer such as superjson nests the payload one level deeper.
+        if let json = payload["json"] as? [String: Any], Set(payload.keys).isSubset(of: ["json", "meta"]) { payload = json }
+        return payload["rotatedAccessToken"] is String
+    }
+
     // MARK: Helpers
 
     /// Unwraps the tRPC envelope and decodes the payload, mapping every failure to a rule name.

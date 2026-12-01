@@ -162,11 +162,13 @@ Every read writes one line per account to the unified log. Read the last ten min
 
 The full path matters in zsh, where `log` alone is a command of the shell itself.
 
-A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.6.0`.
+A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.6.1`.
 
 - `provider` is `coderabbit`, `claude_console` or `muse`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
 - `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `paste`, `remove`, `waiting` and `renew`. `sign_in` is a press of one of the three buttons. `paste` is **Paste CodeRabbit Session…**: when it stored nothing, its code says why, such as `sign_in_expired` (or `no_sign_in` before an account is bound) for a session CodeRabbit refused or `different_account`, and the popover keeps its state; text that holds no session sends nothing and writes no line. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`. `renew` is a look for the new sign-in of **Renew Sign-In…**; a look that finds no session in Chrome ending later than the stored one writes no line, and neither does one that cannot read Chrome, unless that needs your permission.
 - `outcome` is one of the log codes below. The Console and Muse write `ready`, `no_sign_in`, `sign_in_expired`, `permission_needed`, `chrome_data_blocked`, `format_changed`, `unavailable`, `offline` and `unexpected`.
+
+A reply of CodeRabbit that is more than a plain answer writes a line of its own, such as `provider=coderabbit reply=session.getUser status=401 code=UNAUTHORIZED cookie=kept`. It tells which request ended a sign-in, and whether CodeRabbit had just sent a new cookie (`renewed`, `renewed_without_end` or `cleared`) or new tokens (`rotated=true`). `message` is there only when the error's message is a code itself. The line holds codes and numbers only.
 
 The table describes CodeRabbit's section. For the Console and Muse the same code means the same thing, the card or its section says what to do, and their rule names and statuses have [their own tables](#rules-and-statuses-of-the-console-and-muse).
 
