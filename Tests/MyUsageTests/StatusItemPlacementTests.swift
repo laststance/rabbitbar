@@ -11,7 +11,7 @@ final class StatusItemPlacementTests: XCTestCase {
     private let menuBar = StatusItemPlacement.menuBar(frame: NSRect(x: 0, y: 0, width: 1728, height: 1117),
                                                       visibleFrame: NSRect(x: 0, y: 0, width: 1728, height: 1084))
 
-    // Value: protects=the popover of `./Scripts/install.sh --open` appears once the item is in the menu bar;
+    // Value: protects=the popover of a launch with `--show` appears once the item is in the menu bar;
     //   fails_when=a settled item is not recognised and the popover only appears after the three-second fallback;
     //   why_new=issue #31; seam=the placement decision, not AppKit's timing; no_claim=how fast macOS places the item
     func testAnItemSettledInTheMenuBarIsPlaced() {
