@@ -381,6 +381,28 @@ final class SiteAccessTests: XCTestCase {
         XCTAssertEqual(refusal as? TransportError, .tooLarge)
     }
 
+    // Value: protects=a reply that grows without end is refused at 8 MB also when the caller sets no limit, as for
+    //   CodeRabbit's and the Console's requests; fails_when=a request without its own limit reads any size into
+    //   memory; why_new=issue #8; seam=none; no_claim=real downloads (URL protocol stand-in)
+    func testAReplyLongerThanEightMegabytesIsRefusedWithoutACallerLimit() async throws {
+        // Arrange
+        let transport = URLSessionTransport(protocolClasses: [CannedProtocol.self],
+                                            allowing: [.init(host: "platform.claude.com", methods: ["GET"])])
+        let request = URLRequest(url: try XCTUnwrap(URL(string: "https://platform.claude.com/api/fake")))
+
+        // Act
+        CannedProtocol.answer(body: Data(repeating: 0x61, count: 8 * 1024 * 1024))
+        let atTheLimit = try await transport.send(request, timeout: 30)
+        CannedProtocol.answer(body: Data(repeating: 0x61, count: 8 * 1024 * 1024 + 1))
+        var refusal: Error?
+        do { _ = try await transport.send(request, timeout: 30) }
+        catch { refusal = error }
+
+        // Assert
+        XCTAssertEqual(atTheLimit.body.count, 8_388_608)
+        XCTAssertEqual(refusal as? TransportError, .tooLarge)
+    }
+
     // Value: protects=the allow-lists the app ships with: the Console and CodeRabbit may only read, Muse may
     //   also post, each at its own host; fails_when=a provider's list gains a host or a method;
     //   why_new=the transport tests above build their lists themselves; seam=none; no_claim=that the

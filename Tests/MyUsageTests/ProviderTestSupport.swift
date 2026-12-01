@@ -238,13 +238,6 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
 }
 
 extension XCTestCase {
-    /// Loads one synthetic text fixture, such as a script chunk or a flight response, from `Fixtures/`.
-    func fixtureText(_ name: String, extension fileExtension: String = "txt") throws -> String {
-        let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: fileExtension, subdirectory: "Fixtures"),
-                                "Missing fixture \(name).\(fileExtension)")
-        return try String(contentsOf: url, encoding: .utf8)
-    }
-
     /// Waits until a condition holds, for three seconds at most, letting started tasks run in between.
     ///
     /// The limit is a time and not a number of turns: a press reaches its source on another thread, and a busy

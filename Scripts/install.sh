@@ -40,6 +40,8 @@ Exit status:
                              path. Nothing was replaced.
        STILL_RUNNING         MyUsage did not quit within 5 s. Nothing was
                              replaced.
+       PROCESS_CHECK_FAILED  pgrep or lsof failed, so whether MyUsage runs is
+                             not known. Nothing was replaced.
        CARRY_OVER_FAILED     The data of the earlier identifier was not moved.
                              Nothing of it was changed and the earlier app is in
                              place.
@@ -98,9 +100,18 @@ real_dest_dir="$(realpath "$dest_dir")"
 dest_exe="$real_dest_dir/MyUsage.app/Contents/MacOS/MyUsage"
 
 # Prints the pids of the MyUsage in the install folder: processes of that name whose executable is exactly $dest_exe.
+# Returns 2 when the check itself failed, so that a pgrep or lsof error never passes for "MyUsage has quit".
 pids_to_quit() {
-    local pid exe
-    for pid in $(pgrep -x MyUsage || true); do
+    local pid exe pids listing status=0
+    pids="$(pgrep -x MyUsage)" || status=$?
+    # pgrep exits 1 when no process matches; 2 and 3 are its own errors, which say nothing about MyUsage.
+    (( status <= 1 )) || return 2
+    for pid in $pids; do
+        if ! listing="$(lsof -a -p "$pid" -d txt -Fn 2>/dev/null)"; then
+            # A process that quit in between has nothing to list. One that still runs could not be checked.
+            if kill -0 "$pid" 2>/dev/null; then return 2; fi
+            continue
+        fi
         while IFS= read -r exe; do
             # lsof prefixes each name with "n"; other processes of that name (debug builds) do not match.
             [[ "$exe" == n* ]] || continue
@@ -110,16 +121,29 @@ pids_to_quit() {
                 echo "$pid"
                 break
             fi
-        done < <(lsof -a -p "$pid" -d txt -Fn 2>/dev/null || true)
+        done <<<"$listing"
     done
+}
+
+# Prints what pids_to_quit finds, or explains why the install stops and fails. Each caller adds `|| exit 1`: some
+# run where bash ignores set -e, and a check that failed must never let the running app be replaced under it.
+running_pids() {
+    local pids
+    if ! pids="$(pids_to_quit)"; then
+        echo "install: could not check whether MyUsage is running; nothing was replaced (PROCESS_CHECK_FAILED). fix: quit MyUsage from its … menu, check that pgrep and lsof run in Terminal, then rerun ./Scripts/install.sh" >&2
+        return 1
+    fi
+    printf '%s' "$pids"
 }
 
 # Polls every 0.2 s for up to 5 s until nothing is left to quit ("gone") or the new build runs ("running").
 wait_for() {
     local want="$1" tries=0
+    local pids
     while (( tries < 25 )); do
-        [[ "$want" == gone && -z "$(pids_to_quit)" ]] && return 0
-        [[ "$want" == running && -n "$(pids_to_quit)" ]] && return 0
+        pids="$(running_pids)" || exit 1
+        [[ "$want" == gone && -z "$pids" ]] && return 0
+        [[ "$want" == running && -n "$pids" ]] && return 0
         sleep 0.2
         tries=$((tries + 1))
     done
@@ -153,14 +177,15 @@ choose_identity() {
 # Sends SIGTERM to the running copies in the install folder and stops the install if one stays.
 quit_running() {
     local pids pid
-    pids="$(pids_to_quit)"
+    pids="$(running_pids)" || exit 1
     [[ -n "$pids" ]] || return 0
     was_running=1
     for pid in $pids; do
         kill -TERM "$pid" 2>/dev/null || true
     done
     wait_for gone && return 0
-    pid="$(pids_to_quit | head -n 1)"
+    pids="$(running_pids)" || exit 1
+    pid="${pids%%$'\n'*}"
     echo "install: MyUsage (pid $pid) did not quit within 5 s; nothing was replaced (STILL_RUNNING). fix: quit MyUsage from its … menu, then rerun ./Scripts/install.sh" >&2
     exit 1
 }
