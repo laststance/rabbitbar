@@ -2,7 +2,7 @@
 
 MyUsage is a personal Apple Silicon menu bar app. Click the gauge in the menu bar to see, in one popover:
 
-- **CodeRabbit**: the refill rate and the Daily activity chart of your own Personal Usage in the **laststance** organization.
+- **CodeRabbit**: the refill rate and the Daily activity chart of your own Personal Usage in the **laststance** organization, and, for a repository you choose, the reviews the CodeRabbit CLI has left there.
 - **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
 - **Muse**: how much of your weekly allowance is used, and the time until it resets.
 
@@ -45,9 +45,10 @@ For each service MyUsage does the same three things: it takes a sign-in from Chr
 
 ### For CodeRabbit
 
-- It takes one cookie, `cr-session` for `app.coderabbit.ai`, and keeps it in the item with the account `cr-session`.
+- It takes one cookie, `cr-session` for `app.coderabbit.ai`, and keeps it in the item with the account `cr-session`. A value you paste with **Paste CodeRabbit Session…** is kept in the same item.
 - It sends three read-only `GET` requests to `https://app.coderabbit.ai/trpc/`: who the session belongs to, which organization is selected, and your own usage history. The `User-Agent` is `MyUsage/<version>`.
-- After your first press MyUsage looks in Chrome again by itself, without a prompt, when the session has ended and it waits for a newer one.
+- After your first press MyUsage looks in Chrome again by itself, without a prompt, when the session has ended and it waits for a newer one, and while **Renew Sign-In…** waits for your new sign-in.
+- For the **CLI reviews** row it runs the CodeRabbit CLI, `coderabbit usage --agent`, in the repository you chose. The CLI sends its own requests with its own sign-in. MyUsage starts it from `/opt/homebrew/bin`, `/usr/local/bin` or `~/.local/bin`, with no shell, stops it after 20 seconds, reads only the numbers of its answer and drops what it prints on standard error. Neither Chrome nor the web sign-in is involved.
 
 MyUsage shows CodeRabbit numbers only for the account it first saw, in the laststance organization. A sign-in for another account, or another organization selected in CodeRabbit, hides the reading.
 
@@ -76,9 +77,25 @@ CodeRabbit ends a web session 72 hours after you signed in, and MyUsage cannot s
 
 When the session has ended, the section shows your last reading dimmed, with its date, and **Sign In to CodeRabbit ↗**. The button opens the sign-in page in Google Chrome. After you signed in, MyUsage finds the new session by itself: it looks every 3 seconds for two minutes, and after that whenever you open the popover and at each background refresh.
 
-To restart the 72 hours at a moment that suits you, sign out of CodeRabbit in Chrome and sign in again. MyUsage picks up the new sign-in the same way. A **Renew Sign-In…** menu item that does this for you is planned ([issue #5](https://github.com/ryota-murakami/my-usage/issues/5)).
+To restart the 72 hours at a moment that suits you, choose **Renew Sign-In…** under that line of the **…** menu and confirm. MyUsage opens CodeRabbit in Google Chrome: sign out there, then sign in again. Meanwhile the section reads "Sign out of CodeRabbit in Chrome and sign in again. Waiting for the new sign-in…", your numbers keep coming from the stored sign-in, and MyUsage looks every 3 seconds, for two minutes, for a sign-in in Chrome that ends later than the stored one. Once it finds one, the menu shows the new end. If the two minutes pass first, nothing changes; choose **Renew Sign-In…** again. MyUsage sends no sign-out of its own: that round trip has not been tested by hand yet ([issue #5](https://github.com/ryota-murakami/my-usage/issues/5)).
 
 The Console and Muse work differently: when one of their sign-ins has ended, the card says so, and MyUsage waits for you. Sign in in Chrome, then press **Add Account** or **Connect Muse**. When that press finds no sign-in in Chrome, or one that has ended, the section offers **Sign In to Claude Console ↗** or **Sign In to Muse ↗**. The first opens the Console's Billing page and the second `muse.ai`, both in Google Chrome. Sign in there, then press **Add Account** or **Connect Muse** again.
+
+While a sign-in has ended, the gauge in the menu bar is dimmed and its tooltip names which, for example "Sign-in ended: CodeRabbit and Muse". This covers the CodeRabbit sign-in and every Console account or Muse whose card says "Sign-in ended"; with several Console accounts the tooltip names the account. MyUsage posts no notification. **Dim Icon When a Sign-In Ends** in the **…** menu turns the dimming off.
+
+## Paste a CodeRabbit session
+
+**Paste CodeRabbit Session…** in the **…** menu is the way in for a day MyUsage cannot read Chrome's cookie store, for example after a Chrome update changed how Chrome keeps its cookies, or while macOS does not release "Chrome Safe Storage". It also works with another browser that is signed in to CodeRabbit.
+
+1. Open `https://app.coderabbit.ai`, signed in.
+2. Open the developer tools: in Chrome **View → Developer → Developer Tools**, or Option-Command-I.
+3. Choose **Application**, then **Cookies** and `https://app.coderabbit.ai` under **Storage**.
+4. Select the row `cr-session` and copy its **Value**. The cookie is HttpOnly, so it shows only here and not to the page's scripts.
+5. Choose **Paste CodeRabbit Session…**, paste the value into the field and press **Use Session**. The value alone or `cr-session=<value>` both work.
+
+MyUsage checks the value as it checks a sign-in it takes from Chrome: the two requests that ask who the session belongs to, the account rules, and the binding of the first account. A value that passes is kept in the same Keychain item and nowhere else, and no log line holds it. Afterwards MyUsage empties the clipboard if it still holds the value. A value that CodeRabbit refuses, that belongs to another account or organization, or that could not be checked changes nothing, and the section says why.
+
+A pasted session ends 72 hours after you signed in, like any sign-in; then paste a new one. MyUsage cannot see when it ends, so the **…** menu shows no "signed in until" line for it. When it has ended, MyUsage looks in Chrome as it does for any ended sign-in.
 
 ## Read the popover
 
@@ -88,7 +105,9 @@ MyUsage reads all three services when you open the popover and a reading is olde
 
 - **Refill rate** shows CodeRabbit's reported hourly rate. The bar shows progress through the current rate band, for example "45 out of 50 reviews used". In the highest band there is no threshold, so the card reads "84 reviews used in the past 7 days" and shows "Highest band · no threshold" in place of the bar. After a week without reviews it reads "No review activity in the last 7 days". When the chart counts reviews but CodeRabbit names no band, it reads "Refill rate unavailable" instead.
 - **Daily activity** opens on the day with the most events across all three outcomes. The latest date wins a tie. Hover or click a bar, or focus the chart and use the arrow keys, to inspect another day. Open the date range to read its exact endpoints and time zone. A day that CodeRabbit's history leaves out is drawn as a day without reviews.
+- The title **Daily activity** folds the chart away, so that all three sections fit on a smaller screen, and unfolds it again. MyUsage remembers the choice.
 - A reading older than the last read is dimmed and labelled "Last saved reading", or "Last reading from this session" when it could not be saved. A reading restored at launch looks the same until the first read of the run verifies it. The chart's labels and its date range keep full strength.
+- **CLI reviews** appears once you choose a repository with **Choose Repository for CLI Reviews…** in the **…** menu. It shows how many reviews the CodeRabbit CLI has left there in its hourly window, for example "1 of 3 left", and the time until the window is full again, "full in 42m". The number turns orange when none is left. The row is read at the same moments as the services and needs no web sign-in, so it stays current while the CodeRabbit sign-in has ended. Instead of a number it can read "CodeRabbit CLI not found", "Not a git repository", "Unavailable (…)" with the CLI's reason, "No answer within 20 s", "Couldn’t run the CLI", "Couldn’t read the CLI’s answer" or "Folder not found". **Stop Showing CLI Reviews** hides the row again.
 - **Open Personal Usage ↗** opens the official page in Google Chrome. **Open Claude Console ↗** and **Open Muse ↗** do the same for the other two sections once they hold a sign-in. **Show Links to Each Service** in the **…** menu hides or shows all three.
 
 ### The Claude Console section
@@ -110,7 +129,8 @@ MyUsage reads all three services when you open the popover and a reading is olde
 
 - A card that could not be refreshed stays, dimmed, with **Not refreshed** beside its title and, under the title, one sentence that says what to do and the date of its last reading, so that VoiceOver reads them before the amounts. One account's failure does not change another account's card.
 - The **…** menu sets the look first. **Theme** is **Liquid Glass** (each section on a translucent card, the default) or **Classic** (the flat look and background up to 1.4). **Appearance** is the same as macOS, Light or Dark. **Frosted Background** blurs what lies behind the popover, and **Background Opacity** sets how much of it shows, from 100 % to 40 %; both belong to Liquid Glass, which also keeps the Console's line on adding another account in the tooltip of **Add Account**. Each meter has a gauge as wide as its card, blue for the Console and violet for Muse. Muse's weekly gauge turns orange from 70 % used and red from 90 %, and a credit's countdown turns orange in its last 72 hours.
-- The **…** menu also has **Launch at Login**, one **Remove …** item for each Console account, one **Disconnect Muse (…)** item for each Muse account and **Disconnect All Muse Accounts** while there are several, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. While a press of **Add Account** or **Connect Muse** runs, its section's items are off, because the press could store the account again. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
+- CodeRabbit's items come first in the **…** menu: "CodeRabbit: signed in until …" with **Renew Sign-In…** under it while a sign-in is stored (see [The CodeRabbit sign-in lasts 72 hours](#the-coderabbit-sign-in-lasts-72-hours)), **Paste CodeRabbit Session…** (see [Paste a CodeRabbit session](#paste-a-coderabbit-session)), and **Disconnect CodeRabbit…** once MyUsage holds a sign-in (see [Another CodeRabbit account](#another-coderabbit-account)).
+- The **…** menu also has **Launch at Login**, **Dim Icon When a Sign-In Ends** (on at first), one **Remove …** item for each Console account, one **Disconnect Muse (…)** item for each Muse account and **Disconnect All Muse Accounts** while there are several, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. While a press of **Add Account** or **Connect Muse** runs, its section's items are off, because the press could store the account again. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
 
 ## States and log codes
 
@@ -125,7 +145,7 @@ The full path matters in zsh, where `log` alone is a command of the shell itself
 A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.3.0`.
 
 - `provider` is `coderabbit`, `claude_console` or `muse`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
-- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove` and `waiting`. `sign_in` is a press of one of the three buttons. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`.
+- `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `paste`, `remove`, `waiting` and `renew`. `sign_in` is a press of one of the three buttons. `paste` is **Paste CodeRabbit Session…**: when it stored nothing, its code says why, such as `sign_in_expired` (or `no_sign_in` before an account is bound) for a session CodeRabbit refused or `different_account`, and the popover keeps its state; text that holds no session sends nothing and writes no line. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`. `renew` is a look for the new sign-in of **Renew Sign-In…**; a look that finds no session in Chrome ending later than the stored one writes no line, and neither does one that cannot read Chrome, unless that needs your permission.
 - `outcome` is one of the log codes below. The Console and Muse write `ready`, `no_sign_in`, `sign_in_expired`, `permission_needed`, `chrome_data_blocked`, `format_changed`, `unavailable`, `offline` and `unexpected`.
 
 The table describes CodeRabbit's section. For the Console and Muse the same code means the same thing, the card or its section says what to do, and their rule names and statuses have [their own tables](#rules-and-statuses-of-the-console-and-muse).
@@ -178,6 +198,48 @@ With `unavailable` the log line adds `status=<HTTP status>`, or one of these nam
 With `offline` a request did not reach the Console or Muse within 20 seconds. During an **Add Account** press each request has 10 seconds, and once 45 seconds have passed, not counting the time at the macOS prompt, the press checks no further sign-in or organization.
 
 With `unexpected` the line adds `error=<name>` as in the table above. `keychain:locked` means macOS would have had to ask before it released the stored sign-in: the login keychain is locked, or a build signed ad hoc wrote the item and a later build may not read it. The card reads "The Keychain didn't release this sign-in." Unlock the login keychain and press **Refresh**, or press **Add Account** or **Connect Muse**, which read the sign-in from Chrome again and store it anew.
+
+## Wait for a CLI review
+
+Coding agents that run `coderabbit review` in a loop can wait for the CLI's hourly allowance instead of failing on it.
+
+### The status file
+
+After each read of the **CLI reviews** row that got the numbers, MyUsage writes `~/Library/Application Support/MyUsage/coderabbit-cli-usage.json`. It replaces the earlier file in one step, so a reader never finds half of it:
+
+```json
+{
+  "fullCapacityInMs" : 0,
+  "limit" : 3,
+  "remaining" : 3,
+  "repository" : "ryota-murakami/my-usage",
+  "retrieved" : "2026-12-01T03:14:15Z",
+  "rollingWindowMs" : 3600000
+}
+```
+
+- `repository` is the repository the CLI judged, as `owner/name`. `remaining` and `limit` count the CLI's reviews in its rolling window of `rollingWindowMs` milliseconds, and `fullCapacityInMs` is the time from `retrieved` until all of them are back. A field the CLI did not give is `null`.
+- A read that got no numbers leaves the file as it was, so `retrieved` tells how old it is. **Stop Showing CLI Reviews**, or another repository, removes it.
+- `swift run MyUsage` writes its own file under `~/Library/Application Support/MyUsage.dev/`.
+
+### The wait command
+
+```sh
+./Scripts/wait-for-coderabbit-review.sh --help
+```
+
+It runs `coderabbit usage --agent` in the current folder and exits as soon as the CLI has a review left in that repository. Until then it waits and asks again: never longer than the CLI says its window needs to be full again, at most 60 seconds at a time, and for at most `--timeout` seconds in all (3600 by default; 0 asks once). The timeout is checked between two runs of the CLI. It needs neither MyUsage nor the status file: the CLI is the first `coderabbit` on `PATH`.
+
+When a review is available, standard output is one line, the number of reviews left. Notes and errors go to standard error, and each error ends with `fix:` and what to do next.
+
+| Exit status | Code in the message | What happened |
+|---|---|---|
+| 0 | none | A CLI review is available. |
+| 1 | `TIMED_OUT` | No review became available within the timeout. |
+| 2 | `CLI_NOT_FOUND` | No `coderabbit` command is on `PATH`. |
+| 2 | `REVIEWS_UNAVAILABLE` | The CLI says its reviews are not available here, for example outside a git repository. The message names the CLI's reason. |
+| 2 | `CLI_FAILED` | The CLI failed, or printed no answer the command can read. |
+| 2 | `UNKNOWN_OPTION` | An argument the command does not know. Nothing was run. |
 
 ## The installer
 
@@ -257,7 +319,9 @@ It moves what earlier builds and their tests left in the Library and application
 
 ### Another CodeRabbit account
 
-MyUsage binds the first account it sees and never replaces it by itself. To bind another one, quit MyUsage from its **…** menu, then run:
+MyUsage binds the first account it sees and never replaces it by itself. To bind another one, choose **Disconnect CodeRabbit…** in the **…** menu and confirm. MyUsage deletes its stored sign-in, the account it is bound to and its saved reading, and starts again with **Use Chrome Sign-In**. CodeRabbit itself stays signed in, in Chrome too. Do the same before you remove MyUsage or go back to an earlier version. If macOS does not let MyUsage delete its Keychain item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
+
+The same reset works without opening MyUsage: quit it from its **…** menu, then run:
 
 ```sh
 defaults delete io.laststance.MyUsage confirmed-chrome-personal-owner
@@ -298,6 +362,12 @@ To see the popover in every state without a sign-in, draw them to PNG files:
 
 ```sh
 MYUSAGE_SNAPSHOT_DIR=/tmp/myusage-shots swift test --filter PopoverSnapshotTests
+```
+
+The wait command's contract runs it with a fake `coderabbit`, `sleep` and `date`, so no real CLI runs and no check waits:
+
+```sh
+./.github/scripts/wait-for-review-contract.sh
 ```
 
 CI also fails when the app's first name comes back, in a tracked file, in a path or in the built app. The check reads that name from the history, so it needs a clone with all of it:

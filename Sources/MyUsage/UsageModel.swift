@@ -39,6 +39,23 @@ enum ChromeOpening: Sendable {
     case failed
 }
 
+/// The clipboard, as far as Paste CodeRabbit Session… touches it: what it holds, and emptying it.
+///
+/// `UsageModel` empties it after a paste that it still holds, so the session does not stay there. The app uses
+/// ``GeneralClipboard``; tests pass their own, so no test touches the real clipboard.
+protocol SessionClipboard {
+    /// The text the clipboard holds, or `nil`.
+    var text: String? { get }
+    /// Removes everything from the clipboard.
+    func clear()
+}
+
+/// The general pasteboard, the clipboard the owner copies to and pastes from.
+struct GeneralClipboard: SessionClipboard {
+    var text: String? { NSPasteboard.general.string(forType: .string) }
+    func clear() { NSPasteboard.general.clearContents() }
+}
+
 /// One local event per read. Its fields cannot contain response text, identities or the session.
 struct UsageReadDiagnostic {
     let trigger: ReadTrigger
@@ -77,7 +94,8 @@ struct UsageReadDiagnostic {
 ///
 /// It reaches the session through one call, ``UsageSession/read(_:)``, and never sees a cookie. Reads start when
 /// the popover opens, when the owner presses Refresh or a sign-in button, on the 30-minute schedule, after the Mac
-/// wakes, and every 3 seconds while MyUsage waits for a sign-in in Chrome. Only one read runs at a time.
+/// wakes, and every 3 seconds while MyUsage waits for a sign-in in Chrome, also the new one of Renew Sign-In…. Only
+/// one read runs at a time.
 @MainActor final class UsageModel: ObservableObject {
     /// The page CodeRabbit shows the same numbers on.
     static let dashboardURL = URL(string: "https://app.coderabbit.ai/dashboard/review-capacity?view=my")!
@@ -107,6 +125,8 @@ struct UsageReadDiagnostic {
     @Published private(set) var readingSignIn = false
     /// True while MyUsage looks into Chrome every few seconds for a new sign-in.
     @Published private(set) var waitingForSignIn = false
+    /// True while that wait is the one of Renew Sign-In…: its checks take only a session other than the stored one.
+    @Published private(set) var renewing = false
     @Published private(set) var rate: RateReading?
     /// True when the reading on screen found no review activity in the window.
     @Published private(set) var noActivity = false
@@ -138,6 +158,8 @@ struct UsageReadDiagnostic {
     private let openInChrome: (URL) async -> ChromeOpening
     /// Opens a pane of System Settings and says whether macOS took the request. Tests pass their own.
     private let openSettings: (URL) -> Bool
+    /// The clipboard a pasted session may still be on.
+    private let clipboard: SessionClipboard
     private let pause: (TimeInterval) async -> Void
     private let version: String
 
@@ -157,6 +179,9 @@ struct UsageReadDiagnostic {
     private var hiddenForOtherAccount: Bool
     /// A look into Chrome came due while another read was running; that read gets one fresh check when it ends.
     private var checkAgainAfterRead = false
+    /// A read that came for CodeRabbit's numbers while a check of Renew Sign-In… ran. That check asks nothing about
+    /// the stored sign-in, so the read follows it when it found nothing new.
+    private var readAfterRenewalCheck: ReadTrigger?
     /// End of a 429 wait. The schedule does not read before it.
     private var retryAfter: Date?
     /// Whether the last read that reached the usage history failed the rule `current_record_date`. A lone failure
@@ -164,6 +189,9 @@ struct UsageReadDiagnostic {
     private var recordDateLagged = false
     /// The read a minute after a lone `current_record_date`.
     private var lagRetry: Task<Void, Never>?
+    /// When the stored sign-in ended as Renew Sign-In… began. A reading whose sign-in ends at another time comes from
+    /// a new sign-in, which ends the renewal.
+    private var renewingFrom: Date?
     /// True only while `onShowRequested` runs: the popover it reopens shows the result just read.
     private var reopeningAfterSignIn = false
     private var lastReadEnded: Date?
@@ -173,9 +201,17 @@ struct UsageReadDiagnostic {
     /// The sentence for the current state, or the waiting line while MyUsage looks for a new sign-in.
     var message: String {
         if waitingForSignIn, state.awaitsSignIn { return UsageState.waitingText }
+        // The renewal's wait runs while the stored sign-in still reads, so it says what to do in Chrome.
+        if renewing, state == .ready { return Self.renewalText }
         return state.message(showsReading: showsReading, savedThisSession: cacheFailure != nil,
                              enrolled: sessionStatus.enrolled)
     }
+
+    /// Shown while Renew Sign-In… waits for the new sign-in and the stored one still reads.
+    static let renewalText = "Sign out of CodeRabbit in Chrome and sign in again. Waiting for the new sign-in…"
+
+    /// Whether the … menu offers Disconnect CodeRabbit…: MyUsage holds an enrollment or an owner binding to forget.
+    var offersDisconnect: Bool { sessionStatus.enrolled || sessionStatus.owner != nil }
 
     /// Whether a reading is on screen.
     var showsReading: Bool { rate != nil || noActivity || activity != nil }
@@ -262,6 +298,7 @@ struct UsageReadDiagnostic {
     ///   - legacyFiles: Files and folders the 1.1.1 sources left on disk, removed with the upgrade cleanup.
     ///   - openInChrome: Opens a URL in Google Chrome and reports how that went.
     ///   - openSettings: Opens a pane of System Settings and says whether macOS took the request.
+    ///   - clipboard: The clipboard that Paste CodeRabbit Session… empties.
     ///   - pause: Waits between two looks into Chrome, and before the read again after a lone `current_record_date`;
     ///     tests step it by hand.
     ///   - version: The app version for the log line.
@@ -272,6 +309,7 @@ struct UsageReadDiagnostic {
          legacyFiles: [URL] = [],
          openInChrome: @escaping (URL) async -> ChromeOpening = UsageModel.openInChrome,
          openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+         clipboard: SessionClipboard = GeneralClipboard(),
          pause: @escaping (TimeInterval) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
          version: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
          recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { $0.log() }) {
@@ -283,6 +321,7 @@ struct UsageReadDiagnostic {
         self.loginItem = loginItem
         self.openInChrome = openInChrome
         self.openSettings = openSettings
+        self.clipboard = clipboard
         self.pause = pause
         self.version = version
         let launch = session.launchStatus
@@ -461,6 +500,7 @@ struct UsageReadDiagnostic {
         busy = false
         readingSignIn = false
         checkAgainAfterRead = false
+        readAfterRenewalCheck = nil
     }
 
     /// Starts a read, or returns the one already running.
@@ -471,7 +511,13 @@ struct UsageReadDiagnostic {
     @discardableResult private func load(_ trigger: ReadTrigger,
                                          after predecessor: Task<Void, Never>? = nil) -> Task<Void, Never> {
         // One read at a time: opening and refreshing during a read share it.
-        if let task { return task }
+        if let task {
+            // A check of Renew Sign-In… brings no numbers, so a read that wants them is kept for after it.
+            if runningTrigger == .renew, [.refresh, .popover, .scheduled].contains(trigger) {
+                readAfterRenewalCheck = trigger
+            }
+            return task
+        }
         busy = true
         readingSignIn = trigger == .signIn
         runningTrigger = trigger
@@ -483,16 +529,19 @@ struct UsageReadDiagnostic {
             let start = DispatchTime.now().uptimeNanoseconds
             var code = ReadLogCode.cancelled
             var detail: String?
+            var writesLine = true
             // A cancelled read still performed a read. Coalesced callers never create another event.
             defer {
                 let elapsed = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-                self.recordDiagnostic(UsageReadDiagnostic(trigger: trigger, outcome: code, detail: detail,
-                                                          durationMilliseconds: elapsed, requestID: requestID,
-                                                          version: self.version))
+                if writesLine {
+                    self.recordDiagnostic(UsageReadDiagnostic(trigger: trigger, outcome: code, detail: detail,
+                                                              durationMilliseconds: elapsed, requestID: requestID,
+                                                              version: self.version))
+                }
             }
             let result = await session.read(trigger)
             guard owner == self.generation else { return }
-            (code, detail) = self.receive(result)
+            if let fields = self.receive(result) { (code, detail) = fields } else { writesLine = false }
             self.lastReadEnded = self.now()
             self.busy = false
             self.readingSignIn = false
@@ -508,23 +557,36 @@ struct UsageReadDiagnostic {
             // matter: it found the session, or it ended in a state that waits for the owner.
             let again = self.checkAgainAfterRead && self.mayLookAgain
             self.checkAgainAfterRead = false
-            if again { self.load(.waiting) }
+            // A read that came during a check of Renew Sign-In… that found nothing new still brings the numbers.
+            let following = self.readAfterRenewalCheck
+            self.readAfterRenewalCheck = nil
+            if let following, case .noNewSession = result.outcome {
+                self.load(following)
+            } else if again {
+                self.load(self.renewing ? .renew : .waiting)
+            }
         }
         task = started
         return started
     }
 
-    /// Applies one read's outcome and returns what the log line says about it.
-    private func receive(_ result: SessionRead) -> (ReadLogCode, String?) {
-        // A read that ended makes the read again after a lone `current_record_date` moot.
-        lagRetry?.cancel()
-        lagRetry = nil
+    /// Applies one read's outcome and returns what the log line says about it, or `nil` for a read that writes none.
+    private func receive(_ result: SessionRead) -> (ReadLogCode, String?)? {
+        // A read that ended makes the read again after a lone `current_record_date` moot. A check of Renew
+        // Sign-In… that found nothing new asked CodeRabbit nothing, so that read stays planned.
+        if case .noNewSession = result.outcome {} else {
+            lagRetry?.cancel()
+            lagRetry = nil
+        }
         sessionStatus = result.status
         signedInUntil = result.status.signedInUntil
         switch result.outcome {
         case .superseded:
             // The session changed under this read, so it wrote nothing and what is on screen stays.
             return (.superseded, nil)
+        case .noNewSession:
+            // A check of Renew Sign-In… found nothing new: it changed nothing and writes no line.
+            return nil
         case .ready(let reading, let account, let organization):
             recordDateLagged = false
             return (accept(reading, account: account, organization: organization), nil)
@@ -612,7 +674,8 @@ struct UsageReadDiagnostic {
         retryAfter = nil
         canRecordVisibleRate = rate != nil
         state = .ready
-        endWait()
+        // A renewal waits on while the reading comes from the sign-in it set out to replace.
+        if !renewing || signedInUntil != renewingFrom { endWait() }
         // A failed commit clears the old comparison before the new reading becomes visible.
         persist()
         show(snapshot)
@@ -646,6 +709,210 @@ struct UsageReadDiagnostic {
             guard self.readsWithoutThePress else { return }
             self.beginWait()
         }
+    }
+
+    /// Renew Sign-In…, after the owner confirmed it: opens CodeRabbit in Google Chrome, where the owner signs out and
+    /// signs in again, and checks every 3 seconds for two minutes for the new sign-in. Called by the … menu.
+    ///
+    /// It is the manual form of issue #5: MyUsage sends no sign-out of its own, because the round trip after one was
+    /// never tested by hand. Each check takes only a session whose value differs from the stored one, so the stored
+    /// sign-in, which keeps reading meanwhile, does not end the wait. The wait ends at its deadline as after Sign In to
+    /// CodeRabbit.
+    ///
+    /// - Returns: The task that opens Chrome. The wait runs on after it.
+    @discardableResult func renewSignIn() -> Task<Void, Never> {
+        Task { [weak self] in
+            guard let self, await self.open(Self.dashboardURL) else { return }
+            // As after Sign In to CodeRabbit: a state that only Use Chrome Sign-In may read in gets no checks.
+            guard self.readsWithoutThePress else { return }
+            self.beginWait(.renew)
+        }
+    }
+
+    /// Disconnect CodeRabbit…, after the owner confirmed it: forgets MyUsage's stored sign-in, the owner binding and
+    /// the saved reading, and shows the first launch again. CodeRabbit stays signed in, in Chrome too.
+    ///
+    /// It does what the README's reset command does, without a relaunch (issue #5). The running read is dropped
+    /// first, and reads asked for meanwhile join the disconnect. When the Keychain keeps the sign-in nothing is
+    /// forgotten, the notice says so and one log line names the Keychain's status. The popover is asked back on
+    /// screen afterwards, because the alert that asked may have closed it.
+    ///
+    /// - Returns: The disconnect. Await it to observe when its result was applied.
+    @discardableResult func disconnect() -> Task<Void, Never> {
+        let running = task
+        cancelRead()
+        endWait()
+        busy = true
+        runningTrigger = .remove
+        let owner = generation
+        let started = Task { [weak self, session] in
+            await running?.value
+            guard let self else { return }
+            let begun = DispatchTime.now().uptimeNanoseconds
+            var kept: String?
+            do { try await session.disconnect() } catch { kept = CodeRabbitSession.code(of: error) }
+            // What the session forgot is forgotten here too, even if a press took the read's place meanwhile.
+            if let kept {
+                let elapsed = (DispatchTime.now().uptimeNanoseconds - begun) / 1_000_000
+                self.recordDiagnostic(UsageReadDiagnostic(trigger: .remove, outcome: .unexpected,
+                                                          detail: "error=\(kept)", durationMilliseconds: elapsed,
+                                                          requestID: UUID(), version: self.version))
+            } else {
+                self.forgetSignIn()
+            }
+            guard owner == self.generation else { return }
+            self.busy = false
+            self.task = nil
+            self.runningTrigger = nil
+            self.reopeningAfterSignIn = true
+            self.onShowRequested?()
+            self.reopeningAfterSignIn = false
+            // Set after the popover came back, whose new visit would clear it.
+            self.notice = kept == nil ? "" : Self.disconnectKeptText
+        }
+        task = started
+        return started
+    }
+
+    /// The notice after a Disconnect CodeRabbit… whose sign-in the Keychain kept.
+    static let disconnectKeptText = "The Keychain kept the CodeRabbit sign-in, so nothing was disconnected. Choose Disconnect CodeRabbit… again, and allow the change if macOS asks."
+
+    /// Paste CodeRabbit Session…: hands a `cr-session` value the owner pasted to the session, which checks it and,
+    /// when it passes, stores it and reads with it (issue #4).
+    ///
+    /// It is the way in for a day MyUsage cannot read Chrome's cookie store. The running read is dropped, as Use
+    /// Chrome Sign-In drops it, and reads asked for meanwhile join the paste. The value is not kept here. Afterwards
+    /// the clipboard is emptied if it still holds that value. A paste that stored nothing leaves the state as it was,
+    /// says why in the notice and logs one line, unless nothing was sent; one that stored the session is shown and
+    /// logged as any read. The popover is asked back on screen at the end, because the alert that took the value
+    /// may have closed it.
+    ///
+    /// - Parameter text: What the owner pasted.
+    /// - Returns: The paste. Await it to observe when its result was applied.
+    @discardableResult func pasteSession(_ text: String) -> Task<Void, Never> {
+        let running = task
+        if running != nil { cancelRead() }
+        busy = true
+        runningTrigger = .paste
+        let owner = generation
+        let started = Task { [weak self, session] in
+            await running?.value
+            guard let self else { return }
+            let requestID = UUID()
+            let start = DispatchTime.now().uptimeNanoseconds
+            var code: ReadLogCode? = .cancelled
+            var detail: String?
+            defer {
+                let elapsed = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                if let code {
+                    self.recordDiagnostic(UsageReadDiagnostic(trigger: .paste, outcome: code, detail: detail,
+                                                              durationMilliseconds: elapsed, requestID: requestID,
+                                                              version: self.version))
+                }
+            }
+            let pasted = await session.paste(text)
+            // The secret leaves the clipboard whatever the check came to.
+            self.emptyClipboard(ifItHolds: text)
+            // A press of Use Chrome Sign-In took this paste's place; what is on screen is that press's.
+            guard owner == self.generation else { return }
+            var notice = ""
+            switch pasted {
+            case .malformed:
+                code = nil
+                notice = Self.pasteMalformedText
+            case .stored(let result):
+                let fields = self.receive(result)
+                (code, detail) = (fields?.0, fields?.1)
+            case .refused(let outcome):
+                let fields = Self.logFields(of: outcome)
+                (code, detail) = (fields?.0, fields?.1)
+                notice = Self.pasteRefusedText(for: outcome)
+            }
+            self.lastReadEnded = self.now()
+            self.busy = false
+            self.task = nil
+            self.runningTrigger = nil
+            self.reopeningAfterSignIn = true
+            self.onShowRequested?()
+            self.reopeningAfterSignIn = false
+            // Set after the popover came back, whose new visit would clear it.
+            self.notice = notice
+        }
+        task = started
+        return started
+    }
+
+    /// The notice after a paste that held no session value.
+    static let pasteMalformedText = "That isn’t a session. Copy the value of cr-session from the browser’s developer tools, then paste it."
+
+    /// The notice after a paste that stored nothing: why, and what to do.
+    ///
+    /// - Parameter outcome: What the session's check ended in.
+    static func pasteRefusedText(for outcome: UsageOutcome) -> String {
+        switch outcome {
+        case .noSignIn, .signInExpired:
+            return "CodeRabbit didn’t accept this session. Copy the value of cr-session again, then paste it."
+        case .differentAccount:
+            return "This session belongs to another CodeRabbit account, or has another organization than laststance selected."
+        case .offline:
+            return "Couldn’t reach CodeRabbit to check this session. Check your connection, then paste it again."
+        case .unavailable(let status, _):
+            return "CodeRabbit didn’t answer the check (\(status)). Paste the session again later."
+        case .formatChanged(let rule):
+            return "CodeRabbit changed its data. MyUsage needs an update before it can check a session. Rule: \(rule)"
+        default:
+            return "MyUsage couldn’t store this session. The log has the details."
+        }
+    }
+
+    /// The log code and field of a check that ended in `outcome` and changed nothing, or `nil` when it sent nothing.
+    private static func logFields(of outcome: UsageOutcome) -> (ReadLogCode, String?)? {
+        let state: UsageState
+        switch outcome {
+        case .ready, .noNewSession: return nil
+        case .superseded: return (.superseded, nil)
+        case .noSignIn: state = .noSignIn
+        case .signInExpired: state = .signInExpired
+        case .permissionNeeded: state = .permissionNeeded
+        case .chromeDataBlocked: state = .chromeDataBlocked
+        case .differentAccount(let mismatch, let blocked):
+            state = .differentAccount(mismatch, chromeDataBlocked: blocked)
+        case .formatChanged(let rule): state = .formatChanged(rule: rule)
+        case .unavailable(let status, _): state = .unavailable(status: status)
+        case .offline: state = .offline
+        case .unexpected(let code): state = .unexpected(code: code)
+        }
+        return (state.logCode ?? .unexpected, state.logDetail)
+    }
+
+    /// Empties the clipboard if it still holds the pasted session: the same text, or the same value with or without
+    /// its cookie name. Called by ``pasteSession(_:)``.
+    private func emptyClipboard(ifItHolds text: String) {
+        let pasted = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pasted.isEmpty, let held = clipboard.text?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        let value = CodeRabbitSession.sessionValue(pasted:)
+        if held == pasted || (value(held) != nil && value(held) == value(pasted)) { clipboard.clear() }
+    }
+
+    /// Returns to the first launch after the session forgot its sign-in: the saved reading, the memory of another
+    /// account and every comparison go, as at a launch without a bound owner. Called by ``disconnect()``.
+    private func forgetSignIn() {
+        cache.discard()
+        defaults.removeObject(forKey: Self.otherAccountKey)
+        record = nil
+        visitAnchor = nil
+        displayedRate = nil
+        verifiedThisRun = false
+        hiddenForOtherAccount = false
+        cacheFailure = nil
+        retryAfter = nil
+        checkAgainAfterRead = false
+        readAfterRenewalCheck = nil
+        sessionStatus = SessionStatus(enrolled: false, owner: nil, signedInUntil: nil)
+        signedInUntil = nil
+        state = .firstLaunch
+        endWait()
+        present()
     }
 
     /// Opens the official Personal Usage page in Google Chrome. Called by Open Personal Usage and Open CodeRabbit.
@@ -695,9 +962,13 @@ struct UsageReadDiagnostic {
 
     /// Looks into Chrome every 3 seconds for two minutes, until a session is found or the state stops waiting for
     /// one. After that, opening the popover and the schedule keep looking.
-    private func beginWait() {
+    ///
+    /// - Parameter look: The trigger of each check: `waiting`, or `renew` for the wait of Renew Sign-In….
+    private func beginWait(_ look: ReadTrigger = .waiting) {
         waitTask?.cancel()
         waitingForSignIn = true
+        renewing = look == .renew
+        renewingFrom = signedInUntil
         // Each look takes as long as its read, so the looks are counted and the time is measured as well.
         let deadline = now().addingTimeInterval(Self.waitStep * Double(Self.waitChecks))
         waitTask = Task { [weak self] in
@@ -711,11 +982,12 @@ struct UsageReadDiagnostic {
                     self.checkAgainAfterRead = true
                     continue
                 }
-                await self.load(.waiting).value
+                await self.load(look).value
                 guard !Task.isCancelled else { return }
             }
             guard let self, !Task.isCancelled else { return }
             self.waitingForSignIn = false
+            self.renewing = false
             self.waitTask = nil
         }
     }
@@ -724,6 +996,7 @@ struct UsageReadDiagnostic {
         waitTask?.cancel()
         waitTask = nil
         waitingForSignIn = false
+        renewing = false
     }
 
     // MARK: Settings

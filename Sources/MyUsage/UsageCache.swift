@@ -221,7 +221,8 @@ struct UsageCache {
     /// The preference keys a saved reading occupies.
     static var recordKeys: [String] { [Names.current.cacheKey, Names.current.grantKey, Names.current.bootKey] }
 
-    /// Removes the saved reading. `UsageModel` calls it only when no owner is bound, at launch.
+    /// Removes the saved reading. `UsageModel` calls it only when no owner is bound: at launch, and after Disconnect
+    /// CodeRabbit….
     func discard() { discard(.current) }
 
     /// Removes what 1.1.1's App Window source saved: its record, grant and boot keys, receipt, markers and

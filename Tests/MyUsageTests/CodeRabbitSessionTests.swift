@@ -2136,4 +2136,164 @@ final class CodeRabbitSessionTests: XCTestCase {
             "cr-session=sess_fake_first_profile", "cr-session=sess_fake_renewed"
         ])
     }
+
+    // MARK: Renew Sign-In… and Paste meet the wait (review of #38)
+
+    // Value: protects=a paste ends a 429 wait together with the account its first read saw, so a later wait reports
+    //   its own 429; fails_when=a held-back read in the later wait repeats "another account", hides the owner's
+    //   reading and keeps it hidden across a relaunch; why_new=found by the review of #38 (Paste meets the wait of
+    //   #8); seam=none; no_claim=the live server's behaviour (scripted replies)
+    func testAPasteEndsTheWaitSoALaterWaitDoesNotRepeatTheAccountTheFirstOneSaw() async throws {
+        // Arrange: a read sees another account and then a 429, the owner pastes their own session, and a later read
+        // with it meets a 429 of its own.
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock = TestClock(start)
+        let expiry = instant("2026-11-30T10:00:00Z")
+        let anotherAccount = HTTPReply(status: 200, body: userBody(
+            providerUserID: "2000002", userName: "other-user", organizationID: "org_test_1",
+            organizationName: "laststance"))
+        let slowDown = HTTPReply(status: 429, headers: ["Retry-After": "600"])
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session")), .reply(slowDown),
+                         .reply(try fixtureReply("session")), .reply(slowDown)],
+            getUser: [.reply(anotherAccount), .reply(try fixtureReply("user"))],
+            getHistory: [.reply(try fixtureReply("history_bounded"))]
+        ])
+        let chrome = ScriptedChromeStore([SessionCredential(value: "sess_fake_other_account", expires: expiry),
+                                          SessionCredential(value: "sess_fake_slowed_down", expires: expiry)])
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: chrome,
+                                  transport: transport, clock: clock)
+        let sawAnotherAccount = await session.read(.scheduled)
+        let pasted = await session.paste("sess_fake_pasted")
+        clock.advance(by: 60)
+        let slowedDown = await session.read(.scheduled)
+
+        // Act
+        clock.advance(by: 60)
+        let duringTheLaterWait = await session.read(.popover)
+
+        // Assert
+        XCTAssertEqual(sawAnotherAccount.outcome, .differentAccount(.anotherAccount))
+        guard case .stored(let read) = pasted, case .ready = read.outcome else {
+            return XCTFail("Expected the pasted session to be stored and read, got \(pasted)")
+        }
+        XCTAssertEqual(slowedDown.outcome, .unavailable(status: "429", retryAfter: start.addingTimeInterval(660)))
+        XCTAssertEqual(duringTheLaterWait.outcome,
+                       .unavailable(status: "429", retryAfter: start.addingTimeInterval(660)))
+    }
+
+    // Value: protects=Renew Sign-In… takes only a session that ends later than the stored one, so an older session
+    //   of the owner in another Chrome profile does not end the renewal with an earlier end; fails_when="Signed in
+    //   until" moves earlier and the owner's real new sign-in is not waited for; why_new=found by the review of #38
+    //   (#5); seam=none; no_claim=how CodeRabbit dates its sessions (scripted)
+    func testARenewalCheckPassesOverAnOlderSessionOfTheOwnerInAnotherProfile() async throws {
+        // Arrange: the stored session ends Dec 1, and another profile holds an older session of the owner.
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock = TestClock(start)
+        let stored = SessionCredential(value: "sess_fake_stored", expires: instant("2026-12-01T10:00:00Z"))
+        let older = SessionCredential(value: "sess_fake_older_profile", expires: instant("2026-11-29T10:00:00Z"))
+        let vault = MemorySessionVault(stored)
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(try fixtureReply("user"))],
+            getHistory: [.reply(try fixtureReply("history_bounded"))]
+        ])
+        let session = makeSession(defaults: defaults, vault: vault, chrome: ScriptedChromeStore([stored, older]),
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.renew)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .noNewSession)
+        XCTAssertEqual(result.status.signedInUntil, instant("2026-12-01T10:00:00Z"))
+        XCTAssertEqual(try vault.load(), stored)
+        XCTAssertEqual(transport.requests.count, 0)
+    }
+
+    // Value: protects=a renewal's checks look in Chrome again when the last one found a session the server
+    //   rejected, as the wait after Sign In does, so a profile that could not be read then is read at a later check;
+    //   fails_when=every later check skips Chrome until Chrome writes its files, and the renewal runs out;
+    //   why_new=found by the review of #38 (#5, with the rule of #8); seam=ScriptedChromeStore(reads:stamp:);
+    //   no_claim=the real store's unreadable profile
+    func testARenewalLooksInChromeAgainWhenItsLastCheckFoundOnlyARejectedSession() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock = TestClock(start)
+        let stored = SessionCredential(value: "sess_fake_stored", expires: instant("2026-11-30T10:00:00Z"))
+        let rejected = SessionCredential(value: "sess_fake_rejected", expires: instant("2026-11-30T12:00:00Z"))
+        let renewed = SessionCredential(value: "sess_fake_renewed", expires: instant("2026-12-01T10:00:00Z"))
+        let chrome = ScriptedChromeStore(reads: [[rejected, stored], [renewed, rejected, stored]], stamp: "stamp-1")
+        let vault = MemorySessionVault(stored)
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("error_unauthorized", status: 401)),
+                         .reply(try fixtureReply("session"))],
+            getUser: [.reply(try fixtureReply("user"))],
+            getHistory: [.reply(try fixtureReply("history_bounded"))]
+        ])
+        let session = makeSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport, clock: clock)
+        let first = await session.read(.renew)
+
+        // Act
+        let second = await session.read(.renew)
+
+        // Assert
+        XCTAssertEqual(first.outcome, .noNewSession)
+        guard case .ready = second.outcome else { return XCTFail("Expected a reading, got \(second.outcome)") }
+        XCTAssertEqual(try vault.load(), renewed)
+    }
+
+    // Value: protects=a renewal's check that cannot read Chrome changes nothing, so the stored sign-in keeps reading
+    //   and the next check looks again; fails_when=the section shows an unexpected error and the renewal ends while
+    //   the owner signs out and in in Chrome; why_new=found by the review of #38 (#5); seam=none; no_claim=when the
+    //   real store fails
+    func testARenewalCheckThatCannotReadChromeKeepsTheStoredSignIn() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock = TestClock(start)
+        let stored = SessionCredential(value: "sess_fake_stored", expires: instant("2026-11-30T10:00:00Z"))
+        let vault = MemorySessionVault(stored)
+        let transport = ScriptedTransport(clock: clock)
+        let session = makeSession(defaults: defaults, vault: vault,
+                                  chrome: ScriptedChromeStore(failing: .unreadable(code: "chrome:load_failed")),
+                                  transport: transport, clock: clock)
+
+        // Act
+        let result = await session.read(.renew)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .noNewSession)
+        XCTAssertEqual(try vault.load(), stored)
+        XCTAssertEqual(transport.requests.count, 0)
+    }
+
+    // Value: protects=a renewal's check that macOS would have to ask about still says permission is needed, so the
+    //   owner learns why no new sign-in can be found; fails_when=the renewal waits two minutes in silence and ends
+    //   with nothing changed; why_new=the boundary of the fix above (review of #38); seam=none; no_claim=the real
+    //   Keychain
+    func testARenewalCheckThatMacOSHasToAskAboutSaysPermissionIsNeeded() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let clock = TestClock(start)
+        let stored = SessionCredential(value: "sess_fake_stored", expires: instant("2026-11-30T10:00:00Z"))
+        let session = makeSession(defaults: defaults, vault: MemorySessionVault(stored),
+                                  chrome: ScriptedChromeStore(failing: .permissionNeeded),
+                                  transport: ScriptedTransport(clock: clock), clock: clock)
+
+        // Act
+        let result = await session.read(.renew)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .permissionNeeded)
+    }
 }

@@ -262,6 +262,8 @@ CHECKS=(
   "07_T3|7|T15: a week without reviews returns eight zero days"
   "07_c4|7|Does the API send a day with no reviews as a zero or leave it out?"
   "05_01|5|Renew Sign-In… opened CodeRabbit in Chrome and picked up the new sign-in"
+  "03_01|3|The menu bar icon dims while a sign-in has ended, and its tooltip names which"
+  "04_01|4|Paste CodeRabbit Session… takes Command-V in its field"
   "30_01|30|The popover closes on a click into another app"
   "33_01|33|The new look (Theme, Appearance, Frosted Background, Background Opacity) works as chosen"
 )
@@ -575,12 +577,13 @@ step "Switch back to laststance in CodeRabbit and press Refresh again."
 pause "Press Enter when the numbers are back (or note it in the next question if they are not)."
 
 # ── 12 ───────────────────────────────────────────────────────────────────
-stage "Renew the sign-in (#5, #7 checks 5 and 7)"
+stage "Renew the sign-in (#5, #3, #7 checks 5 and 7)"
 step "In MyUsage's … menu choose Renew Sign-In… and confirm."
 step "Chrome opens CodeRabbit: sign out there."
 pause "Press Enter once you have signed out in Chrome."
 step "Press Refresh in MyUsage."
 ask_check 07_05 "Does the popover show the sign-in expired panel with the dated last reading?"
+ask_check 03_01 "Is the menu bar icon dimmed now, and does pointing at it show 'Sign-in ended: CodeRabbit'?"
 if [[ "$(verdict_of 07_05)" == pass ]]; then
   step "Now sign in to CodeRabbit in Chrome again (one GitHub click). Press nothing in MyUsage."
   t="$(now_epoch)"
@@ -735,13 +738,15 @@ step "Press Connect Muse again to bring Muse back."
 pause
 
 # ── 25 ───────────────────────────────────────────────────────────────────
-stage "The popover (#14 checks 16 and 17, #30, #33)"
+stage "The popover (#14 checks 16 and 17, #30, #33, #4)"
 ask_check 14_16 "With all three sections filled, does the popover fit on the screen, or scroll with Refresh staying in place?"
 ask_check 14_17 "Since you chose Always Allow, has no press of Add Account or Connect Muse shown a second password prompt?"
 step "With the popover open, click into another app's window, for example Codex."
 ask_check 30_01 "Did the popover close?"
 step "In the … menu try Theme, Appearance, Frosted Background and Background Opacity."
 ask_check 33_01 "Does the new look work as you chose it?"
+step "In the … menu choose Paste CodeRabbit Session…, press Command-V in its field (any copied text), then Cancel."
+ask_check 04_01 "Did Command-V paste into the field?"
 first="$(_existing FIRST_SECTION_READY 2>/dev/null || true)"
 if [[ -n "$first" && -z "$(verdict_of 14_06)" ]]; then
   minutes=$(( (first - START) / 60 ))
@@ -757,7 +762,7 @@ fi
 stage "Report"
 version="$(installed_version)"
 header="Manual checks run with \`Scripts/manual-checks.sh\` on $(date '+%Y-%m-%d %H:%M'), MyUsage $version. ✅ pass · ❌ fail · 📝 noted · ⏳ later · ⏭ skipped · ⬜ not run"
-part14="$(printf '%s\n\n%s\n\nAlso checked:\n%s\n%s\n%s\n' "$header" "$(report_for 14)" "$(report_for 30)" "$(report_for 33)" "$(report_for 5)")"
+part14="$(printf '%s\n\n%s\n\nAlso checked:\n%s\n%s\n%s\n%s\n%s\n' "$header" "$(report_for 14)" "$(report_for 30)" "$(report_for 33)" "$(report_for 5)" "$(report_for 3)" "$(report_for 4)")"
 part7="$(printf '%s\n\n%s\n' "$header" "$(report_for 7)")"
 printf '%s\n\n%s\n' "$part14" "$(report_for 7)"
 printf '\n'

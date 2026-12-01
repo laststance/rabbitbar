@@ -61,7 +61,9 @@ import SwiftUI
         static let scheme = "popover-scheme-v1"
         static let frosted = "popover-frosted-v1"
         static let opacity = "popover-opacity-v1"
+        static let dimsIcon = "popover-dims-icon-v1"
         static let showsLinks = "popover-shows-links-v1"
+        static let activityFolded = "popover-activity-folded-v1"
     }
 
     @Published var theme: Theme { didSet { defaults?.set(theme.rawValue, forKey: Key.theme) } }
@@ -71,8 +73,14 @@ import SwiftUI
     @Published var frosted: Bool { didSet { defaults?.set(frosted, forKey: Key.frosted) } }
     /// How strongly the Liquid Glass background's tint covers what lies behind it: 1 is solid, 0.4 lets most through.
     @Published var opacity: Double { didSet { defaults?.set(opacity, forKey: Key.opacity) } }
+    /// Whether the gauge in the menu bar is drawn dimmed while a sign-in has ended, the … menu's Dim Icon When a
+    /// Sign-In Ends (issue #3). On until the owner turns it off. ``MenuBarIcon`` reads it.
+    @Published var dimsIcon: Bool { didSet { defaults?.set(dimsIcon, forKey: Key.dimsIcon) } }
     /// Whether each section shows its link to the service's own page, as CodeRabbit's Open Personal Usage.
     @Published var showsLinks: Bool { didSet { defaults?.set(showsLinks, forKey: Key.showsLinks) } }
+    /// Whether the CodeRabbit section's Daily activity chart is folded away to its title, so that all three sections
+    /// fit on a smaller screen. Unfolded by default.
+    @Published var activityFolded: Bool { didSet { defaults?.set(activityFolded, forKey: Key.activityFolded) } }
 
     private let defaults: UserDefaults?
 
@@ -87,7 +95,9 @@ import SwiftUI
         // An opacity the menu does not offer, written by hand or by a later version, falls back to the default.
         let saved = defaults?.object(forKey: Key.opacity) as? Double
         opacity = saved.flatMap { Self.opacities.contains($0) ? $0 : nil } ?? 0.7
+        dimsIcon = defaults?.object(forKey: Key.dimsIcon) as? Bool ?? true
         showsLinks = defaults?.object(forKey: Key.showsLinks) as? Bool ?? true
+        activityFolded = defaults?.object(forKey: Key.activityFolded) as? Bool ?? false
     }
 }
 

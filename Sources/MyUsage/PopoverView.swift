@@ -40,6 +40,8 @@ struct PopoverView: View {
     @ObservedObject var hub: ProviderHub
     /// The look the owner chose in the … menu.
     @ObservedObject var appearance: PopoverAppearance
+    /// The CodeRabbit CLI's reviews for the repository the owner chose, a row of the CodeRabbit section.
+    @ObservedObject var cliReviews: CLIReviews
     @State private var detail: UsageDetail?
     /// The height the sections need, measured where they are drawn, so the scroll area can hug them.
     @State private var sectionsHeight: CGFloat = 0
@@ -50,10 +52,13 @@ struct PopoverView: View {
     ///   - model: The CodeRabbit model.
     ///   - hub: The further providers.
     ///   - appearance: The owner's look; `nil` draws the default look without saving a choice, as tests do.
-    @MainActor init(model: UsageModel, hub: ProviderHub, appearance: PopoverAppearance? = nil) {
+    ///   - cliReviews: The CLI reviews row; `nil` leaves the row out and saves no choice, as tests do.
+    @MainActor init(model: UsageModel, hub: ProviderHub, appearance: PopoverAppearance? = nil,
+                    cliReviews: CLIReviews? = nil) {
         self.model = model
         self.hub = hub
         self.appearance = appearance ?? PopoverAppearance(defaults: nil)
+        self.cliReviews = cliReviews ?? CLIReviews(defaults: nil, statusFile: nil)
     }
 
     var body: some View {
@@ -85,8 +90,21 @@ struct PopoverView: View {
                     // Information only: the sign-in ends at the cookie's expiry. A time already past would
                     // read as the same weekday next week, so it is not shown.
                     Text("CodeRabbit: signed in until \(Self.signedInUntilText(until))")
-                    Divider()
+                    // Restarts the 72 hours when the owner chooses: they sign out and in again in Chrome (issue #5).
+                    Button("Renew Sign-In…") {
+                        Task { if CodeRabbitQuestions.confirmsRenewal() { model.renewSignIn() } }
+                    }
                 }
+                // The way in for a day MyUsage cannot read Chrome's cookie store (issue #4).
+                Button("Paste CodeRabbit Session…") {
+                    Task { if let text = CodeRabbitQuestions.pastedSession() { model.pasteSession(text) } }
+                }
+                if model.offersDisconnect {
+                    Button("Disconnect CodeRabbit…") {
+                        Task { if CodeRabbitQuestions.confirmsDisconnect() { model.disconnect() } }
+                    }
+                }
+                Divider()
                 Picker("Theme", selection: $appearance.theme) {
                     ForEach(PopoverAppearance.Theme.allCases) { Text($0.title).tag($0) }
                 }
@@ -104,10 +122,18 @@ struct PopoverView: View {
                 .disabled(appearance.theme == .classic)
                 Toggle("Show Links to Each Service", isOn: $appearance.showsLinks)
                 Divider()
+                // The CLI's reviews are shown for one repository the owner chooses; the default popover leaves them out.
+                Button("Choose Repository for CLI Reviews…") { cliReviews.chooseRepository() }
+                if cliReviews.folder != nil {
+                    Button("Stop Showing CLI Reviews") { cliReviews.stopShowing() }
+                }
+                Divider()
                 Toggle("Launch at Login", isOn: Binding(
                     get: { model.loginEnabled },
                     set: { model.toggleLogin($0) }
                 ))
+                // The gauge in the menu bar dims while a sign-in has ended (issue #3).
+                Toggle("Dim Icon When a Sign-In Ends", isOn: $appearance.dimsIcon)
                 // One item per stored account of the further providers, to forget it.
                 let removable = hub.models.flatMap { provider in provider.removals.map { (provider, $0) } }
                 if !removable.isEmpty {
@@ -179,8 +205,8 @@ struct PopoverView: View {
             statePanel
 
             if model.state == .firstLaunch {
-                // First launch offers its one button and nothing else.
-                EmptyView()
+                // First launch offers its one button, and the CLI's reviews once the owner chose a repository.
+                cliReviewsRow
             } else {
                 // A sentence or button above the panels is set apart from them.
                 if hasStatePanel, model.showsReading || (model.busy && !model.readingSignIn) { Divider() }
@@ -197,7 +223,7 @@ struct PopoverView: View {
                         ratePanel.opacity(model.dimsReading ? 0.6 : 1)
                         Divider()
                         if let activity = model.activity, !activity.days.isEmpty {
-                            DailyActivityView(activity: activity, showsPeriod: Binding(
+                            DailyActivityView(activity: activity, folded: $appearance.activityFolded, showsPeriod: Binding(
                                 get: { detail == .period }, set: { detail = $0 ? .period : nil }
                             ), dimmed: model.dimsReading)
                                 .id(model.visitID)
@@ -214,9 +240,19 @@ struct PopoverView: View {
                     }
                     .font(.callout).padding(.horizontal, 17).padding(.vertical, 12)
                 }
+                cliReviewsRow
                 Divider()
                 codeRabbitLinks
             }
+        }
+    }
+
+    /// The CLI reviews row under a divider, once the owner chose a repository in the … menu. The CLI needs no web
+    /// sign-in, so every state shows the row, and it is never dimmed.
+    @ViewBuilder private var cliReviewsRow: some View {
+        if cliReviews.folder != nil {
+            Divider()
+            CLIReviewsRow(model: cliReviews, theme: appearance.theme)
         }
     }
 
@@ -444,17 +480,19 @@ struct PopoverView: View {
         HStack {
             Spacer()
             // One indicator per read: the footer's only when no progress line is on screen above.
-            if model.showsFooterProgress || hub.busy {
+            if model.showsFooterProgress || hub.busy || cliReviews.busy {
                 ProgressView().controlSize(.mini).accessibilityLabel("Refreshing")
             }
             Button {
                 model.refresh()
                 hub.refresh()
+                cliReviews.refresh()
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
             .disabled(!Self.refreshEnabled(codeRabbit: (model.enrolled, model.busy),
-                                           providers: hub.models.map { ($0.connected, $0.busy) }))
+                                           providers: hub.models.map { ($0.connected, $0.busy) },
+                                           cliReviews: (cliReviews.folder != nil, cliReviews.busy)))
         }
         .buttonStyle(.link).font(.system(size: 12))
         .padding(.horizontal, 17).padding(.vertical, 9)
@@ -469,9 +507,12 @@ struct PopoverView: View {
     /// - Parameters:
     ///   - codeRabbit: Whether the owner completed Use Chrome Sign-In for CodeRabbit, and whether it is reading.
     ///   - providers: For each further provider, whether it holds a stored sign-in and whether it is reading.
+    ///   - cliReviews: Whether the owner chose a repository for the CLI reviews row, and whether the CLI runs.
     static func refreshEnabled(codeRabbit: (enrolled: Bool, busy: Bool),
-                               providers: [(connected: Bool, busy: Bool)]) -> Bool {
+                               providers: [(connected: Bool, busy: Bool)],
+                               cliReviews: (chosen: Bool, busy: Bool) = (false, false)) -> Bool {
         (codeRabbit.enrolled && !codeRabbit.busy) || providers.contains { $0.connected && !$0.busy }
+            || (cliReviews.chosen && !cliReviews.busy)
     }
 
     private func number(_ value: Double) -> String {
@@ -495,6 +536,9 @@ struct PopoverView: View {
 /// Renders the verified daily buckets and shares one selection across the plot and its text readout.
 struct DailyActivityView: View {
     let activity: ActivityReading
+    /// Whether the chart is folded away to its title: the owner's choice, saved with the popover's look. A plain
+    /// binding with a default, so that a view built without it, as in the tests, is unfolded.
+    var folded: Binding<Bool> = .constant(false)
     @State private var selectedDate: String?
     @State private var lastHoverLocation = NSEvent.mouseLocation
     @Binding var showsPeriod: Bool
@@ -530,10 +574,37 @@ struct DailyActivityView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Daily activity").font(.headline)
+                foldButton
                 Spacer()
-                Text("Events").font(.caption).foregroundStyle(.secondary)
+                if !folded.wrappedValue { Text("Events").font(.caption).foregroundStyle(.secondary) }
             }
+            // Folded, the chart keeps only its title, which brings the sections below it into view.
+            if !folded.wrappedValue { details }
+        }
+    }
+
+    /// The title, which folds the chart away or unfolds it, with a chevron that shows which.
+    private var foldButton: some View {
+        Button {
+            folded.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Text("Daily activity").font(.headline)
+                Image(systemName: folded.wrappedValue ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(folded.wrappedValue ? "Show the chart" : "Fold the chart away")
+        .accessibilityLabel("Daily activity")
+        .accessibilityValue(folded.wrappedValue ? "Collapsed" : "Expanded")
+        .accessibilityIdentifier("MyUsage.activityFold")
+    }
+
+    /// The period, the chart, its legend and the selected day: what folding the chart hides.
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 6) {
             Button {
                 showsPeriod.toggle()
                 periodFocused = true
