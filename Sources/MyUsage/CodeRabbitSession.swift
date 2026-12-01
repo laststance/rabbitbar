@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Security
 
 // MARK: - What the model sees
@@ -235,6 +236,59 @@ enum TransportError: Error, Equatable {
     case tooLarge
 }
 
+/// What one reply of CodeRabbit carried beyond a plain answer, as codes and numbers only.
+///
+/// It exists because a read's outcome does not tell which of its three requests ended a sign-in, nor whether
+/// CodeRabbit had just sent a new cookie: on 2026-12-01 sign-ins ended about half an hour after they began, with a
+/// 200 for `session.getSession` and a 401 for `session.getUser`. `CodeRabbitSession` makes one for every reply and
+/// logs those that are not plain. No field can hold a cookie's value, a token or text of the body.
+struct CodeRabbitReplyDiagnostic: Equatable, Sendable {
+    /// What a reply did to the session cookie.
+    enum Cookie: String, Sendable {
+        /// The reply sets no session cookie.
+        case kept
+        /// A new value with an end in the future, which MyUsage takes over.
+        case renewed
+        /// A new value without an end, which MyUsage leaves alone.
+        case renewedWithoutEnd = "renewed_without_end"
+        /// An empty value or an end in the past.
+        case cleared
+    }
+
+    /// The procedure asked for, such as `session.getUser`.
+    let procedure: String
+    let status: Int
+    /// The tRPC code of an error body, such as `UNAUTHORIZED`.
+    let code: String?
+    /// The error's message when it is a code itself, such as `SESSION_ROTATED`. Any other text is left out.
+    let message: String?
+    let cookie: Cookie
+    /// Whether the body carries a `rotatedAccessToken`, as CodeRabbit sends when it renewed the session's tokens.
+    let rotated: Bool
+
+    private static let logger = Logger(subsystem: "io.laststance.MyUsage", category: "CodeRabbitReply")
+
+    /// A 2xx without an error, a new cookie or new tokens. It is not logged.
+    var isPlain: Bool { (200..<300).contains(status) && code == nil && cookie == .kept && !rotated }
+
+    /// The whole log line, for example
+    /// `provider=coderabbit reply=session.getUser status=401 code=UNAUTHORIZED cookie=kept`.
+    var line: String {
+        var fields = ["provider=coderabbit", "reply=\(procedure)", "status=\(status)"]
+        if let code { fields.append("code=\(code)") }
+        if let message { fields.append("message=\(message)") }
+        fields.append("cookie=\(cookie.rawValue)")
+        if rotated { fields.append("rotated=true") }
+        return fields.joined(separator: " ")
+    }
+
+    /// Writes the line unless the reply is plain. Every field is a code or a number, so the line is public.
+    func log() {
+        guard !isPlain else { return }
+        Self.logger.notice("\(line, privacy: .public)")
+    }
+}
+
 // MARK: - The session
 
 /// Owns MyUsage's CodeRabbit session: where it comes from, where it is kept, whose it may be and when it ends.
@@ -273,6 +327,7 @@ actor CodeRabbitSession: UsageSession {
     private let timeZoneID: @Sendable () -> String
     private let userAgent: String
     private let locale: Locale
+    private let recordReply: @Sendable (CodeRabbitReplyDiagnostic) -> Void
 
     private var owner: String?
     private var enrolled: Bool
@@ -307,10 +362,12 @@ actor CodeRabbitSession: UsageSession {
     ///   - timeZoneID: The Mac's time zone identifier, sent with the usage query.
     ///   - userAgent: MyUsage's own `User-Agent`.
     ///   - locale: Locale for the texts ``CodeRabbitUsage`` formats.
+    ///   - recordReply: Where each reply's diagnostic goes. The default logs those that are not plain answers.
     init(defaults: UserDefaults, vault: SessionVault, chrome: ChromeSessionStore, transport: HTTPTransport,
          now: @escaping @Sendable () -> Date = { Date() },
          timeZoneID: @escaping @Sendable () -> String = { TimeZone.autoupdatingCurrent.identifier },
-         userAgent: String = CodeRabbitSession.defaultUserAgent, locale: Locale = .autoupdatingCurrent) {
+         userAgent: String = CodeRabbitSession.defaultUserAgent, locale: Locale = .autoupdatingCurrent,
+         recordReply: @escaping @Sendable (CodeRabbitReplyDiagnostic) -> Void = { $0.log() }) {
         self.defaults = defaults
         self.vault = vault
         self.chrome = chrome
@@ -319,6 +376,7 @@ actor CodeRabbitSession: UsageSession {
         self.timeZoneID = timeZoneID
         self.userAgent = userAgent
         self.locale = locale
+        self.recordReply = recordReply
 
         chrome.removeLeftoverCopies()
         let storedOwner = defaults.string(forKey: Self.ownerKey).flatMap { $0.isEmpty ? nil : $0 }
@@ -633,8 +691,10 @@ actor CodeRabbitSession: UsageSession {
         let remaining = deadline.timeIntervalSince(now())
         guard remaining > 0 else { return .stopped(.offline) }
         let reply: HTTPReply
-        do { reply = try await transport.send(request(credential.value), timeout: min(Self.requestLimit, remaining)) }
+        let outgoing = request(credential.value)
+        do { reply = try await transport.send(outgoing, timeout: min(Self.requestLimit, remaining)) }
         catch { return .stopped(.offline) }
+        recordReply(diagnostic(of: reply, to: outgoing))
         if let cookie = reply.cookies.last(where: { $0.name == CodeRabbitUsage.sessionCookieName }) {
             // Session rule 3: a cookie that is cleared ends the session, like a 401.
             if cookie.value.isEmpty || cookie.expires.map({ $0 <= now() }) == true { return .unauthorized }
@@ -642,6 +702,24 @@ actor CodeRabbitSession: UsageSession {
             if let expires = cookie.expires { credential = SessionCredential(value: cookie.value, expires: expires) }
         }
         return classify(reply)
+    }
+
+    /// Reduces a reply to codes and numbers for the log. Called by ``call(_:credential:deadline:)`` for every reply.
+    ///
+    /// - Parameters:
+    ///   - reply: The reply as it arrived.
+    ///   - request: The request it answers. Only its procedure's name is used.
+    private func diagnostic(of reply: HTTPReply, to request: URLRequest) -> CodeRabbitReplyDiagnostic {
+        let change: CodeRabbitReplyDiagnostic.Cookie
+        // The same three cases as in the rules that take a cookie over.
+        if let cookie = reply.cookies.last(where: { $0.name == CodeRabbitUsage.sessionCookieName }) {
+            if cookie.value.isEmpty || cookie.expires.map({ $0 <= now() }) == true { change = .cleared }
+            else { change = cookie.expires == nil ? .renewedWithoutEnd : .renewed }
+        } else { change = .kept }
+        return CodeRabbitReplyDiagnostic(procedure: request.url?.lastPathComponent ?? "", status: reply.status,
+                                         code: CodeRabbitUsage.errorCode(from: reply.body),
+                                         message: CodeRabbitUsage.errorMessageCode(from: reply.body), cookie: change,
+                                         rotated: CodeRabbitUsage.carriesRotatedToken(reply.body))
     }
 
     /// Maps a reply to the row of the Responses table it belongs to.

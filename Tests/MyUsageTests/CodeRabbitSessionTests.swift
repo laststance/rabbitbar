@@ -287,6 +287,19 @@ private final class ScriptedVault: SessionVault, @unchecked Sendable {
     }
 }
 
+/// Collects the diagnostics of the replies, as the log would get them. Used by the tests of the log lines.
+private final class ReplyRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var replies: [CodeRabbitReplyDiagnostic] = []
+
+    /// The lines the log gets: plain replies write none.
+    var lines: [String] { lock.withLock { replies.filter { !$0.isPlain }.map(\.line) } }
+    /// How many replies were seen, the plain ones included.
+    var count: Int { lock.withLock { replies.count } }
+
+    func record(_ reply: CodeRabbitReplyDiagnostic) { lock.withLock { replies.append(reply) } }
+}
+
 // MARK: - Tests
 
 final class CodeRabbitSessionTests: XCTestCase {
@@ -306,10 +319,11 @@ final class CodeRabbitSessionTests: XCTestCase {
     ///
     /// Only the four seams and the clock vary between tests, so they stay visible at every call site.
     private func makeSession(defaults: UserDefaults, vault: SessionVault, chrome: ChromeSessionStore,
-                             transport: HTTPTransport, clock: TestClock) -> CodeRabbitSession {
+                             transport: HTTPTransport, clock: TestClock,
+                             replies: ReplyRecorder = ReplyRecorder()) -> CodeRabbitSession {
         CodeRabbitSession(defaults: defaults, vault: vault, chrome: chrome, transport: transport,
                           now: { clock.now }, timeZoneID: { "Asia/Tokyo" }, userAgent: "MyUsage/test",
-                          locale: Locale(identifier: "en_US"))
+                          locale: Locale(identifier: "en_US"), recordReply: { replies.record($0) })
     }
 
     /// A reply whose body is one of the fixtures in `Fixtures/`.
@@ -445,6 +459,96 @@ final class CodeRabbitSessionTests: XCTestCase {
         XCTAssertEqual(transport.requests.map(\.cookie), ["cr-session=sess_fake_stored",
                                                           "cr-session=sess_fake_stored",
                                                           "cr-session=sess_fake_stored"])
+    }
+
+    // MARK: The log lines of replies
+
+    // Value: protects=the log tells which request ended a sign-in, and with which codes; fails_when=a sign-in that
+    //   ends early leaves only sign_in_expired behind; why_new=sign-ins ended after half an hour on 2026-12-01;
+    //   seam=recordReply; no_claim=why CodeRabbit ends a sign-in
+    func testTheReplyThatEndsASignInIsLoggedWithItsProcedureStatusAndCodes() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let vault = MemorySessionVault(SessionCredential(value: "sess_fake_stored",
+                                                         expires: instant("2026-11-30T10:00:00Z")))
+        let clock = TestClock(start)
+        let refusal = Data(#"{"error":{"message":"SESSION_ROTATED","code":-32001,"data":{"code":"UNAUTHORIZED"}}}"#.utf8)
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(HTTPReply(status: 401, body: refusal))]
+        ])
+        let replies = ReplyRecorder()
+        let session = makeSession(defaults: defaults, vault: vault, chrome: ScriptedChromeStore([]),
+                                  transport: transport, clock: clock, replies: replies)
+
+        // Act
+        let result = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(result.outcome, .signInExpired)
+        XCTAssertEqual(replies.lines, [
+            "provider=coderabbit reply=session.getUser status=401 code=UNAUTHORIZED message=SESSION_ROTATED cookie=kept"
+        ])
+    }
+
+    // Value: protects=an ordinary read adds no line to the log; fails_when=every read writes three more lines;
+    //   why_new=new log lines; seam=recordReply; no_claim=what a reply that is not plain writes
+    func testAReadWithThreePlainRepliesLogsNoReply() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let vault = MemorySessionVault(SessionCredential(value: "sess_fake_stored",
+                                                         expires: instant("2026-11-30T10:00:00Z")))
+        let clock = TestClock(start)
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(try fixtureReply("session"))],
+            getUser: [.reply(try fixtureReply("user"))],
+            getHistory: [.reply(try fixtureReply("history_bounded"))]
+        ])
+        let replies = ReplyRecorder()
+        let session = makeSession(defaults: defaults, vault: vault, chrome: ScriptedChromeStore(),
+                                  transport: transport, clock: clock, replies: replies)
+
+        // Act
+        _ = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(replies.count, 3)
+        XCTAssertEqual(replies.lines, [])
+    }
+
+    // Value: protects=no cookie value and no token reaches the log; fails_when=a log line quotes what a reply
+    //   carried; why_new=new log lines; seam=recordReply; no_claim=what MyUsage does with such a cookie
+    func testALoggedReplyNamesANewCookieAndNewTokensAndNeverTheirValues() async throws {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
+        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
+        let vault = MemorySessionVault(SessionCredential(value: "sess_fake_stored",
+                                                         expires: instant("2026-11-30T10:00:00Z")))
+        let clock = TestClock(start)
+        let sessionOnly = ReplyCookie(name: "cr-session", value: "sess_fake_session_only", expires: nil)
+        let rotated = Data(#"{"result":{"data":{"data":{"currentOrgId":"org_test_1"},"isSuccess":true,"rotatedAccessToken":"token_fake"}}}"#.utf8)
+        let words = Data(#"{"error":{"message":"No user octo-user","code":-32001,"data":{"code":"UNAUTHORIZED"}}}"#.utf8)
+        let transport = ScriptedTransport(clock: clock, [
+            getSession: [.reply(HTTPReply(status: 200, cookies: [sessionOnly], body: rotated))],
+            getUser: [.reply(HTTPReply(status: 401, body: words))]
+        ])
+        let replies = ReplyRecorder()
+        let session = makeSession(defaults: defaults, vault: vault, chrome: ScriptedChromeStore([]),
+                                  transport: transport, clock: clock, replies: replies)
+
+        // Act
+        _ = await session.read(.scheduled)
+
+        // Assert
+        XCTAssertEqual(replies.lines, [
+            "provider=coderabbit reply=session.getSession status=200 cookie=renewed_without_end rotated=true",
+            "provider=coderabbit reply=session.getUser status=401 code=UNAUTHORIZED cookie=kept"
+        ])
     }
 
     func testACookieTheServerClearsWithAnEmptyValueEndsTheStoredSessionLikeA401() async throws {
