@@ -81,7 +81,6 @@ import SwiftUI
         let identifier = CodeRabbitSession.installedBundleIdentifier
         switch CodeRabbitSession.stores(forBundleIdentifier: Bundle.main.bundleIdentifier) {
         case .installed:
-            CarryOver.noteLaunch(in: .standard)
             // What the WebKit session of 1.1.1's App Window source left on disk.
             let legacy = [
                 home.appending(path: "Library/WebKit/\(identifier)"),
@@ -146,7 +145,7 @@ import SwiftUI
                           statusFile: URL.applicationSupportDirectory.appending(path: "\(folder)/coderabbit-cli-usage.json"))
     }
 
-    /// Quits the normal way on SIGTERM, which the installer sends before it replaces the app.
+    /// Quits the normal way on SIGTERM, which `pkill -x MyUsage` sends before a new build takes the app's place.
     ///
     /// Without a handler the process ends at once and `applicationWillTerminate` never runs, so the rate last seen
     /// would not be saved.
@@ -211,8 +210,8 @@ import SwiftUI
     ///
     /// Right after launch macOS 27 reports the item below the screen and slides it into the menu bar a few hundred
     /// milliseconds later. A popover shown in between hangs from a place off the screen and does not appear (issue
-    /// #31). Called by ``applicationDidFinishLaunching(_:)`` for `./Scripts/install.sh --open`, which passes
-    /// `--show`. After three seconds it shows the popover anyway, for a menu bar that is hidden.
+    /// #31). Called by ``applicationDidFinishLaunching(_:)`` when the app was opened with `--args --show`, as after
+    /// an install. After three seconds it shows the popover anyway, for a menu bar that is hidden.
     ///
     /// - Parameter deadline: When to stop waiting for the item.
     private func showPopoverOnceTheItemIsPlaced(deadline: Date = Date().addingTimeInterval(3)) {
@@ -228,7 +227,7 @@ import SwiftUI
         }
     }
 
-    /// AppKit can terminate from Quit, logout or the installer's SIGTERM before closing the transient popover.
+    /// AppKit can terminate from Quit, logout or a SIGTERM before closing the transient popover.
     func applicationWillTerminate(_ notification: Notification) {
         model.willClose()
         model.didClose()
@@ -472,12 +471,6 @@ private final class PastingSecureField: NSSecureTextField {
 
 @main enum MyUsageApp {
     @MainActor static func main() {
-        // The installer runs the app this way, without a menu bar item, when an earlier identifier's data moves in.
-        if let command = CarryOver.Command(arguments: CommandLine.arguments) { exit(command.run()) }
-        // While that data is being moved MyUsage stays closed, and while MyUsage is open nothing is moved. A lock that
-        // cannot be used at all keeps nobody out.
-        let isInstalled = CodeRabbitSession.stores(forBundleIdentifier: Bundle.main.bundleIdentifier) == .installed
-        if isInstalled, MoveLock().hold(LOCK_SH) == .taken { exit(1) }
         let application = NSApplication.shared
         let delegate = AppDelegate()
         application.delegate = delegate

@@ -302,14 +302,12 @@ struct SystemKeychain: KeychainCalls {
 /// Whether the real login keychain lets a build change its own item without asking was not checked on a real
 /// Keychain (#7, #14); an update it refuses falls back to the delete and add.
 struct KeychainSecretStore: SecretStore {
-    /// The app's own service. Only ``CarryOver`` names another one.
-    var service = CodeRabbitSession.installedBundleIdentifier
     /// The calls into the login keychain. Tests pass a keychain in memory.
     var keychain: KeychainCalls = SystemKeychain()
 
     private func item(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
+         kSecAttrService as String: CodeRabbitSession.installedBundleIdentifier,
          kSecAttrAccount as String: account]
     }
 

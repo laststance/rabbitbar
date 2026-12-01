@@ -199,9 +199,9 @@ finish() {
 # the whole file before the first prompt, so an edit mid-run can't break it.
 # ──────────────────────────────────────────────────────────────────────────
 
-# MyUsage's manual checks of #14 (the move to 1.4, Claude Console, Muse, the popover) and #7 (CodeRabbit), plus a
-# live look at #30, #33 and #5. Only the owner runs it, on the owner's Mac, after the pull requests are merged: it
-# installs MyUsage for real, carries over the previous identifier's data and cleans what it left. Agents never run it.
+# MyUsage's manual checks of #14 (Claude Console, Muse, the popover) and #7 (CodeRabbit), plus a live look at #30, #33
+# and #5. Only the owner runs it, on the owner's Mac, with the MyUsage they want to check installed: it works on their
+# real accounts and locks the login keychain for a moment. Agents never run it.
 #
 # It never reads a cookie, a password or a response. What it reads itself: MyUsage's own log lines (fixed fields
 # such as provider=, outcome= and version=), the installed app's Info.plist and signature, and whether the login
@@ -209,15 +209,12 @@ finish() {
 # resumes where it stopped; the last stage prints a Markdown report and offers to post it to the issues.
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP="${MYUSAGE_CHECKS_APP:-$HOME/Applications/MyUsage.app}"
-NEW_ID="io.laststance.MyUsage"
+APP="${MYUSAGE_CHECKS_APP:-/Applications/MyUsage.app}"
 RESULTS_DIR="$HOME/Library/Application Support/MyUsage Manual Checks"
 GITHUB_REPO="ryota-murakami/my-usage"
 
 # Every check the report lists, in order: id|issue|text. A check without an answer is reported as not run.
 CHECKS=(
-  "14_01|14|1. The move to 1.4 ended without CARRY_OVER_FAILED and PREVIOUS_LEFT_BEHIND"
-  "14_01b|14|1. ./Scripts/first-name.sh --mac --clean ended with PASS"
   "14_02|14|2. The first popover showed the CodeRabbit numbers with no prompt and no Data Access Blocked notification"
   "14_03|14|3. Files & Folders lists MyUsage with Google Chrome on"
   "14_04|14|4. Launch at Login is as it was before the upgrade"
@@ -241,14 +238,11 @@ CHECKS=(
   "07_T2|7|T15: the percentage matches the official bar"
   "07_c6|7|Right after a review finished, the popover matched the dashboard (rule current_record_date)"
   "07_03|7|3. Quit and relaunch with Chrome closed: numbers with no prompt and no click"
-  "07_04|7|4. Reinstall with ./Scripts/install.sh: no new Keychain prompt"
   "07_05|7|5. An ended sign-in shows the dated last reading, and numbers return after signing in in Chrome without a press"
   "07_07|7|7. CodeRabbit in Chrome is still signed in after MyUsage has been reading"
   "07_08|7|8. macOS never asks for permission to control Chrome"
   "07_10|7|10. Another organization: the different account or organization state, with the previous reading hidden"
   "07_11|7|11. No sign-in in Chrome: the no sign-in found state, then numbers after signing in"
-  "07_12|7|12. From ./Scripts/install.sh --open to the first numbers in under 2 minutes"
-  "07_14|7|14. Installing over a running MyUsage leaves the new version running"
   "07_18|7|18. After a restart with the network off, the popover shows the last reading with its date"
   "07_20|7|20. After the stored owner is removed (Disconnect CodeRabbit…): first launch, Keychain item gone"
   "07_c1|7|Locked login keychain: permission needed, and Use Chrome Sign-In brings the unlock prompt"
@@ -345,19 +339,7 @@ wait_for_line() {
 # read and nothing is printed.
 keychain_has() { security find-generic-password -l "$1" >/dev/null 2>&1; }
 
-installed_id() { /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist" 2>/dev/null || true; }
 installed_version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || true; }
-myusage_running() { pgrep -x MyUsage >/dev/null 2>&1; }
-
-# run_install ARGS… runs the installer from this checkout, prints its last lines and sets INSTALL_OUT and
-# INSTALL_STATUS. The output stays in memory: it may name the previous identifier, which no file may hold.
-run_install() {
-  set +e
-  INSTALL_OUT="$(cd "$REPO" && ./Scripts/install.sh "$@" 2>&1)"
-  INSTALL_STATUS=$?
-  set -e
-  printf '%s\n' "$INSTALL_OUT" | tail -n 12 | sed 's/^/    /'
-}
 
 # wait_for_numbers SINCE SECONDS ID: waits for a CodeRabbit read that ends ready, records the seconds it took.
 wait_for_numbers() {
@@ -411,7 +393,7 @@ gh_as_owner() {
 
 run_wizard() {
 
-TOTAL_STAGES=26
+TOTAL_STAGES=23
 mkdir -p "$RESULTS_DIR"
 ENV_FILE="$RESULTS_DIR/results.env"
 
@@ -427,7 +409,7 @@ printf '\n'
 branch="$(git -C "$REPO" branch --show-current 2>/dev/null || true)"
 say "Checkout: $REPO (branch ${branch:-unknown})"
 if [[ "$branch" != main ]]; then warn "Run it on main after the pull requests are merged and pulled (git pull)."; fi
-say "Installed MyUsage: version $(installed_version)$( [[ "$(installed_id)" == "$NEW_ID" ]] && printf ', already under its new identifier' || printf ', still under its previous identifier')"
+say "Installed MyUsage: version $(installed_version)"
 if [[ ! -d "/Applications/Google Chrome.app" && ! -d "$HOME/Applications/Google Chrome.app" ]]; then warn "Google Chrome was not found."; fi
 step "Keep Chrome signed in to CodeRabbit (laststance), the Claude Console and Muse."
 if [[ -z "$(_existing START 2>/dev/null || true)" ]]; then write_env START "$(now_epoch)" >/dev/null; fi
@@ -435,54 +417,15 @@ START="$(_existing START)"
 pause "Press Enter to begin."
 
 # ── 2 ────────────────────────────────────────────────────────────────────
-stage "Install the new MyUsage over the running one (#14 check 1, #7 checks 12 and 14)"
-if [[ "$(installed_id)" == "$NEW_ID" ]]; then
-  note "MyUsage already runs under $NEW_ID: the move was done before. Nothing to install here."
-  [[ -n "$(verdict_of 14_01)" ]] || record 14_01 noted "the move was done before this run"
-  pause
-else
-  say "This installs MyUsage from this checkout and carries over your sign-ins, readings and settings"
-  say "from the MyUsage you use now: the move to 1.4. The installer puts your MyUsage back if it fails."
-  previous_id="$(installed_id)"
-  if ! myusage_running; then
-    say "Starting your current MyUsage first, so that the install goes over a running app (#7 check 14)…"
-    open "$APP" || true
-    sleep 8
-  fi
-  if confirm "Install now?"; then
-    t0="$(now_epoch)"
-    write_env INSTALL_STARTED "$t0" >/dev/null
-    run_install --open --carry-over-from "$previous_id"
-    if [[ $INSTALL_STATUS -eq 0 && "$INSTALL_OUT" != *CARRY_OVER_FAILED* && "$INSTALL_OUT" != *PREVIOUS_LEFT_BEHIND* ]]; then
-      record 14_01 pass "installer exit 0"
-    else
-      codes="$(printf '%s\n' "$INSTALL_OUT" | grep -oE '\(([A-Z_]+)\)' | tr -d '()' | sort -u | tr '\n' ' ' || true)"
-      record 14_01 fail "installer exit $INSTALL_STATUS ${codes}"
-    fi
-    sleep 3
-    if myusage_running && [[ "$(installed_id)" == "$NEW_ID" ]]; then
-      record 07_14 pass "version $(installed_version) running after the install"
-    else
-      record 07_14 fail "MyUsage $(installed_version) is not running after the install"
-    fi
-    wait_for_numbers "$t0" 180 07_12
-    line="$(read_lines "$t0" | grep 'provider=coderabbit .*outcome=ready' | head -n 1 || true)"
-    if [[ -n "$line" ]] && (( ${line%%|*} - t0 > 120 )); then record 07_12 fail "first numbers $(( ${line%%|*} - t0 )) s after the install began"; fi
-    pause
-  else
-    record 14_01 skip
-  fi
-fi
-
-# ── 3 ────────────────────────────────────────────────────────────────────
 stage "The first popover (#14 checks 2 and 5)"
-say "The new MyUsage opened its popover after the install (click the rabbit if it is closed)."
+step "Open MyUsage's popover: click the gauge in the menu bar."
 ask_check 14_02 "Did it show the CodeRabbit numbers with no 'Chrome Safe Storage' password prompt and no 'Data Access Blocked' notification?"
-since="$(_existing INSTALL_STARTED 2>/dev/null || printf '%s' "$START")"
-line="$(read_lines "$since" | grep 'provider=coderabbit' | tail -n 1 | cut -d'|' -f2- || true)"
+step "Press Refresh in the popover."
+pause "Press Enter when the numbers are back."
+line="$(read_lines "$START" | grep 'provider=coderabbit' | tail -n 1 | cut -d'|' -f2- || true)"
 version="$(installed_version)"
 if [[ -z "$line" ]]; then
-  record 14_05 fail "no CodeRabbit read line since the install"
+  record 14_05 fail "no CodeRabbit read line since this run began"
 elif [[ "$line" == provider=coderabbit* && "$line" == *"version=$version" ]]; then
   record 14_05 pass "begins provider=coderabbit, ends version=$version"
   say "The log line has the expected shape (version=$version)."
@@ -491,38 +434,18 @@ else
 fi
 pause
 
-# ── 4 ────────────────────────────────────────────────────────────────────
-stage "Remove what the previous identifier left (#14 check 1)"
-say "first-name.sh --mac looks for the former name in the Keychain, preferences and files;"
-say "--clean moves what it finds to the Trash. Do this only if the new MyUsage works."
-if [[ -n "$(verdict_of 14_01b)" ]] && already 14_01b; then
-  :
-elif confirm "Run ./Scripts/first-name.sh --mac --clean now?"; then
-  set +e; clean_out="$(cd "$REPO" && ./Scripts/first-name.sh --mac --clean 2>&1)"; clean_status=$?; set -e
-  printf '%s\n' "$clean_out" | tail -n 8 | sed 's/^/    /'
-  if [[ $clean_status -eq 0 && "$clean_out" == *PASS* ]]; then
-    record 14_01b pass
-    say "PASS. Pull request #28 (remove the move code) can be merged now."
-  else
-    record 14_01b fail "exit $clean_status"
-  fi
-  pause
-else
-  record 14_01b skip
-fi
-
-# ── 5 ────────────────────────────────────────────────────────────────────
+# ── 3 ────────────────────────────────────────────────────────────────────
 stage "Files & Folders (#14 check 3)"
 open_url "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders"
 step "Find MyUsage in the list."
 ask_check 14_03 "Is MyUsage listed with Google Chrome on?"
 
-# ── 6 ────────────────────────────────────────────────────────────────────
+# ── 4 ────────────────────────────────────────────────────────────────────
 stage "Launch at Login (#14 check 4)"
 step "Open MyUsage's … menu."
 ask_check 14_04 "Is Launch at Login as it was before the upgrade? (That it starts at your next login you can add later.)"
 
-# ── 7 ────────────────────────────────────────────────────────────────────
+# ── 5 ────────────────────────────────────────────────────────────────────
 stage "CodeRabbit against Personal Usage (#7 check 2, T15)"
 open_url "https://app.coderabbit.ai/dashboard/review-capacity?view=my"
 step "Put MyUsage's popover beside the page."
@@ -531,29 +454,16 @@ ask_check 07_T1 "Do the last transition and the newest event match the official 
 ask_check 07_T2 "Does MyUsage's percentage match the official bar?"
 ask_note 07_c6 "If a review finished in the last minutes: did the popover match the dashboard right after it? (Enter to skip)"
 
-# ── 8 ────────────────────────────────────────────────────────────────────
+# ── 6 ────────────────────────────────────────────────────────────────────
 stage "Relaunch with Chrome closed (#7 check 3)"
 step "Quit Google Chrome (⌘Q)."
 step "Quit MyUsage from its … menu."
 pause "Press Enter when both are closed."
 open "$APP" || true
-say "MyUsage is starting. Open its popover when the rabbit appears."
+say "MyUsage is starting. Open its popover when the gauge appears."
 ask_check 07_03 "Did the numbers come with no prompt and no click besides opening the popover?"
 
-# ── 9 ────────────────────────────────────────────────────────────────────
-stage "Reinstall over the running MyUsage (#7 checks 4 and 14)"
-if [[ -n "$(verdict_of 07_04)" ]] && already 07_04; then
-  :
-elif confirm "Run ./Scripts/install.sh --open again?"; then
-  run_install --open
-  sleep 3
-  if myusage_running; then note "MyUsage $(installed_version) is running."; else warn "MyUsage is not running."; fi
-  ask_check 07_04 "Did the reinstall finish without any new Keychain prompt?"
-else
-  record 07_04 skip
-fi
-
-# ── 10 ───────────────────────────────────────────────────────────────────
+# ── 7 ────────────────────────────────────────────────────────────────────
 stage "No request to control Chrome (#7 check 8)"
 entitlements="$(codesign -d --entitlements - --xml "$APP" 2>/dev/null | plutil -p - 2>/dev/null || true)"
 if [[ "$entitlements" == *apple-events* ]]; then
@@ -567,7 +477,7 @@ if ask_check 07_08 "In all your use so far, has macOS never asked whether MyUsag
   record 07_08 pass "$evidence"
 fi
 
-# ── 11 ───────────────────────────────────────────────────────────────────
+# ── 8 ────────────────────────────────────────────────────────────────────
 stage "Another organization (#7 check 10)"
 open_url "https://app.coderabbit.ai/"
 step "In CodeRabbit, switch to another organization or to your personal account."
@@ -576,7 +486,7 @@ ask_check 07_10 "Does MyUsage show the different account or organization state, 
 step "Switch back to laststance in CodeRabbit and press Refresh again."
 pause "Press Enter when the numbers are back (or note it in the next question if they are not)."
 
-# ── 12 ───────────────────────────────────────────────────────────────────
+# ── 9 ────────────────────────────────────────────────────────────────────
 stage "Renew the sign-in (#5, #3, #7 checks 5 and 7)"
 step "In MyUsage's … menu choose Renew Sign-In… and confirm."
 step "Chrome opens CodeRabbit: sign out there."
@@ -593,7 +503,7 @@ fi
 ask_check 05_01 "Did Renew Sign-In… do what it said: open CodeRabbit in Chrome, then pick up the new sign-in?"
 ask_check 07_07 "Is CodeRabbit in Chrome still signed in now?"
 
-# ── 13 ───────────────────────────────────────────────────────────────────
+# ── 10 ───────────────────────────────────────────────────────────────────
 stage "Disconnect, then a first launch (#7 checks 20, 1 and 11)"
 step "In MyUsage's … menu choose Disconnect CodeRabbit… and confirm."
 pause "Press Enter when done."
@@ -620,7 +530,7 @@ if [[ "$(verdict_of 07_11)" == pass ]]; then
   wait_for_numbers "$t" 300 07_11
 fi
 
-# ── 14 ───────────────────────────────────────────────────────────────────
+# ── 11 ───────────────────────────────────────────────────────────────────
 stage "A locked login keychain (#7)"
 say "This locks your login keychain for a moment: other apps may ask for your password until you unlock it."
 if [[ -n "$(verdict_of 07_c1)" ]] && already 07_c1; then
@@ -635,7 +545,7 @@ else
   record 07_c1 skip
 fi
 
-# ── 15 ───────────────────────────────────────────────────────────────────
+# ── 12 ───────────────────────────────────────────────────────────────────
 stage "macOS 27: Google Chrome switched off for MyUsage (#7 checks 21 to 23)"
 open_url "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders"
 step "Under MyUsage, turn Google Chrome off; if macOS offers to reopen MyUsage, choose Quit & Reopen."
@@ -649,18 +559,18 @@ ask_note 07_23 "Did the numbers come back without quitting MyUsage? What did the
 step "If the numbers are not back: quit MyUsage from its … menu and open it again."
 pause
 
-# ── 16 ───────────────────────────────────────────────────────────────────
+# ── 13 ───────────────────────────────────────────────────────────────────
 stage "After a restart with the network off (#7 check 18)"
 say "This one needs a restart. Do it now or at your next restart; the wizard remembers your answers."
 if [[ "$(verdict_of 07_18)" == pass || "$(verdict_of 07_18)" == fail ]] && already 07_18; then
   :
-elif confirm "Have you restarted with Wi-Fi off and opened the popover since the install?"; then
+elif confirm "Have you restarted with Wi-Fi off and opened the popover since you installed this version?"; then
   ask_check 07_18 "Did it show the last reading with its date?"
 else
   record 07_18 pending "restart with Wi-Fi off, open the popover, then run this wizard again"
 fi
 
-# ── 17 ───────────────────────────────────────────────────────────────────
+# ── 14 ───────────────────────────────────────────────────────────────────
 stage "Claude Console: Add Account (#14 check 7)"
 step "With Chrome signed in to platform.claude.com, press Add Account in the Claude Console section."
 t="$(now_epoch)"
@@ -670,13 +580,13 @@ if [[ -n "$line" && -z "$(_existing FIRST_SECTION_READY 2>/dev/null || true)" ]]
   write_env FIRST_SECTION_READY "${line%%|*}" >/dev/null
 fi
 
-# ── 18 ───────────────────────────────────────────────────────────────────
+# ── 15 ───────────────────────────────────────────────────────────────────
 stage "Claude Console: the numbers against Billing (#14 check 8)"
 open_url "https://platform.claude.com/settings/billing"
 step "For each account, compare every grant's name, remaining amount and end date, and the balance."
 ask_check 14_08 "Does every number match?"
 
-# ── 19 ───────────────────────────────────────────────────────────────────
+# ── 16 ───────────────────────────────────────────────────────────────────
 stage "Claude Console: a second account (#14 check 9)"
 step "With two Chrome profiles, one press of Add Account should add both."
 step "With one profile: sign in to the second account in Chrome and press Add Account again, then press Refresh."
@@ -684,7 +594,7 @@ ask_check 14_09 "Did both accounts get a card?"
 ask_note 14_09n "After the second sign-in and Refresh: does the first card still read, or does it say Sign-in ended?"
 if [[ -n "$(note_of 14_09n)" ]]; then record 14_09 "$(verdict_of 14_09)" "first card afterwards: $(note_of 14_09n)"; fi
 
-# ── 20 ───────────────────────────────────────────────────────────────────
+# ── 17 ───────────────────────────────────────────────────────────────────
 stage "Claude Console: Refresh with Chrome quit (#14 check 10)"
 step "Quit Google Chrome (⌘Q)."
 pause "Press Enter when Chrome is closed, then press Refresh in MyUsage."
@@ -696,7 +606,7 @@ note "Console reads since then: ${ready:-0} ready, ${other:-0} other."
 ask_check 14_10 "Did every Console card update?"
 if [[ "$(verdict_of 14_10)" == pass ]]; then record 14_10 pass "${ready:-0} ready reads, ${other:-0} other, Chrome quit"; fi
 
-# ── 21 ───────────────────────────────────────────────────────────────────
+# ── 18 ───────────────────────────────────────────────────────────────────
 stage "Claude Console: Remove (#14 check 11)"
 step "In the … menu choose Remove … for one account."
 open -a "Keychain Access" 2>/dev/null || true
@@ -705,7 +615,7 @@ ask_check 14_11 "Is the card gone, and is that account's item gone from Keychain
 step "Press Add Account again to bring the account back."
 pause
 
-# ── 22 ───────────────────────────────────────────────────────────────────
+# ── 19 ───────────────────────────────────────────────────────────────────
 stage "Muse: Connect Muse (#14 checks 12 and 14)"
 t="$(now_epoch)"
 step "With Chrome signed in at muse.ai, press Connect Muse (or Refresh if Muse is connected)."
@@ -718,13 +628,13 @@ else
   record 14_14 pass "no rule=muse_action since the press"
 fi
 
-# ── 23 ───────────────────────────────────────────────────────────────────
+# ── 20 ───────────────────────────────────────────────────────────────────
 stage "Muse: the numbers against Usage (#14 check 13)"
 open_url "https://muse.ai"
 step "In Muse open Settings → General → Usage."
 ask_check 14_13 "Do the used share and the reset time match?"
 
-# ── 24 ───────────────────────────────────────────────────────────────────
+# ── 21 ───────────────────────────────────────────────────────────────────
 stage "Muse: Disconnect Muse (#14 check 15)"
 step "In the … menu choose Disconnect Muse."
 pause "Press Enter when done."
@@ -737,7 +647,7 @@ ask_check 14_15 "Is the card gone (and, with one account, the Keychain item too)
 step "Press Connect Muse again to bring Muse back."
 pause
 
-# ── 25 ───────────────────────────────────────────────────────────────────
+# ── 22 ───────────────────────────────────────────────────────────────────
 stage "The popover (#14 checks 16 and 17, #30, #33, #4)"
 ask_check 14_16 "With all three sections filled, does the popover fit on the screen, or scroll with Refresh staying in place?"
 ask_check 14_17 "Since you chose Always Allow, has no press of Add Account or Connect Muse shown a second password prompt?"
@@ -758,7 +668,7 @@ fi
 [[ -n "$(verdict_of 07_c4)" ]] || record 07_c4 pending "not visible in the popover"
 [[ -n "$(verdict_of 07_T4)" ]] || record 07_T4 pending "choose Allow once at a future prompt and note what follows"
 
-# ── 26 ───────────────────────────────────────────────────────────────────
+# ── 23 ───────────────────────────────────────────────────────────────────
 stage "Report"
 version="$(installed_version)"
 header="Manual checks run with \`Scripts/manual-checks.sh\` on $(date '+%Y-%m-%d %H:%M'), MyUsage $version. ✅ pass · ❌ fail · 📝 noted · ⏳ later · ⏭ skipped · ⬜ not run"

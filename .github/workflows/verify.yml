@@ -12,9 +12,6 @@ jobs:
   macos:
     runs-on: macos-26
     timeout-minutes: 15
-    env:
-      # CI signs ad hoc on purpose and never passes --open.
-      MYUSAGE_SIGN_IDENTITY: "-"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -23,21 +20,7 @@ jobs:
           fetch-depth: 0
       - name: Test the native app
         run: swift test
-      - name: Verify the installable Apple Silicon bundle
-        env:
-          MYUSAGE_INSTALL_DIR: ${{ runner.temp }}/myusage-install
-        run: |
-          ./Scripts/install.sh &
-          first_install=$!
-          ./Scripts/install.sh
-          wait "$first_install"
-          app="$MYUSAGE_INSTALL_DIR/MyUsage.app"
-          test ! -e "$app/MyUsage.app"
-          codesign --verify --strict "$app"
-          lipo "$app/Contents/MacOS/MyUsage" -verify_arch arm64
-      - name: Check the installer's contract (flags, stdout, error codes and exit statuses)
-        run: ./.github/scripts/installer-contract.sh
       - name: Check the wait for a CLI review (options, stdout, pauses, error codes and exit statuses)
         run: ./.github/scripts/wait-for-review-contract.sh
       - name: Check that the app's first name is nowhere
-        run: ./Scripts/first-name.sh --self-test --app "$RUNNER_TEMP/myusage-install/MyUsage.app"
+        run: ./Scripts/first-name.sh --self-test

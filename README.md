@@ -6,17 +6,31 @@ MyUsage is a personal Apple Silicon menu bar app. Click the gauge in the menu ba
 - **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
 - **Muse**: how much of your weekly allowance is used, and the time until it resets.
 
-It works with Google Chrome closed, and it follows macOS Appearance unless you choose Light or Dark in the **…** menu. Up to version 1.3 it had another bundle identifier: see [Upgrading from 1.3](#upgrading-from-13).
+It works with Google Chrome closed, and it follows macOS Appearance unless you choose Light or Dark in the **…** menu. Up to version 1.3 it had another bundle identifier: install [1.5.0](https://github.com/ryota-murakami/my-usage/releases/tag/v1.5.0) over it first, which moves what it stored.
 
 ## Install and open
 
-You need an Apple Silicon Mac on macOS 14 or later, the Xcode command-line tools with Swift 6.2 or later, and Google Chrome signed in to the services you want to see. From this repository run:
+You need an Apple Silicon Mac on macOS 14 or later, the Xcode command-line tools with Swift 6.2 or later, a "Developer ID Application" identity in your Keychain, and Google Chrome signed in to the services you want to see.
+
+Build MyUsage in this repository:
 
 ```sh
-./Scripts/install.sh --open
+swift build -c release --arch arm64 --product MyUsage
+rm -rf .build/MyUsage.app && mkdir -p .build/MyUsage.app/Contents/MacOS
+cp "$(swift build -c release --arch arm64 --show-bin-path)/MyUsage" .build/MyUsage.app/Contents/MacOS/
+cp Packaging/Info.plist .build/MyUsage.app/Contents/
+codesign --force --sign "Developer ID Application" --options runtime --timestamp=none .build/MyUsage.app
 ```
 
-The script builds MyUsage, signs it, installs `~/Applications/MyUsage.app` and opens its popover. Each section starts with one button, and nothing of a service is read before you press its button:
+Quit MyUsage if it is open, put `.build/MyUsage.app` in your Applications folder in place of the earlier one, and open it:
+
+```sh
+pkill -x MyUsage
+rm -rf /Applications/MyUsage.app && cp -R .build/MyUsage.app /Applications/
+open /Applications/MyUsage.app --args --show
+```
+
+`--show` opens the popover at once. Each section starts with one button, and nothing of a service is read before you press its button:
 
 | Section | Its button | Sign in to this in Chrome first |
 |---|---|---|
@@ -31,6 +45,12 @@ At the first press of any of the three:
 3. The popover comes back with your numbers.
 
 The prompt appears because Chrome encrypts its cookies with a key that it keeps in your Keychain, and MyUsage needs that key to read a sign-in. With **Always Allow** it does not appear again, for any of the three buttons. **Allow** lets MyUsage in for one moment only, which is not enough: the section then says that permission is needed and that Allow let MyUsage in for one read only, and you press the button once more.
+
+### Signing
+
+Sign every build with the same identity: macOS ties both Keychain permissions to the app's signature, so the next build asks for nothing.
+
+Without such an identity `codesign --sign -` signs ad hoc. Every ad hoc build is a different app to macOS, so after each one MyUsage shows "permission needed" and you press **Use Chrome Sign-In** again. The cards of the Claude Console and of Muse then read "The Keychain didn't release this sign-in.": press **Add Account** and **Connect Muse** again as well.
 
 ## What MyUsage reads and sends
 
@@ -142,7 +162,7 @@ Every read writes one line per account to the unified log. Read the last ten min
 
 The full path matters in zsh, where `log` alone is a command of the shell itself.
 
-A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.5.0`.
+A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.6.0`.
 
 - `provider` is `coderabbit`, `claude_console` or `muse`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
 - `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `paste`, `remove`, `waiting` and `renew`. `sign_in` is a press of one of the three buttons. `paste` is **Paste CodeRabbit Session…**: when it stored nothing, its code says why, such as `sign_in_expired` (or `no_sign_in` before an account is bound) for a session CodeRabbit refused or `different_account`, and the popover keeps its state; text that holds no session sends nothing and writes no line. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`. `renew` is a look for the new sign-in of **Renew Sign-In…**; a look that finds no session in Chrome ending later than the stored one writes no line, and neither does one that cannot read Chrome, unless that needs your permission.
@@ -241,80 +261,6 @@ When a review is available, standard output is one line, the number of reviews l
 | 2 | `CLI_FAILED` | The CLI failed, or printed no answer the command can read. |
 | 2 | `UNKNOWN_OPTION` | An argument the command does not know. Nothing was run. |
 
-## The installer
-
-```sh
-./Scripts/install.sh --help
-```
-
-- `--open` starts the new build and shows its popover. Without it the script stays quiet.
-- Standard output is one line, the installed path. Notes, warnings and errors go to standard error, and each error ends with `fix:` and what to do next.
-- If MyUsage is running from the install folder, the script quits it before the swap and starts the new build afterwards.
-- When the script starts the new build, because MyUsage was running or you passed `--open`, it keeps the MyUsage that the new build replaced until the new build runs. If the new build is not running 5 seconds later, the earlier MyUsage goes back in place and is opened again if it was running (`PREVIOUS_RESTORED`). After a first install there is nothing to put back, and after `--carry-over-from` the earlier app's data has moved to the new build, so then the new build stays (`RELAUNCH_FAILED`).
-- `MYUSAGE_INSTALL_DIR` changes the folder that receives `MyUsage.app`.
-- `--carry-over-from <identifier>` replaces a MyUsage that has this earlier bundle identifier and moves what it stored: see [Upgrading from 1.3](#upgrading-from-13).
-
-| Exit status | Code in the message | What happened |
-|---|---|---|
-| 0 | none, or the warning `ADHOC_SIGNING` | Installed. |
-| 0 | the warning `PREVIOUS_LEFT_BEHIND` | Installed, and everything was copied. Some data is still stored under the earlier identifier. |
-| 1 | `DESTINATION_OCCUPIED` | Something that is not MyUsage is at the install path. Nothing was replaced. |
-| 1 | `STILL_RUNNING` | MyUsage did not quit within 5 seconds. Nothing was replaced. |
-| 1 | `PROCESS_CHECK_FAILED` | `pgrep` or `lsof` failed, so the installer cannot tell whether MyUsage runs. Before the swap nothing was replaced: quit MyUsage, check that both run in Terminal, then rerun. After it the new build stays, and the message says where the MyUsage it replaced is kept: open the new build, and if it does not start, put the kept one in its place. |
-| 1 | `CARRY_OVER_FAILED` | The data of the earlier identifier was not moved. Nothing of it was changed and the earlier app is in place. |
-| 1 | `RELAUNCH_FAILED` | The new build is installed but did not start. Nothing was installed before it, or `--carry-over-from` moved the earlier app's data to it, so it stays. |
-| 1 | `PREVIOUS_RESTORED` | The new build did not start within 5 seconds, so the MyUsage it replaced is back in place, and was opened again if it was running. |
-| 1 | `RESTORE_FAILED` | The new build did not start, and the MyUsage it replaced could not be put back. The message says where that MyUsage is kept. |
-| 1 | none | The build or the signing failed; the message is the tool's own. |
-| 2 | `UNKNOWN_OPTION` | An argument the script does not know. Nothing was done. |
-
-### Signing
-
-The script signs with the first "Developer ID Application" identity in your Keychain and says which kind it used. A stable identity matters: macOS ties both Keychain permissions to the app's signature, so a reinstall with the same identity asks for nothing.
-
-Without such an identity the script signs ad hoc and warns with `ADHOC_SIGNING`. Every ad hoc build is a different app to macOS, so after each install MyUsage shows "permission needed" and you press **Use Chrome Sign-In** again. The cards of the Claude Console and of Muse then read "The Keychain didn't release this sign-in.": press **Add Account** and **Connect Muse** again as well. To choose an identity yourself:
-
-```sh
-security find-identity -v -p codesigning
-MYUSAGE_SIGN_IDENTITY="<an identity from that list>" ./Scripts/install.sh --open
-```
-
-`MYUSAGE_SIGN_IDENTITY=-` signs ad hoc on purpose, as CI does.
-
-## Upgrading from 1.3
-
-Up to 1.3 MyUsage had another bundle identifier. macOS ties preferences, Keychain items and permissions to the identifier, so version 1.4 is a new app to macOS, and a plain install refuses to replace the earlier one. Run:
-
-```sh
-./Scripts/install.sh --open
-```
-
-It stops with `DESTINATION_OCCUPIED` and prints the earlier identifier. Run it again with that identifier:
-
-```sh
-./Scripts/install.sh --open --carry-over-from <the identifier it printed>
-```
-
-- The script quits the earlier app. The new build then copies your settings, your last reading and every stored sign-in, and reads all of it back. macOS asks once for each stored sign-in, because the items still belong to the earlier identifier: enter your login password and choose **Allow**.
-- Only when all of it reads back the same is the app replaced, and only then is the data under the earlier identifier removed. If you refuse a prompt, or anything fails, the earlier app and its data stay as they were, and you can run the same command again.
-- It needs a signature that lasts. A build signed ad hoc refuses the move, because the next build could not read the sign-ins it copied.
-- The new build may remove only what it copied. If the earlier app was used in between, nothing is removed and the earlier app goes back into place. What cannot be removed stays, and the script says so with `PREVIOUS_LEFT_BEHIND`.
-- The move cannot be cut off with Ctrl-C or by closing the terminal, so that it never stops in the middle. To stop it, refuse a prompt. MyUsage cannot be opened while it runs.
-
-Three things belong to macOS and cannot be moved. Allow them once more:
-
-- "Chrome Safe Storage", at the next press of **Use Chrome Sign-In**, **Add Account** or **Connect Muse**.
-- On macOS 27, Chrome's data under **Privacy & Security → Files & Folders**: see [Install and open](#install-and-open).
-- **Launch at Login** in the **…** menu, if you use it.
-
-Then check this Mac:
-
-```sh
-./Scripts/first-name.sh --mac --clean
-```
-
-It moves what earlier builds and their tests left in the Library and application folders to the Trash, counts what still carries the app's first name, and ends with `PASS` or `FAIL`. It reads the attributes and the access lists of Keychain items and never a secret. One entry only you can remove: the access list of Chrome's own item "Chrome Safe Storage" still names the earlier app, which you once allowed. Open that item in Keychain Access, choose **Access Control** and remove the entry.
-
 ## Use another account
 
 ### Another CodeRabbit account
@@ -356,7 +302,7 @@ The tests use synthetic responses and fakes for Chrome, the Keychain and the net
 - Claude Console: open **Settings → Billing** at `platform.claude.com` and compare the balance, and each grant's name, remaining amount and end date.
 - Muse: open **Settings → General → Usage** in Muse and compare the plan, the used share and the reset date.
 
-`./Scripts/manual-checks.sh` walks the owner through all of these and the other manual checks of [#14](https://github.com/ryota-murakami/my-usage/issues/14) and [#7](https://github.com/ryota-murakami/my-usage/issues/7), one step at a time, and posts the results to the two issues. It installs MyUsage for real, carries over the data of the previous identifier and cleans what it left, so only the owner runs it, on their own Mac. It reads MyUsage's log lines and the labels of its Keychain items, never a cookie or a password, and keeps its answers in `~/Library/Application Support/MyUsage Manual Checks/` so that a stopped run resumes.
+`./Scripts/manual-checks.sh` walks the owner through all of these and the other manual checks of [#14](https://github.com/ryota-murakami/my-usage/issues/14) and [#7](https://github.com/ryota-murakami/my-usage/issues/7), one step at a time, and posts the results to the two issues. It works on the owner's real accounts and locks the login keychain for a moment, so only the owner runs it, on their own Mac. It reads MyUsage's log lines and the labels of its Keychain items, never a cookie or a password, and keeps its answers in `~/Library/Application Support/MyUsage Manual Checks/` so that a stopped run resumes.
 
 To see the popover in every state without a sign-in, draw them to PNG files:
 
@@ -370,11 +316,19 @@ The wait command's contract runs it with a fake `coderabbit`, `sleep` and `date`
 ./.github/scripts/wait-for-review-contract.sh
 ```
 
-CI also fails when the app's first name comes back, in a tracked file, in a path or in the built app. The check reads that name from the history, so it needs a clone with all of it:
+CI also fails when the app's first name comes back, in a tracked file or in a path. The check reads that name from the history, so it needs a clone with all of it:
 
 ```sh
 ./Scripts/first-name.sh --self-test
 ```
+
+`--app .build/MyUsage.app` looks in a built app too.
+
+## Release
+
+1. Raise the version and the build number in `Packaging/Info.plist` and merge that to `main`.
+2. Create the release `v<version>` on GitHub. Nothing is built there: CI runs the tests and the checks above.
+3. Build on your Mac and put the app in your Applications folder, as in [Install and open](#install-and-open).
 
 ## Credits
 
