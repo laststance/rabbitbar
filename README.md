@@ -6,7 +6,7 @@ MyUsage is a personal Apple Silicon menu bar app. Click the gauge in the menu ba
 - **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
 - **Muse**: how much of your weekly allowance is used, and the time until it resets.
 
-It works with Google Chrome closed, and it follows macOS Appearance. Up to version 1.3 it had another bundle identifier: see [Upgrading from 1.3](#upgrading-from-13).
+It works with Google Chrome closed, and it follows macOS Appearance unless you choose Light or Dark in the **…** menu. Up to version 1.3 it had another bundle identifier: see [Upgrading from 1.3](#upgrading-from-13).
 
 ## Install and open
 
@@ -87,7 +87,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 
 - **Refill rate** shows CodeRabbit's reported hourly rate. The bar shows progress through the current rate band, for example "45 out of 50 reviews used". In the highest band there is no threshold, so the card reads "84 reviews used in the past 7 days". After a week without reviews it reads "No review activity in the last 7 days".
 - **Daily activity** opens on the day with the most events across all three outcomes. The latest date wins a tie. Hover or click a bar, or focus the chart and use the arrow keys, to inspect another day. Open the date range to read its exact endpoints and time zone.
-- **Open Personal Usage ↗** opens the official page in Google Chrome.
+- **Open Personal Usage ↗** opens the official page in Google Chrome. **Open Claude Console ↗** and **Open Muse ↗** do the same for the other two sections once they hold a sign-in. **Show Links to Each Service** in the **…** menu hides or shows all three.
 
 ### The Claude Console section
 
@@ -105,7 +105,8 @@ MyUsage reads all three services when you open the popover and a reading is olde
 ### Cards that could not be refreshed, and the menu
 
 - A card that could not be refreshed stays, dimmed, with one sentence that says what to do and the date of its last reading. One account's failure does not change another account's card.
-- The **…** menu has **Launch at Login**, one **Remove …** item for each Console account, **Disconnect Muse**, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
+- The **…** menu sets the look first. **Theme** is **Liquid Glass** (each section on a translucent card, the default) or **Classic** (the flat look and background up to 1.4). **Appearance** is the same as macOS, Light or Dark. **Frosted Background** blurs what lies behind the popover, and **Background Opacity** sets how much of it shows, from 100 % to 40 %; both belong to Liquid Glass, which also keeps the Console's line on adding another account in the tooltip of **Add Account**. Each meter has a gauge as wide as its card, blue for the Console and violet for Muse. Muse's weekly gauge turns orange from 70 % used and red from 90 %, and a credit's countdown turns orange in its last 72 hours.
+- The **…** menu also has **Launch at Login**, one **Remove …** item for each Console account, **Disconnect Muse**, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
 
 ## States and log codes
 

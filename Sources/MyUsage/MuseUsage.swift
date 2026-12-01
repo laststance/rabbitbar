@@ -50,7 +50,8 @@ enum MuseUsage {
         invitation: "MyUsage can show your weekly Muse usage. It reads your muse.ai sign-in from Google Chrome when you press Connect Muse.",
         addHint: nil, signInTitle: "Sign In to Muse", signInURL: URL(string: "https://muse.ai")!,
         removeTitle: { _ in "Disconnect Muse" },
-        removalFailed: "MyUsage couldn’t delete the Muse sign-in from the Keychain, so Muse stays connected. Choose Disconnect Muse again, and allow it if macOS asks.")
+        removalFailed: "MyUsage couldn’t delete the Muse sign-in from the Keychain, so Muse stays connected. Choose Disconnect Muse again, and allow it if macOS asks.",
+        dashboardTitle: "Open Muse", dashboardURL: URL(string: origin)!, accent: .violet)
 
     // MARK: Results
 

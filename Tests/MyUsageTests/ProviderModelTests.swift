@@ -297,7 +297,7 @@ private final class DiagnosticSink {
                                                 ends: Date(timeIntervalSince1970: 1_796_600_000), kind: .credit)],
                                  retrieved: clock)
             let view = QuotaCardView(card: card, problem: nil, clock: clock, provider: "Fake Provider",
-                                     button: "Add Account", columns: QuotaColumns(cards: [card], clock: clock))
+                                     button: "Add Account")
                 .frame(width: 316)
             return NSHostingView(rootView: view).fittingSize.height
         }

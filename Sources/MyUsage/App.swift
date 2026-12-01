@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Owns the status item and the real popover lifecycle used to measure a visit.
@@ -7,6 +8,10 @@ import SwiftUI
     private let popover = NSPopover()
     private lazy var model = AppDelegate.makeModel()
     private lazy var hub = AppDelegate.makeHub()
+    /// The look the owner chose in the … menu, saved with the app's other preferences.
+    private lazy var appearance = PopoverAppearance(defaults: AppDelegate.appearancePreferences())
+    /// Gives the popover the owner's Light or Dark choice while the app runs.
+    private var appearanceSink: AnyCancellable?
     private var terminationSignal: DispatchSourceSignal?
     /// The global monitor that closes the popover on a click outside MyUsage. It exists only while the popover
     /// is shown.
@@ -25,11 +30,13 @@ import SwiftUI
         button.setAccessibilityLabel("MyUsage")
         button.action = #selector(togglePopover)
         button.target = self
-        let content = NSHostingController(rootView: PopoverView(model: model, hub: hub))
+        let content = NSHostingController(rootView: PopoverView(model: model, hub: hub, appearance: appearance))
         content.sizingOptions = [.preferredContentSize]
         popover.contentViewController = content
         popover.behavior = .transient
         popover.delegate = self
+        // Light or Dark as the owner chose, or as macOS is set; the popover's frame follows along with its content.
+        appearanceSink = appearance.$scheme.sink { [weak self] scheme in self?.popover.appearance = scheme.appearance }
 
         // The macOS Keychain prompt takes focus and closes the transient popover. The model asks for it back
         // when the read that Use Chrome Sign-In started has finished.
@@ -75,6 +82,14 @@ import SwiftUI
             return UsageModel(session: CodeRabbitSession.make(.development, defaults: defaults), defaults: defaults,
                               cacheFailureDirectory: support.appending(path: "\(identifier).dev/FailedCacheWrites"))
         }
+    }
+
+    /// The preferences the popover's look is saved in: the app's own for the installed app, the separate
+    /// development suite for any other run, as ``makeHub()`` chooses for the providers.
+    private static func appearancePreferences() -> UserDefaults {
+        let identifier = CodeRabbitSession.installedBundleIdentifier
+        let installed = CodeRabbitSession.stores(forBundleIdentifier: Bundle.main.bundleIdentifier) == .installed
+        return installed ? .standard : (UserDefaults(suiteName: "\(identifier).dev") ?? UserDefaults())
     }
 
     /// Builds the further providers for the stores this process may use.

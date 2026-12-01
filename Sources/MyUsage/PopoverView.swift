@@ -38,6 +38,8 @@ private struct DisclosureEscape: NSViewRepresentable {
 struct PopoverView: View {
     @ObservedObject var model: UsageModel
     @ObservedObject var hub: ProviderHub
+    /// The look the owner chose in the … menu.
+    @ObservedObject var appearance: PopoverAppearance
     @State private var detail: UsageDetail?
     /// The height the sections need, measured where they are drawn, so the scroll area can hug them.
     @State private var sectionsHeight: CGFloat = 0
@@ -47,9 +49,11 @@ struct PopoverView: View {
     /// - Parameters:
     ///   - model: The CodeRabbit model.
     ///   - hub: The further providers.
-    @MainActor init(model: UsageModel, hub: ProviderHub) {
+    ///   - appearance: The owner's look; `nil` draws the default look without saving a choice, as tests do.
+    @MainActor init(model: UsageModel, hub: ProviderHub, appearance: PopoverAppearance? = nil) {
         self.model = model
         self.hub = hub
+        self.appearance = appearance ?? PopoverAppearance(defaults: nil)
     }
 
     /// The popover with CodeRabbit alone, as the snapshot test of its states draws it.
@@ -60,15 +64,17 @@ struct PopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            Divider()
+            // Liquid Glass separates the sections with their cards, Classic with lines.
+            if appearance.theme == .classic { Divider() }
             if !model.loginMessage.isEmpty {
                 Text(model.loginMessage).font(.caption).padding(.horizontal, 17).padding(.top, 8)
             }
             scrollingSections
-            Divider()
+            if appearance.theme == .classic { Divider() }
             footer
         }
         .frame(width: 350, alignment: .leading)
+        .background(PopoverBackground(appearance: appearance))
         .fixedSize(horizontal: false, vertical: true)
         .onChange(of: model.visitID) { detail = nil }
         .onChange(of: model.account) { detail = nil }
@@ -86,6 +92,23 @@ struct PopoverView: View {
                     Text("CodeRabbit: signed in until \(Self.signedInUntilText(until))")
                     Divider()
                 }
+                Picker("Theme", selection: $appearance.theme) {
+                    ForEach(PopoverAppearance.Theme.allCases) { Text($0.title).tag($0) }
+                }
+                Picker("Appearance", selection: $appearance.scheme) {
+                    ForEach(PopoverAppearance.Scheme.allCases) { Text($0.title).tag($0) }
+                }
+                // The frosted background and its opacity belong to Liquid Glass; Classic keeps today's background.
+                Toggle("Frosted Background", isOn: $appearance.frosted)
+                    .disabled(appearance.theme == .classic)
+                Picker("Background Opacity", selection: $appearance.opacity) {
+                    ForEach(PopoverAppearance.opacities, id: \.self) { opacity in
+                        Text(opacity.formatted(.percent.precision(.fractionLength(0)))).tag(opacity)
+                    }
+                }
+                .disabled(appearance.theme == .classic)
+                Toggle("Show Links to Each Service", isOn: $appearance.showsLinks)
+                Divider()
                 Toggle("Launch at Login", isOn: Binding(
                     get: { model.loginEnabled },
                     set: { model.toggleLogin($0) }
@@ -131,18 +154,25 @@ struct PopoverView: View {
     /// CodeRabbit first, then each further provider under a divider.
     private var sections: some View {
         VStack(alignment: .leading, spacing: 0) {
-            codeRabbitSection
+            codeRabbitSection.sectionSurface(appearance.theme)
             ForEach(hub.models) { provider in
-                Divider()
-                ProviderSection(model: provider)
+                if appearance.theme == .classic { Divider() }
+                ProviderSection(model: provider, appearance: appearance)
             }
         }
+        .padding(.vertical, appearance.theme == .liquidGlass ? 2 : 0)
     }
 
     /// The CodeRabbit section: its title, the state's sentence and button, the panels and its own links.
     private var codeRabbitSection: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
+                // Liquid Glass marks each section with its colour, CodeRabbit's orange.
+                if appearance.theme == .liquidGlass {
+                    Circle().fill(Color.orange).frame(width: 7, height: 7)
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
+                        .accessibilityHidden(true)
+                }
                 Text("CodeRabbit").font(.headline)
                 Text(model.organization.map { "\($0) · Personal Usage" } ?? "Personal Usage")
                     .font(.caption)
@@ -375,13 +405,8 @@ struct PopoverView: View {
     private var codeRabbitLinks: some View {
         VStack(alignment: .leading, spacing: 6) {
             // A state that offers its own button into Chrome shows one route there, not two.
-            if model.action != .openCodeRabbit, model.action != .signIn {
-                Button {
-                    model.openDashboard()
-                } label: {
-                    HStack(spacing: 3) { Text("Open Personal Usage"); Image(systemName: "arrow.up.right") }
-                }
-                .buttonStyle(.link).font(.system(size: 12))
+            if appearance.showsLinks, model.action != .openCodeRabbit, model.action != .signIn {
+                ServiceLink(title: "Open Personal Usage", theme: appearance.theme) { model.openDashboard() }
             }
             VStack(alignment: .leading, spacing: 2) {
                 let hasRefill = model.rate != nil || model.noActivity

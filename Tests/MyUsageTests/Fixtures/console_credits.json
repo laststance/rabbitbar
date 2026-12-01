@@ -7,7 +7,7 @@
      "expires_at": "2027-05-01T00:00:00Z", "granted_amount_minor_units": 10000, "granted_at": "2026-05-01T00:00:00Z"}
   ],
   "promo_tranches": [
-    {"id": "fake-promo", "name": "API credit (Max 20x)", "remaining_amount_minor_units": 12475, "currency": "USD",
+    {"id": "fake-promo", "name": "API credit (Max)", "remaining_amount_minor_units": 12475, "currency": "USD",
      "expires_at": "2026-10-28T00:00:00Z", "granted_amount_minor_units": 20000, "granted_at": "2026-10-01T00:00:00Z",
      "scope": {"kind": "scoped", "applies_to": [{"product": "api"}, {"product": "agent_sdk"}]}}
   ],

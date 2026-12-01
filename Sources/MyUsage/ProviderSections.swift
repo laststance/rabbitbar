@@ -3,14 +3,21 @@ import SwiftUI
 /// Draws one provider other than CodeRabbit: its name, its cards and what the owner can do next.
 ///
 /// ``PopoverView`` places one per model of ``ProviderHub``. While the provider holds no sign-in it shows one
-/// sentence and the provider's button; afterwards it shows one card per account in rows of label, bar, value
-/// and countdown.
+/// sentence and the provider's button; afterwards it shows one card per account, each allowance with a gauge as
+/// wide as the card, and the link to the service's own page while the owner wants links.
 struct ProviderSection: View {
     @ObservedObject var model: ProviderModel
+    @ObservedObject var appearance: PopoverAppearance
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
+                // Liquid Glass marks each section with its colour, as the design does.
+                if appearance.theme == .liquidGlass {
+                    Circle().fill(model.text.accent.color).frame(width: 7, height: 7)
+                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
+                        .accessibilityHidden(true)
+                }
                 Text(model.text.name).font(.headline)
                 Text(model.text.subtitle).font(.caption).foregroundStyle(.secondary)
                 Spacer()
@@ -25,11 +32,9 @@ struct ProviderSection: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("MyUsage.\(model.id).invitation")
             }
-            // One set of column widths for the whole section, so the bars of all its cards line up.
-            let columns = QuotaColumns(cards: model.cards, clock: model.clock)
             ForEach(model.cards) { card in
                 QuotaCardView(card: card, problem: model.problems[card.id], clock: model.clock,
-                              provider: model.text.name, button: model.text.button, columns: columns)
+                              provider: model.text.name, button: model.text.button, accent: model.text.accent)
             }
             if !model.notice.isEmpty {
                 Label(model.notice, systemImage: "info.circle")
@@ -38,12 +43,15 @@ struct ProviderSection: View {
                     .accessibilityIdentifier("MyUsage.\(model.id).notice")
             }
             buttons
+            // Beside a quiet button the link shares its row, as in the design; otherwise it has its own.
+            if showsLink, !linkSharesTheButtonRow { dashboardLink }
             if let retrieved = model.retrieved {
                 Text("Retrieved \(retrieved.formatted(date: .abbreviated, time: .shortened))")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, 17).padding(.vertical, 10)
+        .padding(.horizontal, 17).padding(.vertical, appearance.theme == .liquidGlass ? 7 : 10)
+        .sectionSurface(appearance.theme)
         .accessibilityIdentifier("MyUsage.\(model.id)")
     }
 
@@ -56,8 +64,15 @@ struct ProviderSection: View {
                 if model.offersButton {
                     if model.connected, !model.cards.isEmpty {
                         // Beside a card the button is the quieter of the section's controls.
-                        Button(model.text.button) { model.connect() }
-                            .controlSize(.small).disabled(model.pressing)
+                        HStack(spacing: 8) {
+                            Button(model.text.button) { model.connect() }
+                                .controlSize(.small).disabled(model.pressing)
+                                .help(model.text.addHint ?? "")
+                            if showsLink {
+                                Spacer(minLength: 8)
+                                dashboardLink
+                            }
+                        }
                     } else {
                         Button(model.text.button) { model.connect() }
                             .buttonStyle(.borderedProminent).disabled(model.pressing)
@@ -70,12 +85,29 @@ struct ProviderSection: View {
                     }
                     .font(.callout)
                 }
-                if model.connected, let hint = model.text.addHint {
+                // Liquid Glass keeps the hint in the button's tooltip, as design F shows no sentence there.
+                if model.connected, appearance.theme == .classic, let hint = model.text.addHint {
                     Text(hint).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
+    }
+
+    /// Whether the section shows its link to the service's own page. One route into Chrome at a time: a section
+    /// that offers its sign-in page shows no second link.
+    private var showsLink: Bool {
+        appearance.showsLinks && model.text.dashboardURL != nil && model.connected && model.offer == nil
+    }
+
+    /// Whether the link is drawn in the row of the quiet button beside the cards.
+    private var linkSharesTheButtonRow: Bool {
+        model.offersButton && model.connected && !model.cards.isEmpty
+    }
+
+    private var dashboardLink: some View {
+        ServiceLink(title: model.text.dashboardTitle, theme: appearance.theme) { model.openDashboard() }
+            .accessibilityIdentifier("MyUsage.\(model.id).dashboard")
     }
 
     /// The button for the step a failed press asked for: the provider's sign-in page, or System Settings.
@@ -99,54 +131,26 @@ struct ProviderSection: View {
     }
 }
 
-/// The widths of the value and countdown columns of a section's rows.
-///
-/// ``ProviderSection`` measures them once over all its cards, so that every bar of the section starts and ends
-/// at the same place and no value or countdown is cut short.
-struct QuotaColumns: Equatable {
-    /// The width of the widest value, such as `$124.75 left`.
-    let value: CGFloat
-    /// The width of the widest countdown, or 0 when no row of the section has one.
-    let countdown: CGFloat
-
-    /// The font of a card's rows. The columns are measured in it.
-    static let rowFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-
-    /// - Parameters:
-    ///   - cards: The cards of one section.
-    ///   - clock: The moment the countdowns are computed against.
-    init(cards: [QuotaCard], clock: Date) {
-        var values: [String] = []
-        var countdowns: [String] = []
-        for line in cards.flatMap(\.lines) {
-            guard case .meter(_, _, let value, let ends, _) = line else { continue }
-            values.append(value)
-            if let ends { countdowns.append(Quota.countdown(to: ends, now: clock)) }
+extension ProviderAccent {
+    /// The SwiftUI colour of the accent.
+    var color: Color {
+        switch self {
+        case .blue: return .blue
+        case .violet: return .purple
         }
-        value = Self.width(of: values)
-        countdown = Self.width(of: countdowns)
-    }
-
-    /// The width the widest of these texts needs in a row, with a point to spare for rounding.
-    static func width(of texts: [String]) -> CGFloat {
-        let widest = texts.map { ($0 as NSString).size(withAttributes: [.font: rowFont]).width }.max() ?? 0
-        return widest > 0 ? ceil(widest) + 1 : 0
     }
 }
 
 /// One account's card: its title, its plan badge, its rows and, when it could not be refreshed, why.
 struct QuotaCardView: View {
-    /// The width of every row's bar.
-    static let barWidth: CGFloat = 48
-
     let card: QuotaCard
     let problem: QuotaProblem?
     /// The moment countdowns are computed against.
     let clock: Date
     let provider: String
     let button: String
-    /// The widths of the value and countdown columns, shared by the section's cards.
-    let columns: QuotaColumns
+    /// The colour of the card's gauges and badge.
+    var accent: ProviderAccent = .blue
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -159,14 +163,14 @@ struct QuotaCardView: View {
                     Spacer(minLength: 4)
                     if let badge = card.badge, !badge.isEmpty {
                         Text(badge)
-                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(accent.color)
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .background(Capsule().fill(accent.color.opacity(0.14)))
                     }
                 }
                 .opacity(Self.opacity(of: problem))
             }
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(card.lines.enumerated()), id: \.offset) { _, line in
                     row(line)
                 }
@@ -191,25 +195,31 @@ struct QuotaCardView: View {
         switch line {
         case .meter(let label, let usedPercent, let value, let ends, let kind):
             let countdown = ends.map { Quota.countdown(to: $0, now: clock) }
-            HStack(spacing: 8) {
-                // The label takes what the fixed columns leave. A long name gets a second line before it is cut short.
-                Text(label).lineLimit(2).truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                ProgressView(value: min(100, max(0, usedPercent)), total: 100)
-                    .tint(color(Quota.barTint(usedPercent: usedPercent, kind: kind)))
-                    .controlSize(.small).frame(width: Self.barWidth).accessibilityHidden(true)
-                Text(value).monospacedDigit().lineLimit(1)
-                    .frame(width: columns.value, alignment: .trailing)
-                // A section without any countdown has no such column.
-                if columns.countdown > 0 {
-                    Text(countdown ?? "")
-                        .monospacedDigit().lineLimit(1)
-                        .foregroundStyle(color(Quota.countdownTint(usedPercent: usedPercent, ends: ends, kind: kind, now: clock)))
-                        .frame(width: columns.countdown, alignment: .trailing)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    // The label takes what the value leaves. A long name gets a second line before it is cut short.
+                    Text(label).lineLimit(2).truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(value).monospacedDigit().lineLimit(1).fontWeight(.medium)
                 }
+                .font(.system(size: 12))
+                HStack(spacing: 8) {
+                    UsageGauge(usedPercent: usedPercent,
+                               tint: tint(Quota.barTint(usedPercent: usedPercent, kind: kind)))
+                    // An allowance's value is its used share already; a credit shows the share beside its gauge.
+                    if case .credit = kind {
+                        Text("\(Quota.percent(usedPercent)) used").monospacedDigit().lineLimit(1)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let countdown {
+                        CountdownChip(text: countdown,
+                                      tint: Quota.countdownTint(usedPercent: usedPercent, ends: ends, kind: kind,
+                                                                now: clock))
+                    }
+                }
+                .font(.system(size: 11))
             }
-            .font(.system(size: 12))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.spokenMeter(label: label, usedPercent: usedPercent, value: value,
                                                  countdown: countdown, kind: kind))
@@ -249,12 +259,41 @@ struct QuotaCardView: View {
         }
     }
 
-    /// The colour of a tint: the secondary colour unless the meter warns.
-    private func color(_ tint: Quota.Tint) -> Color {
+    /// The gauge's colour: the provider's own unless the meter warns.
+    private func tint(_ tint: Quota.Tint) -> Color {
+        switch tint {
+        case .normal: return accent.color
+        case .warning: return .orange
+        case .critical: return .red
+        }
+    }
+}
+
+/// The time left on a small capsule, orange or red when the meter warns, as the urgent chip of the design.
+private struct CountdownChip: View {
+    let text: String
+    let tint: Quota.Tint
+
+    var body: some View {
+        Text(text).monospacedDigit().lineLimit(1)
+            .padding(.horizontal, 6).padding(.vertical, 1)
+            .foregroundStyle(foreground)
+            .background(Capsule().fill(background))
+    }
+
+    private var foreground: Color {
         switch tint {
         case .normal: return .secondary
         case .warning: return .orange
         case .critical: return .red
+        }
+    }
+
+    private var background: Color {
+        switch tint {
+        case .normal: return Color.primary.opacity(0.07)
+        case .warning: return Color.orange.opacity(0.18)
+        case .critical: return Color.red.opacity(0.18)
         }
     }
 }
