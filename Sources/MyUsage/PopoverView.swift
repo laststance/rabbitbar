@@ -47,6 +47,7 @@ struct PopoverView: View {
     @State private var sectionsHeight: CGFloat = 0
     @FocusState private var helpFocused: Bool
     @AccessibilityFocusState private var helpAccessibilityFocused: Bool
+    @Environment(\.displayScale) private var displayScale
 
     /// - Parameters:
     ///   - model: The CodeRabbit model.
@@ -168,9 +169,26 @@ struct PopoverView: View {
             .scrollBounceBehavior(.basedOnSize)
             // The scroll area hugs its content up to the cap; before the first measurement it takes the cap.
             .frame(height: sectionsHeight > 0 ? min(sectionsHeight, cap) : cap)
+            // Liquid Glass has no dividers, so sections that scroll meet a hairline under the title and above
+            // Refresh instead of a bare cut. Classic draws its dividers there anyway.
+            .overlay(alignment: .top) { scrollEdge(visible: scrollsUnderEdges(cap: cap)) }
+            .overlay(alignment: .bottom) { scrollEdge(visible: scrollsUnderEdges(cap: cap)) }
         } else {
             sections
         }
+    }
+
+    /// Whether the Liquid Glass sections are taller than their room, so that they pass under the title and Refresh.
+    private func scrollsUnderEdges(cap: CGFloat) -> Bool {
+        appearance.theme == .liquidGlass && sectionsHeight > cap
+    }
+
+    /// The hairline at one edge of the scrolling sections, one device pixel thick.
+    private func scrollEdge(visible: Bool) -> some View {
+        Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 1 / displayScale)
+            .opacity(visible ? 1 : 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     /// CodeRabbit first, then each further provider under a divider.
@@ -405,8 +423,8 @@ struct PopoverView: View {
                 .font(.system(size: 11.5))
                 switch rate.gauge {
                 case .share(let percent):
-                    ProgressView(value: percent, total: 100)
-                        .tint(.secondary).controlSize(.small).accessibilityHidden(true)
+                    // The gauge of the other sections, in the neutral tone this bar always had.
+                    UsageGauge(usedPercent: percent, tint: .secondary)
                 case .highestBand:
                     // No threshold to measure against: a note, where a full bar could read as "all used".
                     Label(RateReading.highestBandText, systemImage: "arrow.up.to.line")
@@ -643,7 +661,7 @@ struct DailyActivityView: View {
                 .font(.system(size: 11)).monospacedDigit()
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 5).padding(.horizontal, 8)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                .background(Color.popoverWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .opacity(Self.opacity(of: .numbers, dimmed: dimmed))
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("MyUsage.selectedDay")

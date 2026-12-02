@@ -65,8 +65,8 @@ struct ProviderSection: View {
                     if model.connected, !model.cards.isEmpty {
                         // Beside a card the button is the quieter of the section's controls.
                         HStack(spacing: 8) {
-                            Button(model.text.button) { model.connect() }
-                                .controlSize(.small).disabled(model.pressing)
+                            quietButton
+                                .disabled(model.pressing)
                                 .help(model.text.addHint ?? "")
                             if showsLink {
                                 Spacer(minLength: 8)
@@ -91,6 +91,17 @@ struct ProviderSection: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+    }
+
+    /// The provider's button beside its cards: in Liquid Glass the pill of the link beside it, in Classic a small
+    /// system button.
+    @ViewBuilder private var quietButton: some View {
+        switch appearance.theme {
+        case .liquidGlass:
+            Button(model.text.button) { model.connect() }.buttonStyle(GlassPillButtonStyle())
+        case .classic:
+            Button(model.text.button) { model.connect() }.controlSize(.small)
         }
     }
 
