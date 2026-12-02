@@ -114,11 +114,15 @@ struct PopoverBackground: View {
         case .classic:
             Color.clear
         case .liquidGlass:
+            // Dark mode is a deeper black with half the wash: the wash's light sky and lavender lifted the dark
+            // background to a blue-grey (owner, 2026-12-03: "もうちょい暗く").
+            let dark = colorScheme == .dark
+            let wash = dark ? 0.09 : 0.16
             ZStack {
                 if appearance.frosted { BehindWindowBlur() }
-                (colorScheme == .dark ? Color(white: 0.1) : Color(white: 0.97)).opacity(appearance.opacity)
-                LinearGradient(colors: [Color(red: 0.55, green: 0.75, blue: 1).opacity(0.16),
-                                        Color(red: 0.75, green: 0.62, blue: 1).opacity(0.16)],
+                (dark ? Color(white: 0.055) : Color(white: 0.97)).opacity(appearance.opacity)
+                LinearGradient(colors: [Color(red: 0.55, green: 0.75, blue: 1).opacity(wash),
+                                        Color(red: 0.75, green: 0.62, blue: 1).opacity(wash)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
             }
         }
@@ -159,10 +163,11 @@ struct SectionSurface: ViewModifier {
         case .liquidGlass:
             let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
             content
-                .background(shape.fill(colorScheme == .dark ? Color.white.opacity(0.07) : Color.white.opacity(0.6)))
+                // In Dark mode the card stays one quiet step above the deeper background.
+                .background(shape.fill(colorScheme == .dark ? Color.white.opacity(0.055) : Color.white.opacity(0.6)))
                 // The light rim of glass: brighter at the top, as light falls on it.
                 .overlay(shape.strokeBorder(LinearGradient(
-                    colors: colorScheme == .dark ? [Color.white.opacity(0.22), Color.white.opacity(0.06)]
+                    colors: colorScheme == .dark ? [Color.white.opacity(0.18), Color.white.opacity(0.06)]
                                                  : [Color.white.opacity(0.95), Color.white.opacity(0.45)],
                     startPoint: .top, endPoint: .bottom), lineWidth: 1))
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.3 : 0.07), radius: 8, y: 2)
