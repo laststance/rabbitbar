@@ -171,9 +171,22 @@ struct SectionSurface: ViewModifier {
     }
 }
 
+extension Color {
+    /// The fill of a recessed part of a section: a gauge's track, the selected day's numbers, a pill button.
+    ///
+    /// It exists because the hierarchical styles (`.quaternary`, `.thinMaterial`) turn near black over the frosted
+    /// popover in Dark mode, so tracks read as holes and the selected day as a black box. A tint of the text colour
+    /// is a little lighter than the card in Dark mode and a little darker in Light mode, on screen and in drawn
+    /// images alike. Used by ``UsageGauge``, ``GlassPillButtonStyle`` and `DailyActivityView`.
+    static let popoverWell = Color.primary.opacity(0.1)
+    /// The outline of a pill button, a step stronger than its fill. Used by ``GlassPillButtonStyle``.
+    static let popoverPillRim = Color.primary.opacity(0.14)
+}
+
 /// A usage gauge as wide as its row: the share used, in the provider's colour, orange or red when it warns.
 ///
-/// It replaces the 48-point bar of 1.3, which the owner found hard to read. Used by ``QuotaCardView``.
+/// It replaces the 48-point bar of 1.3, which the owner found hard to read. Used by ``QuotaCardView`` and by the
+/// CodeRabbit section's refill-rate band.
 struct UsageGauge: View {
     /// The share used, 0 to 100. Values outside are drawn at the nearest end.
     let usedPercent: Double
@@ -183,7 +196,7 @@ struct UsageGauge: View {
         GeometryReader { proxy in
             let share = min(100, max(0, usedPercent)) / 100
             ZStack(alignment: .leading) {
-                Capsule().fill(.quaternary)
+                Capsule().fill(Color.popoverWell)
                 // A share above zero stays visible as a dot, as CodeRabbit's bar does.
                 if share > 0 {
                     Capsule().fill(tint).frame(width: max(6, proxy.size.width * share))
@@ -209,15 +222,41 @@ struct ServiceLink: View {
             Button(action: action) { label }
                 .buttonStyle(.link).font(.system(size: 12))
         case .liquidGlass:
-            Button(action: action) { label.padding(.horizontal, 10).padding(.vertical, 4) }
-                .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
-                .background(Capsule().fill(.thinMaterial))
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
-                .contentShape(Capsule())
+            Button(action: action) { label }
+                .buttonStyle(GlassPillButtonStyle())
         }
     }
 
     private var label: some View {
         HStack(spacing: 3) { Text(title); Image(systemName: "arrow.up.right") }
+    }
+}
+
+/// The pill of Liquid Glass's quieter buttons: the links to each service and a section's button beside its cards.
+///
+/// It exists so that **Add Account** and **Open Claude Console ↗** in one row share one shape, and so that the pill
+/// is drawn with ``Color/popoverWell`` rather than a material that turns black over the frosted background. Used
+/// by ``ServiceLink`` and ``ProviderSection``.
+struct GlassPillButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        GlassPill(label: configuration.label, pressed: configuration.isPressed)
+    }
+
+    /// The drawn pill. A view of its own, because only a view can read whether the button is enabled.
+    private struct GlassPill<Label: View>: View {
+        let label: Label
+        let pressed: Bool
+        @Environment(\.isEnabled) private var enabled
+
+        var body: some View {
+            label
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(enabled ? .primary : .secondary)
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                // A press deepens the fill, as a system button darkens while it is held.
+                .background(Capsule().fill(pressed ? Color.primary.opacity(0.18) : Color.popoverWell))
+                .overlay(Capsule().strokeBorder(Color.popoverPillRim, lineWidth: 1))
+                .contentShape(Capsule())
+        }
     }
 }
