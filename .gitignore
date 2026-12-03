@@ -3,3 +3,8 @@
 .DS_Store
 .gstack/tmp/
 .serena/
+# The owner's global ignore file leaves out every .claude folder. The project's own skills are shared with every agent,
+# so they are tracked; the rest of .claude, such as worktrees and local settings, stays out.
+!/.claude/
+/.claude/*
+!/.claude/skills/

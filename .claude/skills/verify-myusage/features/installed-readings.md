@@ -1,0 +1,34 @@
+# Readings in the installed app
+
+After a release the owner's MyUsage in `/Applications` shows their real numbers: CodeRabbit's refill rate and daily activity, a card per Console account and a card per Muse account. Opening the popover reads the services again when a reading is older than a minute, and **Refresh** reads them at once. Every read writes one log line per account, ending in the app's version. This recipe is step 3 of a release in CLAUDE.md, and it is the only place where the installed app is driven.
+
+## Sub-features
+
+- `installed-build`: the app runs from `/Applications`, with the new version and build and a Developer ID signature.
+- `installed-open`: opening the popover shows the owner's sections, and reads when a reading is older than a minute (`trigger=popover`).
+- `installed-refresh`: **Refresh** reads every service (`trigger=refresh`), and each card changes as its answer comes in.
+- `installed-version`: every new line ends in `version=<the new version>`.
+
+## How to get to it (user POV)
+
+- After the release build is copied and opened (`open /Applications/MyUsage.app --args --show`), click the rabbit, then press **Refresh**.
+
+## Driving it with myusage-verify
+
+Preconditions:
+
+- CLAUDE.md Release steps 1 and 2 are done, and step 3 has put the new build in `/Applications` and opened it.
+- No development run is needed. `$V installed …` works without `launch`.
+
+- **Build.** Run `$V installed doctor`. It shows `✔ the installed app runs`, the version and build from `Packaging/Info.plist`, and `Developer ID Application: …`.
+- **Open.** Run `$V installed shot release`. The PNG shows the owner's sections with numbers, or each section's own step when a sign-in needs the owner.
+- **Refresh.** Run `$V installed press Refresh --shot after-refresh`. The output lists what changed. The PNG shows the cards after the read.
+- **Log lines.** Run `$V installed log 15m`. Each account has a line from this visit: `trigger=refresh`, or `trigger=popover` when the opening had already started that read, which **Refresh** joins. A valid sign-in reads `outcome=ready`, and every line ends in `version=<the new version>`.
+- **Hand back.** Run `$V installed close`. The popover closes and the app the owner had in front gets the keyboard again.
+
+## Gotchas
+
+- The repository is public, and these PNGs show the owner's e-mail addresses, organizations and usage. Never attach them to a pull request or an issue. Use development-run shots and `$V snapshots` there.
+- An outcome other than `ready` is a finding to report with its log code, not a reason to press **Use Chrome Sign-In**, **Add Account** or **Connect Muse** on the owner's behalf. Those read Chrome and can raise a Keychain prompt. The README's table of log codes says what each code needs from the owner.
+- The script refuses **Remove …**, **Disconnect …**, **Paste CodeRabbit Session…**, **Renew Sign-In…** and **Quit MyUsage** here. They would change or drop the owner's sign-ins.
+- An ad hoc signature makes a new app to macOS, and every section then asks for permission again. `installed doctor` must show the Developer ID line.

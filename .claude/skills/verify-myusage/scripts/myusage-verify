@@ -1,0 +1,359 @@
+#!/bin/bash
+# myusage-verify: launch, check, drive and clean up a development run of MyUsage, and look at the installed app.
+# Read ../SKILL.md first: it says which command proves what, and what must never be done to the installed app.
+#
+#   myusage-verify launch                 build, set the dev state aside, start the dev run with --show, wait until usable
+#   myusage-verify doctor                 read-only: is the live dev run ours, placed, and the installed app untouched?
+#   myusage-verify open | close           open or close the popover through the menu bar item
+#   myusage-verify tree | texts           the popover's accessibility tree, or every name and text in it
+#   myusage-verify press <name> [--shot <n>]  press a popover button, print what changed, capture it as <n>
+#   myusage-verify menu-list              the … menu's items, "✓" before a chosen one
+#   myusage-verify menu "<A>[><B>]"        choose a … menu item, ">" walks into a submenu
+#   myusage-verify shot <name>            the popover's window as evidence/<name>.png, its tree as <name>.tree.txt
+#   myusage-verify item-shot <name>       the menu bar item as evidence/<name>.png
+#   myusage-verify log [10m]              the run's unified log lines, also saved to evidence/
+#   myusage-verify prefs [key]            the dev run's preferences, also saved to evidence/
+#   myusage-verify cleanup                stop the dev run, restore the dev state, keep the evidence
+#   myusage-verify snapshots              draw every state of the popover the tests know to PNG files
+#   myusage-verify installed <command>    doctor | open | close | tree | texts | press | menu-list | menu | shot |
+#                                         item-shot | log, on the installed app; it is never launched, killed or replaced
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO="$(git -C "$SKILL_DIR" rev-parse --show-toplevel)"
+WORK="$REPO/.build/verify-myusage"
+RUNS="$WORK/runs"
+CURRENT="$WORK/current"
+AX="$WORK/bin/myusage-ax"
+AX_SOURCE="$SKILL_DIR/scripts/myusage-ax.swift"
+DOMAIN="io.laststance.MyUsage.dev"
+SUPPORT="$HOME/Library/Application Support"
+INSTALLED_APP="/Applications/MyUsage.app"
+INSTALLED_BIN="$INSTALLED_APP/Contents/MacOS/MyUsage"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'myusage-verify: %s\n' "$*" >&2; exit 1; }
+
+# The dev binary's path, which `swift build` decides per toolchain.
+dev_binary() { echo "$(swift build --package-path "$REPO" --show-bin-path)/MyUsage"; }
+
+# Builds the dev binary and the Accessibility helper when its source is newer.
+build() {
+  swift build --package-path "$REPO" --product MyUsage >/dev/null || die "swift build failed: run it to see why"
+  mkdir -p "$WORK/bin"
+  if [[ ! -x "$AX" || "$AX_SOURCE" -nt "$AX" ]]; then
+    swiftc -O -o "$AX" "$AX_SOURCE" || die "the Accessibility helper did not compile"
+  fi
+}
+
+# PIDs of development runs: MyUsage processes that are not inside an app bundle.
+dev_pids() {
+  ps -axo pid=,comm= | awk '$2 ~ /\/MyUsage$/ && $2 !~ /\.app\/Contents\/MacOS\// {print $1}'
+}
+
+installed_pid() {
+  ps -axo pid=,comm= | awk -v bin="$INSTALLED_BIN" '$2 == bin {print $1; exit}'
+}
+
+run_dir() {
+  [[ -L "$CURRENT" ]] || die "no live run: run launch first"
+  (cd "$CURRENT" && pwd -P)
+}
+
+run_pid() {
+  local dir pid
+  dir="$(run_dir)"
+  pid="$(cat "$dir/pid" 2>/dev/null)" || die "the run never started its process: run cleanup, then launch"
+  kill -0 "$pid" 2>/dev/null || die "the run's process $pid has ended: run cleanup, then launch"
+  echo "$pid"
+}
+
+# Seconds since the owner last touched the keyboard, mouse or trackpad.
+idle_seconds() { ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print int($NF / 1000000000); exit}'; }
+
+# Opening the popover takes the keyboard focus, so wait up to a minute for a 3-second pause of the owner's.
+wait_for_owner() {
+  local waited=0
+  while (( $(idle_seconds) < 3 && waited < 60 )); do
+    (( waited == 0 )) && say "waiting for the owner to pause typing…"
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
+# The app's sources as committed and as changed since, so that doctor can tell a run built from other sources. A commit
+# that touches only other files, such as this skill, leaves it alone.
+sources_fingerprint() {
+  { git -C "$REPO" rev-parse HEAD:Sources HEAD:Package.swift; git -C "$REPO" diff HEAD -- Sources Package.swift; } \
+    | shasum | cut -c1-12
+}
+
+front_bundle() { lsappinfo info -only bundleID "$(lsappinfo front)" 2>/dev/null | sed -n 's/.*bundleID="\(.*\)".*/\1/p'; }
+
+# Waits up to $1 seconds for the command in the remaining arguments to succeed.
+wait_for() {
+  local seconds="$1"; shift
+  local deadline=$((SECONDS + seconds))
+  until "$@" >/dev/null 2>&1; do
+    (( SECONDS >= deadline )) && return 1
+    sleep 0.2
+  done
+}
+
+item_is_placed() {
+  local frame
+  frame="$("$AX" "$1" item 2>/dev/null)" || return 1
+  read -r _ y _ h <<<"$frame"
+  # macOS reports the item below the screen right after launch and slides it into the menu bar.
+  (( y >= 0 && y < 60 && h > 0 ))
+}
+
+has_window() { [[ "$("$AX" "$1" window 2>/dev/null)" != "none" ]]; }
+
+# Whether the open popover holds an element or text named exactly $2.
+popover_shows() { "$AX" "$1" texts 2>/dev/null | grep -qxF "$2"; }
+
+# Moves the dev preferences and folders into $1, so that the run starts from an empty dev state.
+set_dev_state_aside() {
+  local keep="$1/state-before"
+  mkdir -p "$keep"
+  if defaults read "$DOMAIN" >/dev/null 2>&1; then
+    defaults export "$DOMAIN" "$keep/dev-defaults.plist"
+    defaults delete "$DOMAIN"
+  fi
+  local folder
+  for folder in "io.laststance.MyUsage.dev" "MyUsage.dev"; do
+    if [[ -e "$SUPPORT/$folder" ]]; then mv "$SUPPORT/$folder" "$keep/$folder"; fi
+  done
+}
+
+# Removes what the run wrote and puts back what set_dev_state_aside kept in $1.
+restore_dev_state() {
+  local keep="$1/state-before"
+  defaults delete "$DOMAIN" >/dev/null 2>&1 || true
+  rm -rf "$SUPPORT/io.laststance.MyUsage.dev" "$SUPPORT/MyUsage.dev"
+  if [[ -f "$keep/dev-defaults.plist" ]]; then defaults import "$DOMAIN" "$keep/dev-defaults.plist"; fi
+  local folder
+  for folder in "io.laststance.MyUsage.dev" "MyUsage.dev"; do
+    if [[ -e "$keep/$folder" ]]; then mv "$keep/$folder" "$SUPPORT/$folder"; fi
+  done
+}
+
+launch() {
+  build
+  # One dev run at a time on this Mac: every dev run shares the dev preferences and folders.
+  if [[ -L "$CURRENT" ]]; then die "a run is still recorded at $(run_dir): run cleanup first"; fi
+  local others
+  others="$(dev_pids | tr '\n' ' ')"
+  [[ -z "${others// /}" ]] || die "another development run of MyUsage is running (pid $others): it is not ours, so leave it"
+
+  local dir binary
+  dir="$RUNS/$(date +%Y%m%d-%H%M%S)"
+  binary="$(dev_binary)"
+  mkdir -p "$dir/evidence"
+  installed_pid >"$dir/installed.pid" || true
+  front_bundle >"$dir/front.bundle" || true
+  git -C "$REPO" rev-parse --short HEAD >"$dir/commit"
+  sources_fingerprint >"$dir/sources"
+  # Recorded first, so that cleanup finds and restores the dev state even when a later step fails.
+  ln -sfn "$dir" "$CURRENT"
+  set_dev_state_aside "$dir"
+
+  wait_for_owner
+  # A new session keeps the app alive after this shell, and its own pid is the app's: exec keeps it.
+  perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' -- "$binary" --show >"$dir/stdout.log" 2>"$dir/stderr.log" &
+  local pid=$!
+  echo "$pid" >"$dir/pid"
+
+  wait_for 20 grep -q DEV_STORES "$dir/stderr.log" || die "no DEV_STORES line within 20 s: see $dir/stderr.log"
+  wait_for 10 item_is_placed "$pid" || die "the menu bar item was not placed within 10 s (is the menu bar full?)"
+  wait_for 6 has_window "$pid" || die "the popover did not open within 6 s"
+  # Usable means each section's button answers through Accessibility, not only that a window exists.
+  local name
+  for name in "Use Chrome Sign-In" "Add Account" "Connect Muse"; do
+    wait_for 5 popover_shows "$pid" "$name" || die "the popover has no \"$name\": run tree to see what it shows"
+  done
+  say "launched pid $pid from $binary"
+  say "run folder $dir"
+}
+
+doctor() {
+  local failed=0 dir pid binary
+  check() { if eval "$2"; then say "✔ $1"; else say "✘ $1"; failed=1; fi; }
+  "$AX" 0 trusted >/dev/null 2>&1 && say "✔ the terminal may use Accessibility" \
+    || { say "✘ the terminal may not use Accessibility: allow it in Privacy & Security → Accessibility"; failed=1; }
+  if [[ ! -L "$CURRENT" ]]; then say "✘ no live run: run launch"; return 1; fi
+  dir="$(run_dir)"; pid="$(cat "$dir/pid" 2>/dev/null || echo none)"; binary="$(dev_binary)"
+  check "process $pid is alive" "kill -0 $pid 2>/dev/null"
+  check "process $pid is this checkout's dev binary" "[[ \"\$(ps -o comm= -p $pid 2>/dev/null)\" == \"$binary\" ]]"
+  check "it said DEV_STORES (no Chrome cookie store, no Keychain)" "grep -q DEV_STORES '$dir/stderr.log' 2>/dev/null"
+  check "it is the only development run" "[[ \"\$(dev_pids | tr -d '[:space:]')\" == \"$pid\" ]]"
+  check "its menu bar item is placed" "item_is_placed $pid"
+  check "the run's sources are the checkout's (launched at $(cat "$dir/commit"); else cleanup and launch again)" \
+    "[[ \"\$(sources_fingerprint)\" == \"\$(cat '$dir/sources')\" ]]"
+  check "the installed app's pid is what it was at launch ($(cat "$dir/installed.pid" 2>/dev/null || echo none))" \
+    "[[ \"\$(installed_pid)\" == \"\$(cat '$dir/installed.pid' 2>/dev/null)\" ]]"
+  say "  popover window: $("$AX" "$pid" window 2>/dev/null || echo unknown)"
+  return "$failed"
+}
+
+evidence_dir() {
+  local dir
+  if [[ "${TARGET:-dev}" == installed ]]; then dir="$RUNS/installed-$(date +%Y%m%d)/evidence"; else dir="$(run_dir)/evidence"; fi
+  mkdir -p "$dir"
+  echo "$dir"
+}
+
+target_pid() {
+  if [[ "${TARGET:-dev}" == installed ]]; then
+    installed_pid || true
+  else
+    run_pid
+  fi
+}
+
+# Presses a button and saves what the press changed; with --shot <name> it captures the popover right after, because
+# the popover clears a press's answer the next time it opens.
+press() {
+  local name="${1:?press needs a name}"; shift
+  local shot_name=""
+  if [[ "${1:-}" == --shot ]]; then shot_name="${2:?--shot needs a name}"; fi
+  local pid dir slug
+  pid="$(target_pid)"; [[ -n "$pid" ]] || die "MyUsage is not running"
+  dir="$(evidence_dir)"
+  slug="$(printf '%s' "$name" | tr -c '[:alnum:]' '-' | tr -s '-' | sed 's/^-//; s/-$//')"
+  # The helper captures the answer itself, the moment it appears.
+  MYUSAGE_AX_SHOT="${shot_name:+$dir/$shot_name.png}" "$AX" "$pid" press "$name" \
+    | tee "$dir/press-$slug-$(date +%H%M%S).txt"
+}
+
+shot() {
+  local name="${1:?shot needs a name}" pid
+  pid="$(target_pid)"; [[ -n "$pid" ]] || die "MyUsage is not running"
+  # The helper opens it the owner's way and captures at once: MyUsage closes the popover when another app comes forward.
+  "$AX" "$pid" shot "$(evidence_dir)/$name.png"
+}
+
+item_shot() {
+  local name="${1:?item-shot needs a name}" pid x y w h dir
+  pid="$(target_pid)"; [[ -n "$pid" ]] || die "MyUsage is not running"
+  read -r x y w h <<<"$("$AX" "$pid" item)"
+  dir="$(evidence_dir)"
+  screencapture -x -R "$x,$y,$w,$h" "$dir/$name.png"
+  say "$dir/$name.png"
+}
+
+show_log() {
+  local last="${1:-10m}" pid dir file
+  pid="$(target_pid)"; [[ -n "$pid" ]] || die "MyUsage is not running"
+  dir="$(evidence_dir)"; file="$dir/log-$(date +%H%M%S).txt"
+  # Filtered by pid: the installed app and the dev run write to the same subsystem.
+  /usr/bin/log show --last "$last" --info --style compact \
+    --predicate "subsystem == \"io.laststance.MyUsage\" AND processID == $pid" | tee "$file"
+  say "saved $file"
+}
+
+prefs() {
+  local dir file
+  dir="$(evidence_dir)"; file="$dir/prefs-${1:-all}-$(date +%H%M%S).txt"
+  defaults read "$DOMAIN" ${1:+"$1"} | tee "$file"
+  say "saved $file"
+}
+
+cleanup() {
+  if [[ ! -L "$CURRENT" ]]; then say "nothing to clean up"; return 0; fi
+  local dir pid binary front
+  dir="$(run_dir)"; pid="$(cat "$dir/pid" 2>/dev/null || true)"; binary="$(dev_binary)"
+  # Only the process this run started, and only while it is still that binary: a pid can be reused.
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && [[ "$(ps -o comm= -p "$pid")" == "$binary" ]]; then
+    kill -TERM "$pid"
+    wait_for 5 bash -c "! kill -0 $pid" || kill -KILL "$pid"
+  fi
+  restore_dev_state "$dir"
+  rm -f "$CURRENT"
+  front="$(cat "$dir/front.bundle" 2>/dev/null || true)"
+  if [[ -n "$front" && "$front" != io.laststance.MyUsage ]]; then open -b "$front" || true; fi
+  say "stopped pid ${pid:-none} and restored the dev state"
+  say "evidence kept in $dir/evidence"
+}
+
+# Guards the owner's accounts and app: these items delete or replace a stored sign-in, or quit the owner's app.
+guard_installed_menu() {
+  case "$1" in
+    Remove*|Disconnect*|Paste*|Renew*|Quit*)
+      die "\"$1\" changes the owner's sign-ins or quits the owner's app: only the owner may choose it";;
+  esac
+}
+
+# Draws the popover in every state the tests know to PNG files, for states a dev run cannot reach.
+snapshots() {
+  local dir
+  dir="$RUNS/snapshots-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$dir"
+  MYUSAGE_SNAPSHOT_DIR="$dir" swift test --package-path "$REPO" --filter PopoverSnapshotTests >"$dir/swift-test.log" 2>&1 \
+    || die "the snapshot tests failed: see $dir/swift-test.log"
+  find "$dir" -name '*.png' | sort
+  say "drawn into $dir"
+}
+
+installed() {
+  TARGET=installed
+  local sub="${1:?installed needs a command}"; shift
+  [[ -x "$AX" ]] || build
+  local pid front_file
+  pid="$(installed_pid || true)"
+  front_file="$RUNS/installed-$(date +%Y%m%d)/front.bundle"
+  case "$sub" in
+    open|shot|press|menu|menu-list|tree|texts)
+      # The owner's popover takes the keyboard focus: wait for a pause, and remember which app had it.
+      mkdir -p "$(dirname "$front_file")"
+      local front
+      front="$(front_bundle || true)"
+      if [[ -n "$front" && "$front" != io.laststance.MyUsage ]]; then echo "$front" >"$front_file"; fi
+      wait_for_owner;;
+  esac
+  case "$sub" in
+    doctor)
+      "$AX" 0 trusted >/dev/null 2>&1 && say "✔ the terminal may use Accessibility" || say "✘ the terminal may not use Accessibility"
+      if [[ -n "$pid" ]]; then say "✔ the installed app runs, pid $pid"; else say "✘ the installed app is not running"; fi
+      say "  version $(defaults read "$INSTALLED_APP/Contents/Info.plist" CFBundleShortVersionString) ($(defaults read "$INSTALLED_APP/Contents/Info.plist" CFBundleVersion))"
+      say "  signature: $(codesign -dvv "$INSTALLED_APP" 2>&1 | sed -n 's/^Authority=\(Developer ID Application.*\)/\1/p' | head -1)"
+      [[ -n "$pid" ]] && say "  popover window: $("$AX" "$pid" window)"
+      ;;
+    open|tree|texts|menu-list)
+      [[ -n "$pid" ]] || die "the installed app is not running"
+      "$AX" "$pid" "$sub";;
+    close)
+      [[ -n "$pid" ]] || die "the installed app is not running"
+      "$AX" "$pid" close
+      # Give the keyboard back to the app the owner had in front.
+      if [[ -f "$front_file" ]]; then open -b "$(cat "$front_file")" || true; fi;;
+    press) press "$@";;
+    menu)
+      [[ -n "$pid" ]] || die "the installed app is not running"
+      guard_installed_menu "${1:?menu needs an item}"
+      "$AX" "$pid" menu "$@";;
+    shot) shot "$@";;
+    item-shot) item_shot "$@";;
+    log) show_log "$@";;
+    *) die "installed: unknown command $sub";;
+  esac
+}
+
+command="${1:-}"; shift || true
+case "$command" in
+  build) build;;
+  launch) launch;;
+  doctor) doctor;;
+  open|close|tree|texts|menu-list) "$AX" "$(run_pid)" "$command";;
+  press) press "$@";;
+  menu) "$AX" "$(run_pid)" menu "$@";;
+  shot) shot "$@";;
+  item-shot) item_shot "$@";;
+  log) show_log "$@";;
+  prefs) prefs "$@";;
+  cleanup) cleanup;;
+  snapshots) snapshots;;
+  installed) installed "$@";;
+  *) sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 64;;
+esac
