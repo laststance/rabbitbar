@@ -26,7 +26,7 @@ struct ProviderSection: View {
                     ProgressView().controlSize(.mini).accessibilityLabel("Reading \(model.text.name)")
                 }
             }
-            if model.cards.isEmpty, model.notice.isEmpty, !model.pressing {
+            if model.cards.isEmpty, model.notice.isEmpty, !model.pressing, !model.waitingForSignIn {
                 Text(model.text.invitation)
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -42,7 +42,8 @@ struct ProviderSection: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("MyUsage.\(model.id).notice")
             }
-            buttons
+            // While a press waits for the owner to sign in in Chrome, the waiting line replaces the button.
+            if model.waitingForSignIn { waitingRow } else { buttons }
             // Beside a quiet button the link shares its row, as in the design; otherwise it has its own.
             if showsLink, !linkSharesTheButtonRow { dashboardLink }
             if let retrieved = model.retrieved {
@@ -53,6 +54,21 @@ struct ProviderSection: View {
         .padding(.horizontal, 17).padding(.vertical, appearance.theme == .liquidGlass ? 7 : 10)
         .sectionSurface(appearance.theme)
         .accessibilityIdentifier("MyUsage.\(model.id)")
+    }
+
+    /// The line shown while a press waits for the owner to sign in in Chrome: a spinner, what it waits for, and a
+    /// Cancel. It replaces the provider's button, so the owner does not press it again.
+    @ViewBuilder private var waitingRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Waiting for your \(model.text.name) sign-in in Chrome…")
+            }
+            .font(.callout)
+            Button("Cancel") { model.cancelWaiting() }
+                .accessibilityIdentifier("MyUsage.\(model.id).cancelWait")
+        }
+        .accessibilityIdentifier("MyUsage.\(model.id).waiting")
     }
 
     /// The button a failed press offers, the provider's button and the progress of its press.
