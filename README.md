@@ -277,6 +277,10 @@ defaults delete io.laststance.MyUsage confirmed-chrome-personal-owner
 
 At its next start MyUsage deletes its stored sign-in and its saved reading and begins again with **Use Chrome Sign-In**.
 
+### When MyUsage finds no Console or Muse sign-in
+
+When you press **Add Account** or **Connect Muse** and Chrome holds no sign-in yet, MyUsage opens the service's page in Google Chrome and the section waits, showing "Waiting for your … sign-in in Chrome…". Sign in on that page, and the account appears on its own, with no second press. **Cancel** stops the wait. While it waits, MyUsage watches only for the moment Chrome saves a cookie, by the files' sizes and times, and reads the sign-in itself only then, so it looks in Chrome no more than it has to and asks for no "Chrome Safe Storage" password between your sign-in steps. If you do not sign in within five minutes, the section shows "Sign in there, then press …" and a later press still works. `swift run MyUsage` reads no Chrome, so there its button shows that step at once instead of waiting.
+
 ### Two Anthropic accounts
 
 The dependable way is one Chrome profile for each account. Sign in to `platform.claude.com` in each profile, then press **Add Account** once: it reads every profile and adds both.

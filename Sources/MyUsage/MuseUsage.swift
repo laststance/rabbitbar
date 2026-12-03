@@ -401,6 +401,10 @@ actor MuseSession: QuotaSource {
 
     func snapshot() async -> ProviderSnapshot { current() }
 
+    /// The Chrome cookie-file token, so ``ProviderModel`` can watch for a sign-in after a press found none. It reads
+    /// no cookie, so it carries no `interactive` flag and shows no Keychain prompt.
+    func signInStamp() async -> String? { cookies.stamp() }
+
     /// The press of Connect Muse: each Chrome profile's sign-in is asked, and every account muse.ai accepts gets a
     /// card of its own, up to eight.
     ///

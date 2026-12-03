@@ -198,6 +198,29 @@ struct ChromeCookieReader: Sendable {
         return found
     }
 
+    /// A token that changes whenever Chrome writes to any profile's cookie database or one of its journals, built
+    /// from each file's size and modification time.
+    ///
+    /// It opens no database and reads no cookie value and no key, and it never asks the Keychain, so a watch that
+    /// waits for the owner to sign in may call it on a timer and outside a press. The Safety rule reads cookies only
+    /// inside a press; this reads none. ``ChromeCookieStore`` and ``ChromeSiteCookieStore`` share it.
+    ///
+    /// - Returns: The token, or `nil` when Chrome has no cookie file, so a caller can tell "nothing to watch" from a
+    ///   real reading.
+    func stamp() -> String? {
+        var parts: [String] = []
+        for (index, profile) in profiles().enumerated() {
+            // Chrome writes the change to the database or to one of its journals.
+            for suffix in ["", "-wal", "-journal"] {
+                guard let attributes = try? FileManager.default.attributesOfItem(atPath: profile.database.path + suffix),
+                      let modified = attributes[.modificationDate] as? Date else { continue }
+                let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+                parts.append("\(index)\(suffix):\(modified.timeIntervalSince1970):\(size)")
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "|")
+    }
+
     /// Chrome's profiles, or why there is none when a data folder could not be listed.
     ///
     /// Only an empty result asks ``access``: a read that found profiles was let in, so a blocked press can still

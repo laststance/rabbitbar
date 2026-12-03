@@ -256,6 +256,13 @@ import XCTest
         await pressButton(of: pressed.models[1], source: museSource, showing: ProviderSnapshot(), result: .noSignIn)
         try snapshot(ready, hub: pressed, named: "22-providers-after-a-press", in: folder)
 
+        // Act: a press that found no sign-in, now waiting for the owner to sign in in Chrome.
+        let (awaiting, awaitingConsole, _) = await makeHub()
+        awaitingConsole.setStamp("before")
+        await pressButton(of: awaiting.models[0], source: awaitingConsole, showing: ProviderSnapshot(), result: .noSignIn)
+        while !awaiting.models[0].waitingForSignIn { await Task.yield() }
+        try snapshot(ready, hub: awaiting, named: "33-providers-waiting-for-sign-in", in: folder)
+
         // Act: eight accounts on a screen 700 pt high, where the sections scroll under the title.
         let many = (1...8).map { index -> QuotaCard in
             var card = consoleCards[index % 2]
@@ -291,6 +298,6 @@ import XCTest
 
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 32)
+        XCTAssertEqual(written.count, 33)
     }
 }
