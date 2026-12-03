@@ -70,10 +70,10 @@ In TLC's own trace each step names an action. The table below and each action's 
 | `ClaudeConsoleAccounts.connect(now:)` (coarse, see below) | `PressAsksChrome`, `PressSends`, `PressKeeps` |
 | `SiteAccess.swift` `SiteCookieSession.renewed(by:now:)` | a reply's `renewTo` |
 | `ProviderModel.swift` `ProviderModel.read(_:)` | `OwnerStartsRead`, `RefreshTaskEnds` |
-| `ProviderModel.connect()` | `OwnerPresses`, `PressStopsWaiting`, `PressTaskEnds` |
+| `ProviderModel.connect()`, `startPress(forWatch:)`; each read of `watchForSignIn(baseline:)` is such a press | `OwnerPresses`, `PressStopsWaiting`, `PressTaskEnds` |
 | `ProviderModel.remove(_:)`, `removals` (`enabled: !pressing`) | `OwnerRemoves` |
 
-Sync commit: `ba1c21f`. The model was last confirmed against the code at this commit.
+Sync commit: `8ddbb73`. The model was last confirmed against the code at this commit.
 
 ## Bounds and assumptions
 
