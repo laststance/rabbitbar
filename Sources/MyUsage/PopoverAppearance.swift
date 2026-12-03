@@ -157,22 +157,34 @@ struct SectionSurface: ViewModifier {
     let theme: PopoverAppearance.Theme
     @Environment(\.colorScheme) private var colorScheme
 
+    /// The corner of a Liquid Glass card. 12 read as boxy and cramped beside the popover's own round corner
+    /// (owner, 2026-12-04: "border-radiusが足りなくて窮屈でカクカク").
+    static let cornerRadius: CGFloat = 16
+    /// The space between a card and the popover's sides.
+    static let sideMargin: CGFloat = 10
+    /// Half the space between two cards, and between a card and the title or Refresh: each card keeps this much
+    /// above and below itself.
+    static let halfGap: CGFloat = 5
+    /// The space inside a card above its title and below its last line.
+    static let insideEdge: CGFloat = 14
+
     func body(content: Content) -> some View {
         switch theme {
         case .classic:
             content
         case .liquidGlass:
-            let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
             content
-                // In Dark mode the card stays one quiet step above the deeper background.
-                .background(shape.fill(colorScheme == .dark ? Color.white.opacity(0.055) : Color.white.opacity(0.6)))
+                // In Dark mode the card sits just above the background, so the rim draws its edge more than the
+                // fill does (owner, 2026-12-04: "前面パネルの色もうちょいBGに近づけて").
+                .background(shape.fill(colorScheme == .dark ? Color.white.opacity(0.03) : Color.white.opacity(0.6)))
                 // The light rim of glass: brighter at the top, as light falls on it.
                 .overlay(shape.strokeBorder(LinearGradient(
                     colors: colorScheme == .dark ? [Color.white.opacity(0.18), Color.white.opacity(0.06)]
                                                  : [Color.white.opacity(0.95), Color.white.opacity(0.45)],
                     startPoint: .top, endPoint: .bottom), lineWidth: 1))
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.3 : 0.07), radius: 8, y: 2)
-                .padding(.horizontal, 8).padding(.vertical, 2)
+                .padding(.horizontal, Self.sideMargin).padding(.vertical, Self.halfGap)
         }
     }
 }
@@ -258,7 +270,7 @@ struct GlassPillButtonStyle: ButtonStyle {
             label
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(enabled ? .primary : .secondary)
-                .padding(.horizontal, 10).padding(.vertical, 4)
+                .padding(.horizontal, 12).padding(.vertical, 5)
                 // A press deepens the fill, as a system button darkens while it is held.
                 .background(Capsule().fill(pressed ? Color.primary.opacity(0.18) : Color.popoverWell))
                 .overlay(Capsule().strokeBorder(Color.popoverPillRim, lineWidth: 1))
