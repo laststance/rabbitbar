@@ -1,6 +1,6 @@
 # MyUsage
 
-MyUsage is a personal Apple Silicon menu bar app. Click the gauge in the menu bar to see, in one popover:
+MyUsage is a personal Apple Silicon menu bar app. Click the rabbit in the menu bar to see, in one popover:
 
 - **CodeRabbit**: the refill rate and the Daily activity chart of your own Personal Usage in the **laststance** organization, and, for a repository you choose, the reviews the CodeRabbit CLI has left there.
 - **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
@@ -101,7 +101,7 @@ To restart the 72 hours at a moment that suits you, choose **Renew Sign-In…** 
 
 The Console and Muse work differently: when one of their sign-ins has ended, the card says so, and MyUsage waits for you. Sign in in Chrome, then press **Add Account** or **Connect Muse**. When that press finds no sign-in in Chrome, or one that has ended, the section offers **Sign In to Claude Console ↗** or **Sign In to Muse ↗**. The first opens the Console's Billing page and the second `muse.ai`, both in Google Chrome. Sign in there, then press **Add Account** or **Connect Muse** again.
 
-While a sign-in has ended, the gauge in the menu bar is dimmed and its tooltip names which, for example "Sign-in ended: CodeRabbit and Muse". This covers the CodeRabbit sign-in and every Console account or Muse whose card says "Sign-in ended"; with several Console accounts the tooltip names the account. MyUsage posts no notification. **Dim Icon When a Sign-In Ends** in the **…** menu turns the dimming off.
+While a sign-in has ended, the rabbit in the menu bar has a small dot in its top-right corner, and its tooltip names which sign-in ended, for example "Sign-in ended: CodeRabbit and Muse". The rabbit itself is not dimmed, so it never looks disabled. This covers the CodeRabbit sign-in and every Console account or Muse whose card says "Sign-in ended"; with several Console accounts the tooltip names the account. MyUsage posts no notification. **Badge Icon When a Sign-In Ends** in the **…** menu turns the dot off.
 
 ## Paste a CodeRabbit session
 
@@ -150,7 +150,7 @@ MyUsage reads all three services when you open the popover and a reading is olde
 - A card that could not be refreshed stays, dimmed, with **Not refreshed** beside its title and, under the title, one sentence that says what to do and the date of its last reading, so that VoiceOver reads them before the amounts. One account's failure does not change another account's card.
 - The **…** menu sets the look first. **Theme** is **Liquid Glass** (each section on a translucent card, the default) or **Classic** (the flat look and background up to 1.4). **Appearance** is the same as macOS, Light or Dark. **Frosted Background** blurs what lies behind the popover, and **Background Opacity** sets how much of it shows, from 100 % to 40 %; both belong to Liquid Glass, which also keeps the Console's line on adding another account in the tooltip of **Add Account**. Each meter has a gauge as wide as its card, blue for the Console and violet for Muse. Muse's weekly gauge turns orange from 70 % used and red from 90 %, and a credit's countdown turns orange in its last 72 hours.
 - CodeRabbit's items come first in the **…** menu: "CodeRabbit: signed in until …" with **Renew Sign-In…** under it while a sign-in is stored (see [The CodeRabbit sign-in lasts 72 hours](#the-coderabbit-sign-in-lasts-72-hours)), **Paste CodeRabbit Session…** (see [Paste a CodeRabbit session](#paste-a-coderabbit-session)), and **Disconnect CodeRabbit…** once MyUsage holds a sign-in (see [Another CodeRabbit account](#another-coderabbit-account)).
-- The **…** menu also has **Launch at Login**, **Dim Icon When a Sign-In Ends** (on at first), one **Remove …** item for each Console account, one **Disconnect Muse (…)** item for each Muse account and **Disconnect All Muse Accounts** while there are several, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. While a press of **Add Account** or **Connect Muse** runs, its section's items are off, because the press could store the account again. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
+- The **…** menu also has **Launch at Login**, **Badge Icon When a Sign-In Ends** (on at first), one **Remove …** item for each Console account, one **Disconnect Muse (…)** item for each Muse account and **Disconnect All Muse Accounts** while there are several, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. While a press of **Add Account** or **Connect Muse** runs, its section's items are off, because the press could store the account again. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
 
 ## States and log codes
 
@@ -162,7 +162,7 @@ Every read writes one line per account to the unified log. Read the last ten min
 
 The full path matters in zsh, where `log` alone is a command of the shell itself.
 
-A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.6.3`.
+A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.6.4`.
 
 - `provider` is `coderabbit`, `claude_console` or `muse`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
 - `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `paste`, `remove`, `waiting` and `renew`. `sign_in` is a press of one of the three buttons. `paste` is **Paste CodeRabbit Session…**: when it stored nothing, its code says why, such as `sign_in_expired` (or `no_sign_in` before an account is bound) for a session CodeRabbit refused or `different_account`, and the popover keeps its state; text that holds no session sends nothing and writes no line. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`. `renew` is a look for the new sign-in of **Renew Sign-In…**; a look that finds no session in Chrome ending later than the stored one writes no line, and neither does one that cannot read Chrome, unless that needs your permission.
