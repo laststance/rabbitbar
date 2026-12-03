@@ -220,6 +220,10 @@ enum ProviderOffer: Equatable {
     @Published private(set) var notice = ""
     /// The step the last press offered beside that sentence. It goes when the sentence goes.
     @Published private(set) var offer: ProviderOffer?
+    /// True while a press that found no sign-in waits for the owner to sign in in Chrome. The section then shows a
+    /// waiting line and a Cancel button in place of the provider's button, and the account appears without a second
+    /// press.
+    @Published private(set) var waitingForSignIn = false
     /// The moment countdowns are computed against: set when the popover opens and after each read.
     @Published private(set) var clock: Date
 
@@ -233,12 +237,18 @@ enum ProviderOffer: Equatable {
     private let openSettings: (URL) -> Bool
     private let version: String
     private let recordDiagnostic: (UsageReadDiagnostic) -> Void
+    /// How often the sign-in watch reads Chrome's cookie-file token.
+    private let signInPollInterval: TimeInterval
+    /// How long the sign-in watch waits for the owner before it gives up and shows the old step.
+    private let signInWaitLimit: TimeInterval
 
     private var task: Task<Void, Never>?
     private var press: Task<Void, Never>?
     private var lastReadEnded: Date?
     /// True only while `onShowRequested` runs: the popover it reopens keeps the notice of the press.
     private var reopening = false
+    /// The watch that waits for the owner's sign-in after a press found none; `nil` when none runs.
+    private var signInWatch: Task<Void, Never>?
 
     /// - Parameters:
     ///   - source: The owner of the provider's sign-ins.
@@ -253,7 +263,9 @@ enum ProviderOffer: Equatable {
          openInChrome: @escaping (URL) async -> ChromeOpening = UsageModel.openInChrome,
          openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
          version: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
-         recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { $0.log() }) {
+         recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { $0.log() },
+         signInPollInterval: TimeInterval = 2,
+         signInWaitLimit: TimeInterval = 5 * 60) {
         self.id = text.logName
         self.source = source
         self.text = text
@@ -262,6 +274,8 @@ enum ProviderOffer: Equatable {
         self.openSettings = openSettings
         self.version = version
         self.recordDiagnostic = recordDiagnostic
+        self.signInPollInterval = signInPollInterval
+        self.signInWaitLimit = signInWaitLimit
         clock = now()
     }
 
@@ -323,6 +337,9 @@ enum ProviderOffer: Equatable {
     /// - Returns: The press. Await it to observe when its result was applied.
     @discardableResult func connect() -> Task<Void, Never> {
         if let press { return press }
+        // A watch from a press that found no sign-in is already reading Chrome for this provider, so a re-press
+        // joins it rather than starting a second read.
+        if waitingForSignIn { return signInWatch ?? Task {} }
         let running = task
         // The click shows at once: a press that waits for a running read would otherwise look like no press.
         pressing = true
@@ -336,11 +353,19 @@ enum ProviderOffer: Equatable {
             let outcome = await source.connect(now: self.now())
             self.show(outcome.snapshot)
             self.log(outcome.events, trigger: .signIn, since: begun)
-            self.settle(outcome.result)
             self.lastReadEnded = self.now()
             self.pressing = false
             self.busy = false
             self.press = nil
+            // A press that found no sign-in opens the page in Chrome and watches for the owner to sign in there, so
+            // the account appears without a second press. A store with no cookie file to watch keeps the old step.
+            if case .noSignIn = outcome.result, await self.beginWaitingForSignIn() {
+                self.reopening = true
+                self.onShowRequested?()
+                self.reopening = false
+                return
+            }
+            self.settle(outcome.result)
             // The macOS prompt closed the popover; show the result without another click.
             self.reopening = true
             self.onShowRequested?()
@@ -348,6 +373,84 @@ enum ProviderOffer: Equatable {
         }
         press = started
         return started
+    }
+
+    /// Opens the provider's sign-in page in Chrome and starts a watch for the owner's sign-in. Called by
+    /// ``connect()`` when a press found no sign-in.
+    ///
+    /// - Returns: Whether a watch started. It does not when the cookie store has no file to watch (a dev run, or no
+    ///   Chrome), so the caller falls back to the old "sign in, then press again" step.
+    private func beginWaitingForSignIn() async -> Bool {
+        // The baseline is the store's token right after the press read no sign-in. A nil token means nothing to
+        // watch, so there is no point waiting.
+        guard let baseline = await source.signInStamp() else { return false }
+        waitingForSignIn = true
+        notice = ""
+        offer = nil
+        signInWatch = Task { [weak self] in
+            await self?.watchForSignIn(baseline: baseline)
+        }
+        return true
+    }
+
+    /// Reads Chrome's cookie-file token every ``signInPollInterval`` and, each time it changes, does one real read
+    /// to see whether the sign-in is there. It ends on the first read that stores an account or hits a problem, when
+    /// the owner cancels, or after ``signInWaitLimit``.
+    ///
+    /// The token read looks at file sizes and times only, so the loop touches no cookie and shows no Keychain
+    /// prompt between the owner's writes; a cookie is read only when Chrome has written something new.
+    private func watchForSignIn(baseline: String) async {
+        // Opening the page is best-effort: the owner can open it themselves, and the watch still catches the sign-in.
+        _ = await openInChrome(text.signInURL)
+        var seen: String? = baseline
+        // The wait is a real-time cap, so it reads a monotonic clock, not the model's injectable one.
+        let deadline = ContinuousClock.now + .seconds(signInWaitLimit)
+        while !Task.isCancelled, ContinuousClock.now < deadline {
+            try? await Task.sleep(nanoseconds: UInt64(signInPollInterval * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            let current = await source.signInStamp()
+            guard current != seen else { continue }
+            seen = current
+            // Chrome wrote something: one real read, logged like any press read, to see whether the sign-in is here.
+            let begun = DispatchTime.now().uptimeNanoseconds
+            let outcome = await source.connect(now: now())
+            guard !Task.isCancelled else { return }
+            show(outcome.snapshot)
+            log(outcome.events, trigger: .signIn, since: begun)
+            lastReadEnded = now()
+            // Chrome's write was not the sign-in MyUsage waits for, so keep watching.
+            if case .noSignIn = outcome.result { continue }
+            finishWaiting(settling: outcome.result)
+            return
+        }
+        if !Task.isCancelled { finishWaitingTimedOut() }
+    }
+
+    /// Ends the wait with a read's result: the section shows what the press came to, as after an ordinary press.
+    private func finishWaiting(settling result: ConnectResult?) {
+        waitingForSignIn = false
+        signInWatch = nil
+        settle(result)
+        reopening = true
+        onShowRequested?()
+        reopening = false
+    }
+
+    /// Ends the wait after the limit: the section shows the old step, so a later press still works.
+    private func finishWaitingTimedOut() {
+        waitingForSignIn = false
+        signInWatch = nil
+        notice = "MyUsage didn’t find a \(text.name) sign-in in Chrome. Sign in there, then press \(text.button)."
+        offer = .signIn
+    }
+
+    /// Stops waiting for a sign-in and clears the waiting line. Called by the section's Cancel button.
+    func cancelWaiting() {
+        signInWatch?.cancel()
+        signInWatch = nil
+        waitingForSignIn = false
+        notice = ""
+        offer = nil
     }
 
     /// Refresh, pressed by the owner.

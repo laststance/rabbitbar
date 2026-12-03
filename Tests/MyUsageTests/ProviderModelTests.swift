@@ -951,6 +951,168 @@ private final class DiagnosticSink {
         XCTAssertGreaterThan(height, 480)
     }
 
+    // MARK: Waiting for a sign-in after a press found none
+
+    /// Records the URLs a model opened in Chrome, so a waiting test can check the sign-in page opened.
+    private final class OpenedURLs {
+        var urls: [URL] = []
+    }
+
+    /// A model whose sign-in watch polls fast, for the waiting tests. `limit` caps how long it waits.
+    private func makeWaitingModel(_ source: ControlledSource, opened: OpenedURLs,
+                                  clock: ManualClock = ManualClock(), log: DiagnosticSink = DiagnosticSink(),
+                                  limit: TimeInterval = 5) -> ProviderModel {
+        ProviderModel(source: source, text: text, now: { clock.now },
+                      openInChrome: { opened.urls.append($0); return .opened },
+                      openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { log.entries.append($0) },
+                      signInPollInterval: 0.01, signInWaitLimit: limit)
+    }
+
+    /// The number of real cookie reads so far: one per `connect` in the source's call log.
+    private func connectReads(_ source: ControlledSource) -> Int {
+        source.calls.filter { $0 == "connect" }.count
+    }
+
+    // Value: protects=after a press finds no sign-in, the account appears once the owner signs in in Chrome, with
+    //   no second press; fails_when=the press ends at "sign in, then press again"; why_new=new waiting flow;
+    //   seam=signInStamp; no_claim=the real Chrome store
+    func testAPressWithNoSignInAddsTheAccountOnceChromeHasIt() async {
+        // Arrange
+        let source = ControlledSource()
+        source.setStamp("before")
+        let opened = OpenedURLs()
+        let model = makeWaitingModel(source, opened: opened)
+
+        // Act
+        model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+        await settle { model.waitingForSignIn }
+        // The owner signs in: Chrome writes its cookie files, so the token changes.
+        source.setStamp("after")
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["a"]),
+                                             result: .added(count: 1, overLimit: 0, unchecked: 0)))
+        await settle { !model.waitingForSignIn }
+
+        // Assert
+        XCTAssertEqual(model.notice, "Added 1 account.")
+        XCTAssertTrue(model.connected)
+        XCTAssertEqual(opened.urls, [self.text.signInURL])
+    }
+
+    // Value: protects=while waiting, MyUsage reads Chrome's cookies only after Chrome writes, not on every poll;
+    //   fails_when=the watch reads cookies on a timer; why_new=Safety; seam=signInStamp; no_claim=the real store
+    func testTheWatchReadsChromeOnlyAfterAWriteNotOnEveryPoll() async {
+        // Arrange
+        let source = ControlledSource()
+        source.setStamp("v1")
+        let opened = OpenedURLs()
+        let model = makeWaitingModel(source, opened: opened)
+
+        // Act
+        model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+        await settle { model.waitingForSignIn }
+        // Many poll intervals pass with the token unchanged.
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        // Assert
+        XCTAssertEqual(connectReads(source), 1, "Only the press read Chrome; the idle polls read no cookie.")
+        XCTAssertTrue(model.waitingForSignIn)
+    }
+
+    // Value: protects=a Chrome write that is not the sign-in does not end the wait; fails_when=any write ends it;
+    //   why_new=new waiting flow; seam=signInStamp; no_claim=the real store
+    func testAnUnrelatedChromeWriteKeepsTheWaitGoing() async {
+        // Arrange
+        let source = ControlledSource()
+        source.setStamp("v1")
+        let opened = OpenedURLs()
+        let model = makeWaitingModel(source, opened: opened)
+
+        // Act
+        model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+        await settle { model.waitingForSignIn }
+        source.setStamp("v2")
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+
+        // Assert
+        await settle { connectReads(source) == 2 }
+        XCTAssertTrue(model.waitingForSignIn, "A write without the sign-in left the wait running.")
+    }
+
+    // Value: protects=Cancel stops the wait and reads Chrome no more; fails_when=the watch keeps reading after
+    //   Cancel; why_new=new waiting flow; seam=signInStamp; no_claim=the real store
+    func testCancelStopsTheWaitAndReadsChromeNoMore() async {
+        // Arrange
+        let source = ControlledSource()
+        source.setStamp("v1")
+        let opened = OpenedURLs()
+        let model = makeWaitingModel(source, opened: opened)
+        model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+        await settle { model.waitingForSignIn }
+
+        // Act
+        model.cancelWaiting()
+        source.setStamp("v2")
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        // Assert
+        XCTAssertFalse(model.waitingForSignIn)
+        XCTAssertEqual(model.notice, "")
+        XCTAssertEqual(connectReads(source), 1, "No cookie was read after Cancel.")
+    }
+
+    // Value: protects=a store with nothing to watch keeps the old step; fails_when=a dev run or a Mac without
+    //   Chrome spins a watch that never detects anything; why_new=new waiting flow; seam=signInStamp; no_claim=none
+    func testAPressWithNothingToWatchKeepsTheOldStep() async {
+        // Arrange
+        let source = ControlledSource()
+        // No stamp set: signInStamp() is nil, as for a dev run or a Mac without Chrome.
+        let opened = OpenedURLs()
+        let model = makeWaitingModel(source, opened: opened)
+
+        // Act
+        model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+        await settle { !model.notice.isEmpty }
+
+        // Assert
+        XCTAssertFalse(model.waitingForSignIn)
+        XCTAssertEqual(model.notice, "No Fake Provider sign-in was found in Chrome. Sign in there, then press Add Account.")
+        XCTAssertEqual(model.offer, .signIn)
+        XCTAssertEqual(opened.urls, [], "Nothing to watch, so the page was not opened.")
+    }
+
+    // Value: protects=after the limit with no sign-in, the section shows the old step; fails_when=it waits
+    //   forever; why_new=new waiting flow; seam=signInStamp; no_claim=the real store
+    func testTheWaitEndsWithTheOldStepAfterTheLimit() async {
+        // Arrange
+        let source = ControlledSource()
+        source.setStamp("v1")
+        let opened = OpenedURLs()
+        let model = makeWaitingModel(source, opened: opened, limit: 0.05)
+
+        // Act
+        model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+        // The timeout sets the offered step, which is nil while the model waits, so it marks the end without a race.
+        await settle { model.offer == .signIn }
+
+        // Assert
+        XCTAssertFalse(model.waitingForSignIn)
+        XCTAssertEqual(model.notice, "MyUsage didn’t find a Fake Provider sign-in in Chrome. Sign in there, then press Add Account.")
+    }
+
     /// Lays the popover out off screen and returns the height it settles at.
     ///
     /// It is not `async`: SwiftUI measures the sections over a few turns of the run loop, and the run loop can
