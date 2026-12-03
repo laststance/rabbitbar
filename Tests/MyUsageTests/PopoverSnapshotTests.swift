@@ -263,6 +263,15 @@ import XCTest
         while !awaiting.models[0].waitingForSignIn { await Task.yield() }
         try snapshot(ready, hub: awaiting, named: "33-providers-waiting-for-sign-in", in: folder)
 
+        // Act: the same wait beside an account already shown, where the link to the Console keeps a row of its own.
+        let (awaitingBeside, besideConsole, _) = await makeHub(console: [consoleCards[0]])
+        besideConsole.setStamp("before")
+        await pressButton(of: awaitingBeside.models[0], source: besideConsole,
+                          showing: ProviderSnapshot(cards: [consoleCards[0]], problems: [:], connected: true),
+                          result: .noSignIn)
+        while !awaitingBeside.models[0].waitingForSignIn { await Task.yield() }
+        try snapshot(ready, hub: awaitingBeside, named: "34-providers-waiting-beside-an-account", in: folder)
+
         // Act: eight accounts on a screen 700 pt high, where the sections scroll under the title.
         let many = (1...8).map { index -> QuotaCard in
             var card = consoleCards[index % 2]
@@ -298,6 +307,6 @@ import XCTest
 
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 33)
+        XCTAssertEqual(written.count, 34)
     }
 }

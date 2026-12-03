@@ -127,9 +127,10 @@ struct ProviderSection: View {
         appearance.showsLinks && model.text.dashboardURL != nil && model.connected && model.offer == nil
     }
 
-    /// Whether the link is drawn in the row of the quiet button beside the cards.
+    /// Whether the link is drawn in the row of the quiet button beside the cards. While the section waits for a
+    /// sign-in that row is not drawn, so the link has a row of its own.
     private var linkSharesTheButtonRow: Bool {
-        model.offersButton && model.connected && !model.cards.isEmpty
+        model.offersButton && model.connected && !model.cards.isEmpty && !model.waitingForSignIn
     }
 
     private var dashboardLink: some View {

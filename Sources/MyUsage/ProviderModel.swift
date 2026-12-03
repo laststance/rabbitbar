@@ -339,7 +339,18 @@ enum ProviderOffer: Equatable {
         if let press { return press }
         // A watch from a press that found no sign-in is already reading Chrome for this provider, so a re-press
         // joins it rather than starting a second read.
-        if waitingForSignIn { return signInWatch ?? Task {} }
+        if let signInWatch { return signInWatch }
+        return startPress(forWatch: false)
+    }
+
+    /// Reads the sign-ins from Chrome as the section's press: it waits for a running refresh, and while it runs a
+    /// refresh joins it, a removal waits for it and the … menu's items are off. Called by ``connect()`` for the
+    /// owner's press, and by ``watchForSignIn(baseline:)`` each time Chrome has written its cookie files.
+    ///
+    /// - Parameter forWatch: Whether the sign-in watch started the read. Its result then keeps the wait going or
+    ///   ends it. An owner's press that finds no sign-in starts the wait instead.
+    /// - Returns: The press. Await it to observe when its result was applied.
+    private func startPress(forWatch: Bool) -> Task<Void, Never> {
         let running = task
         // The click shows at once: a press that waits for a running read would otherwise look like no press.
         pressing = true
@@ -348,7 +359,12 @@ enum ProviderOffer: Equatable {
         let started = Task { [weak self, source] in
             await running?.value
             guard let self else { return }
+            defer { self.press = nil }
             self.pressWaits = false
+            // The watch's baseline is taken before the read, so a sign-in Chrome saves while the read runs still
+            // changes the token the watch compares against. The watch takes its own token before each of its reads.
+            var baseline: String?
+            if !forWatch { baseline = await source.signInStamp() }
             let begun = DispatchTime.now().uptimeNanoseconds
             let outcome = await source.connect(now: self.now())
             self.show(outcome.snapshot)
@@ -356,10 +372,18 @@ enum ProviderOffer: Equatable {
             self.lastReadEnded = self.now()
             self.pressing = false
             self.busy = false
-            self.press = nil
+            if forWatch {
+                // Cancel while the read ran: its accounts are shown above, and the wait stays ended.
+                guard self.waitingForSignIn else { return }
+                // Chrome's write was not the sign-in MyUsage waits for, so the watch keeps going.
+                if case .noSignIn = outcome.result { return }
+                self.finishWaiting(settling: outcome.result)
+                return
+            }
             // A press that found no sign-in opens the page in Chrome and watches for the owner to sign in there, so
             // the account appears without a second press. A store with no cookie file to watch keeps the old step.
-            if case .noSignIn = outcome.result, await self.beginWaitingForSignIn() {
+            if case .noSignIn = outcome.result, let baseline {
+                self.beginWaitingForSignIn(baseline: baseline)
                 self.reopening = true
                 self.onShowRequested?()
                 self.reopening = false
@@ -375,27 +399,17 @@ enum ProviderOffer: Equatable {
         return started
     }
 
-    /// Opens the provider's sign-in page in Chrome and starts a watch for the owner's sign-in. Called by
-    /// ``connect()`` when a press found no sign-in.
+    /// Shows the waiting line and starts the watch for the owner's sign-in. Called by the owner's press when it found
+    /// no sign-in and the cookie store had a file to watch.
     ///
-    /// - Returns: Whether a watch started. It does not when the cookie store has no file to watch (a dev run, or no
-    ///   Chrome), so the caller falls back to the old "sign in, then press again" step.
-    private func beginWaitingForSignIn() async -> Bool {
-        // Claim the waiting state before the await below, so a second press during that suspension is turned away by
-        // connect()'s guard rather than starting a second read and a second, orphaned watch.
+    /// - Parameter baseline: The store's token from before the press read Chrome.
+    private func beginWaitingForSignIn(baseline: String) {
         waitingForSignIn = true
         notice = ""
         offer = nil
-        // The baseline is the store's token right after the press read no sign-in. A nil token means nothing to
-        // watch, so the state is given back and the caller shows the old step.
-        guard let baseline = await source.signInStamp() else {
-            waitingForSignIn = false
-            return false
-        }
         signInWatch = Task { [weak self] in
             await self?.watchForSignIn(baseline: baseline)
         }
-        return true
     }
 
     /// Reads Chrome's cookie-file token every ``signInPollInterval`` and, each time it changes, does one real read
@@ -416,17 +430,11 @@ enum ProviderOffer: Equatable {
             let current = await source.signInStamp()
             guard current != seen else { continue }
             seen = current
-            // Chrome wrote something: one real read, logged like any press read, to see whether the sign-in is here.
-            let begun = DispatchTime.now().uptimeNanoseconds
-            let outcome = await source.connect(now: now())
-            guard !Task.isCancelled else { return }
-            show(outcome.snapshot)
-            log(outcome.events, trigger: .signIn, since: begun)
-            lastReadEnded = now()
-            // Chrome's write was not the sign-in MyUsage waits for, so keep watching.
-            if case .noSignIn = outcome.result { continue }
-            finishWaiting(settling: outcome.result)
-            return
+            // Chrome wrote something: one read, run as a press so that it never overlaps a refresh or a removal. It
+            // is its own task, so Cancel does not stop it halfway: what it stores is shown.
+            await startPress(forWatch: true).value
+            // That read ended the wait, or Cancel did while it ran.
+            guard !Task.isCancelled, waitingForSignIn else { return }
         }
         if !Task.isCancelled { finishWaitingTimedOut() }
     }
