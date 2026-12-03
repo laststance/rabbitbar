@@ -133,8 +133,8 @@ struct PopoverView: View {
                     get: { model.loginEnabled },
                     set: { model.toggleLogin($0) }
                 ))
-                // The gauge in the menu bar dims while a sign-in has ended (issue #3).
-                Toggle("Dim Icon When a Sign-In Ends", isOn: $appearance.dimsIcon)
+                // The rabbit in the menu bar carries a dot while a sign-in has ended (issue #3).
+                Toggle("Badge Icon When a Sign-In Ends", isOn: $appearance.badgesIcon)
                 // One item per stored account of the further providers, to forget it.
                 let removable = hub.models.flatMap { provider in provider.removals.map { (provider, $0) } }
                 if !removable.isEmpty {

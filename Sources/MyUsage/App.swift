@@ -16,6 +16,9 @@ import SwiftUI
     private var appearanceSink: AnyCancellable?
     /// Keeps the menu bar item's look in step with the sign-ins and the owner's choice, as ``MenuBarIcon`` decides.
     private var itemLookSink: AnyCancellable?
+    /// The rabbit in the menu bar, plain and with the dot of an ended sign-in, as ``MenuBarIcon`` draws them. Made
+    /// once, so that a change of look only swaps the image.
+    private let rabbit = (plain: MenuBarIcon.image(badged: false), badged: MenuBarIcon.image(badged: true))
     private var terminationSignal: DispatchSourceSignal?
     /// The global monitor that closes the popover on a click outside MyUsage. It exists only while the popover
     /// is shown.
@@ -25,11 +28,9 @@ import SwiftUI
         NSApp.setActivationPolicy(.accessory)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         guard let button = item.button else { return }
-        // A gauge, because the app shows several allowances, not CodeRabbit alone.
-        let gauge = NSImage(systemSymbolName: "gauge.with.needle", accessibilityDescription: nil)
-        gauge?.isTemplate = true
-        button.image = gauge
-        if gauge == nil { button.title = "%" }
+        // The rabbit of the first version, which the owner asked for again on 2026-12-03.
+        button.image = rabbit.plain
+        if rabbit.plain == nil { button.title = "🐇" }
         button.toolTip = "MyUsage"
         button.setAccessibilityLabel("MyUsage")
         button.action = #selector(togglePopover)
@@ -158,8 +159,8 @@ import SwiftUI
         terminationSignal = source
     }
 
-    /// Dims the gauge while a sign-in has ended and names which in its tooltip, as ``MenuBarIcon`` decides (issue
-    /// #3). Called once by ``applicationDidFinishLaunching(_:)``.
+    /// Puts a dot on the rabbit while a sign-in has ended and names which in its tooltip, as ``MenuBarIcon`` decides
+    /// (issue #3). Called once by ``applicationDidFinishLaunching(_:)``.
     ///
     /// The models announce a change before they make it, so the look is decided on the next turn of the main queue,
     /// once the change is in place.
@@ -178,9 +179,10 @@ import SwiftUI
              snapshot: ProviderSnapshot(cards: provider.cards, problems: provider.problems, connected: provider.connected))
         }
         let look = MenuBarIcon.look(codeRabbit: model.state, providers: providers,
-                                    dimsWhenASignInEnds: appearance.dimsIcon)
-        // AppKit's own dimming of a status item: the gauge stays a button that opens the popover.
-        button.appearsDisabled = look.dimmed
+                                    badgesWhenASignInEnds: appearance.badgesIcon)
+        // A dot, not AppKit's dimming of the item, which made it look disabled (owner, 2026-12-03). The image is
+        // swapped only when the look changes, because the models announce every step of a read.
+        if let image = look.badged ? rabbit.badged : rabbit.plain, button.image !== image { button.image = image }
         button.toolTip = look.toolTip
     }
 
@@ -341,20 +343,29 @@ enum PopoverDismissal {
     }
 }
 
-/// Decides how MyUsage's menu bar item looks: the gauge, dimmed while a sign-in has ended, and a tooltip that names
-/// the sign-ins that ended.
+/// Decides how MyUsage's menu bar item looks: the rabbit of the first version, with a dot while a sign-in has ended,
+/// and a tooltip that names the sign-ins that ended.
 ///
 /// It exists for issue #3: the owner sees without opening the popover that a sign-in needs them, and nothing is
-/// posted as a notification. `AppDelegate` asks it whenever the CodeRabbit model, a further provider or the … menu's
-/// Dim Icon When a Sign-In Ends changes, and only applies the answer.
+/// posted as a notification. Up to 1.6.3 the item was a gauge that AppKit dimmed instead, and a dimmed item looks
+/// disabled (owner, 2026-12-03). `AppDelegate` asks it whenever the CodeRabbit model, a further provider or the …
+/// menu's Badge Icon When a Sign-In Ends changes, and only applies the answer.
 enum MenuBarIcon {
     /// What the item shows.
     struct Look: Equatable {
-        /// Whether the gauge is drawn dimmed.
-        let dimmed: Bool
+        /// Whether the rabbit carries the dot of an ended sign-in.
+        let badged: Bool
         /// The item's tooltip.
         let toolTip: String
     }
+
+    /// The SF Symbol of the item: the rabbit of the first version.
+    static let symbolName = "hare.fill"
+    /// The dot's diameter, in points. With its clear ring it fits the empty corner above the rabbit's head and cuts
+    /// only the tip of an ear.
+    static let dotDiameter: CGFloat = 5
+    /// The clear ring between the dot and the rabbit, in points.
+    static let dotGap: CGFloat = 1.25
 
     /// The look of the item for what the models hold.
     ///
@@ -365,14 +376,14 @@ enum MenuBarIcon {
     /// - Parameters:
     ///   - codeRabbit: The CodeRabbit model's state.
     ///   - providers: Each further provider's name and what it has on record, in the popover's order.
-    ///   - dimsWhenASignInEnds: The owner's choice in the … menu. When it is off the item always looks the same.
-    /// - Returns: The plain gauge with the tooltip "MyUsage" when no sign-in ended or the choice is off. Otherwise the
-    ///   dimmed gauge, with a second tooltip line such as "Sign-in ended: CodeRabbit and Muse"; a provider with
+    ///   - badgesWhenASignInEnds: The owner's choice in the … menu. When it is off the item always looks the same.
+    /// - Returns: The plain rabbit with the tooltip "MyUsage" when no sign-in ended or the choice is off. Otherwise the
+    ///   rabbit with its dot, with a second tooltip line such as "Sign-in ended: CodeRabbit and Muse"; a provider with
     ///   several cards names each account whose sign-in ended by its card's title.
     static func look(codeRabbit: UsageState, providers: [(name: String, snapshot: ProviderSnapshot)],
-                     dimsWhenASignInEnds: Bool) -> Look {
-        let plain = Look(dimmed: false, toolTip: "MyUsage")
-        guard dimsWhenASignInEnds else { return plain }
+                     badgesWhenASignInEnds: Bool) -> Look {
+        let plain = Look(badged: false, toolTip: "MyUsage")
+        guard badgesWhenASignInEnds else { return plain }
         var ended = codeRabbit == .signInExpired ? ["CodeRabbit"] : []
         for (name, snapshot) in providers {
             let endedCards = snapshot.cards.filter { snapshot.problems[$0.id] == .signInEnded }
@@ -384,7 +395,37 @@ enum MenuBarIcon {
             }
         }
         guard !ended.isEmpty else { return plain }
-        return Look(dimmed: true, toolTip: "MyUsage\nSign-in ended: \(list(ended))")
+        return Look(badged: true, toolTip: "MyUsage\nSign-in ended: \(list(ended))")
+    }
+
+    /// The rabbit as a template image, which the menu bar tints for its light or dark look and for a press.
+    ///
+    /// `AppDelegate` makes both images once, at launch. The dot is knocked out of the rabbit's top-right corner with
+    /// a clear ring around it, as SF Symbols draw their badges, so that the image stays one colour the menu bar can
+    /// tint.
+    ///
+    /// - Parameter badged: Whether to draw the dot of an ended sign-in.
+    /// - Returns: The image at the symbol's own size, or `nil` when macOS has no symbol of that name.
+    static func image(badged: Bool) -> NSImage? {
+        guard let size = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?.size else { return nil }
+        // Drawn whenever the menu bar draws the item, at the scale of its screen.
+        let image = NSImage(size: size, flipped: false) { rect in
+            guard let symbol = NSImage(systemSymbolName: Self.symbolName, accessibilityDescription: nil),
+                  let context = NSGraphicsContext.current?.cgContext else { return false }
+            symbol.draw(in: rect)
+            // The plain rabbit is complete; the badged one gets its dot in the top-right corner.
+            guard badged else { return true }
+            let dot = CGRect(x: rect.maxX - Self.dotDiameter, y: rect.maxY - Self.dotDiameter,
+                             width: Self.dotDiameter, height: Self.dotDiameter)
+            context.setBlendMode(.clear)
+            context.fillEllipse(in: dot.insetBy(dx: -Self.dotGap, dy: -Self.dotGap))
+            context.setBlendMode(.normal)
+            context.setFillColor(NSColor.black.cgColor)
+            context.fillEllipse(in: dot)
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 
     /// Joins names as an English sentence does: "A", "A and B", "A, B and C".

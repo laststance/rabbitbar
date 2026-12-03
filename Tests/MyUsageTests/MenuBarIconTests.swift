@@ -1,31 +1,48 @@
+import AppKit
 import XCTest
 @testable import MyUsage
 
-/// The gauge in the menu bar while a sign-in has ended (issue #3): when it is dimmed, what its tooltip names, and the
-/// … menu's choice that turns the dimming off.
+/// The rabbit in the menu bar and its dot while a sign-in has ended (issue #3): when the dot shows, what the tooltip
+/// names, the … menu's choice that turns the dot off, and the two images the item shows.
 @MainActor final class MenuBarIconTests: XCTestCase {
     /// A card of an obviously fake account, with no rows.
     private func card(_ id: String, title: String) -> QuotaCard {
         QuotaCard(id: id, title: title, badge: nil, lines: [], retrieved: Date(timeIntervalSince1970: 1_796_000_000))
     }
 
-    // Value: protects=the owner sees in the menu bar that the CodeRabbit sign-in has ended; fails_when=the gauge is
-    //   not dimmed, or the tooltip does not name CodeRabbit, while its sign-in has ended; why_new=the dimmed gauge is
-    //   new (#3); seam=MenuBarIcon.look; no_claim=how AppKit draws a dimmed status item
-    func testTheGaugeIsDimmedAndNamesCodeRabbitWhileItsSignInHasEnded() {
+    /// The opacity of each pixel of an image drawn at twice its size in points, as on a Retina screen: the top row
+    /// first, each row from left to right.
+    private func opacities(of image: NSImage) -> [[CGFloat]] {
+        let width = Int(image.size.width * 2), height = Int(image.size.height * 2)
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
+                                      samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                      bytesPerRow: 0, bitsPerPixel: 0)!
+        bitmap.size = image.size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+        image.draw(in: NSRect(origin: .zero, size: image.size))
+        NSGraphicsContext.restoreGraphicsState()
+        return (0..<height).map { y in (0..<width).map { x in bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0 } }
+    }
+
+    // Value: protects=the owner sees in the menu bar that the CodeRabbit sign-in has ended; fails_when=the rabbit
+    //   has no dot, or the tooltip does not name CodeRabbit, while its sign-in has ended; why_new=the dot replaces
+    //   the dimming of #3 (owner, 2026-12-03); seam=MenuBarIcon.look; no_claim=how AppKit draws the item
+    func testTheRabbitGetsItsDotAndNamesCodeRabbitWhileItsSignInHasEnded() {
         // Arrange
         let state = UsageState.signInExpired
 
         // Act
-        let look = MenuBarIcon.look(codeRabbit: state, providers: [], dimsWhenASignInEnds: true)
+        let look = MenuBarIcon.look(codeRabbit: state, providers: [], badgesWhenASignInEnds: true)
 
         // Assert
-        XCTAssertEqual(look, MenuBarIcon.Look(dimmed: true, toolTip: "MyUsage\nSign-in ended: CodeRabbit"))
+        XCTAssertEqual(look, MenuBarIcon.Look(badged: true, toolTip: "MyUsage\nSign-in ended: CodeRabbit"))
     }
 
-    // Value: protects=the gauge looks as always while every sign-in reads; fails_when=a working sign-in dims the
-    //   gauge or changes its tooltip; why_new=the dimmed gauge is new (#3); seam=MenuBarIcon.look; no_claim=AppKit
-    func testTheGaugeStaysPlainWhileEverySignInReads() {
+    // Value: protects=the rabbit looks as always while every sign-in reads; fails_when=a working sign-in puts the
+    //   dot on the rabbit or changes its tooltip; why_new=the dot replaces the dimming of #3; seam=MenuBarIcon.look;
+    //   no_claim=AppKit
+    func testTheRabbitStaysPlainWhileEverySignInReads() {
         // Arrange
         let console = ProviderSnapshot(cards: [card("fake-org-1", title: "fake-owner@example.invalid"),
                                                card("fake-org-2", title: "fake-second@example.invalid")],
@@ -34,16 +51,16 @@ import XCTest
 
         // Act
         let look = MenuBarIcon.look(codeRabbit: .ready, providers: [("Claude Console", console), ("Muse", muse)],
-                                    dimsWhenASignInEnds: true)
+                                    badgesWhenASignInEnds: true)
 
         // Assert
-        XCTAssertEqual(look, MenuBarIcon.Look(dimmed: false, toolTip: "MyUsage"))
+        XCTAssertEqual(look, MenuBarIcon.Look(badged: false, toolTip: "MyUsage"))
     }
 
-    // Value: protects=only an ended sign-in dims the gauge, so it keeps its meaning; fails_when=a network failure,
-    //   a changed format or a Keychain that kept a sign-in back dims it; why_new=the dimmed gauge is new (#3);
-    //   seam=MenuBarIcon.look; no_claim=what the cards say about those problems
-    func testACardThatCouldNotBeRefreshedForAnotherReasonLeavesTheGaugePlain() {
+    // Value: protects=only an ended sign-in puts the dot on the rabbit, so the dot keeps its meaning; fails_when=a
+    //   network failure, a changed format or a Keychain that kept a sign-in back shows the dot; why_new=the dot
+    //   replaces the dimming of #3; seam=MenuBarIcon.look; no_claim=what the cards say about those problems
+    func testACardThatCouldNotBeRefreshedForAnotherReasonLeavesTheRabbitPlain() {
         // Arrange
         let console = ProviderSnapshot(cards: [card("fake-org-1", title: "fake-owner@example.invalid"),
                                                card("fake-org-2", title: "fake-second@example.invalid")],
@@ -54,24 +71,24 @@ import XCTest
 
         // Act
         let look = MenuBarIcon.look(codeRabbit: .offline, providers: [("Claude Console", console), ("Muse", muse)],
-                                    dimsWhenASignInEnds: true)
+                                    badgesWhenASignInEnds: true)
 
         // Assert
-        XCTAssertEqual(look, MenuBarIcon.Look(dimmed: false, toolTip: "MyUsage"))
+        XCTAssertEqual(look, MenuBarIcon.Look(badged: false, toolTip: "MyUsage"))
     }
 
     // Value: protects=a CodeRabbit sign-in that was never found does not read as one that ended; fails_when=the
-    //   state after a first press that found nothing dims the gauge; why_new=the dimmed gauge is new (#3);
+    //   state after a first press that found nothing shows the dot; why_new=the dot replaces the dimming of #3;
     //   seam=MenuBarIcon.look; no_claim=the popover's own sentence for that state
-    func testACodeRabbitSignInThatWasNeverFoundLeavesTheGaugePlain() {
+    func testACodeRabbitSignInThatWasNeverFoundLeavesTheRabbitPlain() {
         // Arrange
         let state = UsageState.noSignIn
 
         // Act
-        let look = MenuBarIcon.look(codeRabbit: state, providers: [], dimsWhenASignInEnds: true)
+        let look = MenuBarIcon.look(codeRabbit: state, providers: [], badgesWhenASignInEnds: true)
 
         // Assert
-        XCTAssertEqual(look, MenuBarIcon.Look(dimmed: false, toolTip: "MyUsage"))
+        XCTAssertEqual(look, MenuBarIcon.Look(badged: false, toolTip: "MyUsage"))
     }
 
     // Value: protects=with several Console accounts the tooltip says which one to sign in to again;
@@ -85,10 +102,10 @@ import XCTest
 
         // Act
         let look = MenuBarIcon.look(codeRabbit: .ready, providers: [("Claude Console", console)],
-                                    dimsWhenASignInEnds: true)
+                                    badgesWhenASignInEnds: true)
 
         // Assert
-        XCTAssertEqual(look, MenuBarIcon.Look(dimmed: true,
+        XCTAssertEqual(look, MenuBarIcon.Look(badged: true,
                                               toolTip: "MyUsage\nSign-in ended: Claude Console (fake-second@example.invalid)"))
     }
 
@@ -101,10 +118,10 @@ import XCTest
                                     connected: true)
 
         // Act
-        let look = MenuBarIcon.look(codeRabbit: .ready, providers: [("Muse", muse)], dimsWhenASignInEnds: true)
+        let look = MenuBarIcon.look(codeRabbit: .ready, providers: [("Muse", muse)], badgesWhenASignInEnds: true)
 
         // Assert
-        XCTAssertEqual(look, MenuBarIcon.Look(dimmed: true, toolTip: "MyUsage\nSign-in ended: Muse"))
+        XCTAssertEqual(look, MenuBarIcon.Look(badged: true, toolTip: "MyUsage\nSign-in ended: Muse"))
     }
 
     // Value: protects=every ended sign-in is named, in the order of the popover's sections; fails_when=one is left
@@ -120,31 +137,78 @@ import XCTest
         // Act
         let look = MenuBarIcon.look(codeRabbit: .signInExpired,
                                     providers: [("Claude Console", console), ("Muse", muse)],
-                                    dimsWhenASignInEnds: true)
+                                    badgesWhenASignInEnds: true)
 
         // Assert
-        XCTAssertEqual(look, MenuBarIcon.Look(dimmed: true,
+        XCTAssertEqual(look, MenuBarIcon.Look(badged: true,
                                               toolTip: "MyUsage\nSign-in ended: CodeRabbit, Claude Console and Muse"))
     }
 
-    // Value: protects=an owner who turned the dimming off keeps the gauge that always looks the same, the rule of
-    //   2026-11-27; fails_when=the gauge dims or the tooltip changes with the choice off; why_new=the choice is new
+    // Value: protects=an owner who turned the dot off keeps the rabbit that always looks the same, the rule of
+    //   2026-11-27; fails_when=the dot shows or the tooltip changes with the choice off; why_new=the choice is new
     //   (#3); seam=MenuBarIcon.look; no_claim=the menu item that sets it
-    func testTurningTheChoiceOffKeepsThePlainGaugeWhileASignInHasEnded() {
+    func testTurningTheChoiceOffKeepsThePlainRabbitWhileASignInHasEnded() {
         // Arrange
         let state = UsageState.signInExpired
 
         // Act
-        let look = MenuBarIcon.look(codeRabbit: state, providers: [], dimsWhenASignInEnds: false)
+        let look = MenuBarIcon.look(codeRabbit: state, providers: [], badgesWhenASignInEnds: false)
 
         // Assert
-        XCTAssertEqual(look, MenuBarIcon.Look(dimmed: false, toolTip: "MyUsage"))
+        XCTAssertEqual(look, MenuBarIcon.Look(badged: false, toolTip: "MyUsage"))
     }
 
-    // Value: protects=a new installation dims the gauge when a sign-in ends without the owner looking for the
+    // Value: protects=the menu bar shows the rabbit of the first version, as the owner asked on 2026-12-03;
+    //   fails_when=the item draws another symbol, the rabbit at another size, or an image the menu bar cannot tint;
+    //   why_new=the rabbit replaces the gauge; seam=MenuBarIcon.image; no_claim=where the menu bar puts the item
+    func testTheMenuBarItemIsTheRabbitOfTheFirstVersion() throws {
+        // Arrange
+        let hare = try XCTUnwrap(NSImage(systemSymbolName: "hare.fill", accessibilityDescription: nil))
+
+        // Act
+        let rabbit = try XCTUnwrap(MenuBarIcon.image(badged: false))
+
+        // Assert
+        XCTAssertTrue(rabbit.isTemplate)
+        XCTAssertEqual(rabbit.size, hare.size)
+        let differing = zip(opacities(of: rabbit).joined(), opacities(of: hare).joined()).filter { abs($0 - $1) > 0.01 }
+        XCTAssertEqual(differing.count, 0)
+    }
+
+    // Value: protects=an ended sign-in shows as a dot on the rabbit, and the rabbit is not dimmed; fails_when=the
+    //   dot is missing or elsewhere, or the rest of the rabbit is drawn fainter or cut; why_new=the dot replaces the
+    //   dimming, which looked disabled (owner, 2026-12-03); seam=MenuBarIcon.image; no_claim=AppKit's tint
+    func testAnEndedSignInPutsADotInTheTopRightCornerAndLeavesTheRestOfTheRabbitAsItIs() throws {
+        // Arrange
+        let plain = opacities(of: try XCTUnwrap(MenuBarIcon.image(badged: false)))
+
+        // Act
+        let badgedImage = try XCTUnwrap(MenuBarIcon.image(badged: true))
+        let badged = opacities(of: badgedImage)
+
+        // Assert
+        XCTAssertTrue(badgedImage.isTemplate)
+        let width = badged[0].count
+        // The dot's centre lies 5 pixels (2.5 points) in from the right and top edges: solid with the dot only.
+        XCTAssertEqual(badged[5][width - 5], 1, accuracy: 0.01)
+        XCTAssertEqual(plain[5][width - 5], 0, accuracy: 0.01)
+        // 6.5 pixels left of that centre lies the clear ring between the dot and the rabbit.
+        XCTAssertEqual(badged[5][width - 12], 0, accuracy: 0.01)
+        // Farther than 9 pixels from the centre, past the dot and its ring, every pixel is the plain rabbit's.
+        var differing = 0
+        for (y, row) in badged.enumerated() {
+            for (x, opacity) in row.enumerated()
+            where hypot(Double(x) + 0.5 - Double(width - 5), Double(y) + 0.5 - 5) > 9 && abs(opacity - plain[y][x]) > 0.01 {
+                differing += 1
+            }
+        }
+        XCTAssertEqual(differing, 0)
+    }
+
+    // Value: protects=a new installation shows the dot when a sign-in ends without the owner looking for the
     //   choice; fails_when=the choice starts off; why_new=the choice is new (#3); seam=the preferences;
     //   no_claim=the menu item
-    func testANewInstallationDimsTheGaugeWhenASignInEnds() {
+    func testANewInstallationBadgesTheRabbitWhenASignInEnds() {
         // Arrange
         let defaults = isolatedDefaults()
 
@@ -152,23 +216,38 @@ import XCTest
         let appearance = PopoverAppearance(defaults: defaults)
 
         // Assert
-        XCTAssertTrue(appearance.dimsIcon)
+        XCTAssertTrue(appearance.badgesIcon)
     }
 
-    // Value: protects=the owner's choice to keep the gauge plain survives a relaunch; fails_when=the choice is not
+    // Value: protects=the owner's choice to keep the rabbit plain survives a relaunch; fails_when=the choice is not
     //   saved, or is read back under another key; why_new=the choice is new (#3); seam=the preferences;
     //   no_claim=the menu item
-    func testTurningTheDimmingOffLastsAcrossARelaunch() {
+    func testTurningTheDotOffLastsAcrossARelaunch() {
         // Arrange
         let defaults = isolatedDefaults()
         let chosen = PopoverAppearance(defaults: defaults)
 
         // Act
-        chosen.dimsIcon = false
+        chosen.badgesIcon = false
         let relaunched = PopoverAppearance(defaults: defaults)
 
         // Assert
-        XCTAssertFalse(relaunched.dimsIcon)
+        XCTAssertFalse(relaunched.badgesIcon)
         XCTAssertEqual(defaults.object(forKey: "popover-dims-icon-v1") as? Bool, false)
+    }
+
+    // Value: protects=an owner who turned the dimming off before 1.6.4 gets no dot either; fails_when=the dot's
+    //   choice is read under a new key, so the earlier choice is lost; why_new=the dot replaces the dimming (owner,
+    //   2026-12-03); seam=the preferences; no_claim=the menu item
+    func testTheChoiceMadeForTheDimmingCarriesOverToTheDot() {
+        // Arrange
+        let defaults = isolatedDefaults()
+        defaults.set(false, forKey: "popover-dims-icon-v1")
+
+        // Act
+        let appearance = PopoverAppearance(defaults: defaults)
+
+        // Assert
+        XCTAssertFalse(appearance.badgesIcon)
     }
 }
