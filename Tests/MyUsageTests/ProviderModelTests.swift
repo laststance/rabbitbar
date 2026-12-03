@@ -1139,6 +1139,117 @@ private final class DiagnosticSink {
         XCTAssertEqual(model.notice, "MyUsage didn’t find a Fake Provider sign-in in Chrome. Sign in there, then press Add Account.")
     }
 
+    // Value: protects=an account the watch's read stored shows even when the owner pressed Cancel while that read
+    //   ran; fails_when=Cancel drops the read's result, so the stored account stays hidden and no refresh reads it;
+    //   why_new=CodeRabbit CLI review of #48; seam=signInStamp; no_claim=the real store
+    func testCancelDuringAWatchReadStillShowsTheAccountItStored() async {
+        // Arrange
+        let source = ControlledSource()
+        source.setStamp("v1")
+        let opened = OpenedURLs()
+        let model = makeWaitingModel(source, opened: opened)
+        model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+        await settle { model.waitingForSignIn }
+        source.setStamp("v2")
+        await settle { source.pendingConnects == 1 }
+
+        // Act: Cancel while the watch reads Chrome, then the read stores the account.
+        model.cancelWaiting()
+        source.finishConnect(ProviderOutcome(snapshot: connected(["a"]),
+                                             result: .added(count: 1, overLimit: 0, unchecked: 0)))
+        await settle { model.connected }
+
+        // Assert
+        XCTAssertEqual(model.cards.map(\.id), ["a"])
+        XCTAssertFalse(model.waitingForSignIn)
+        XCTAssertEqual(model.notice, "")
+    }
+
+    // Value: protects=Remove chosen while the watch reads Chrome is what stays; fails_when=the removal runs at once
+    //   and the watch's read stores the removed account again; why_new=CodeRabbit CLI review of #48;
+    //   seam=signInStamp; no_claim=the real actors' interleaving (scripted source)
+    func testARemovalChosenDuringAWatchReadIsAppliedAfterIt() async {
+        // Arrange: one account is shown, and a press for another found no sign-in, so the section waits.
+        let source = ControlledSource(connected(["a"]))
+        source.setStamp("v1")
+        let opened = OpenedURLs()
+        let model = makeWaitingModel(source, opened: opened)
+        await model.restore().value
+        model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["a"]), result: .noSignIn))
+        await settle { model.waitingForSignIn }
+        source.setStamp("v2")
+        await settle { source.pendingConnects == 1 }
+
+        // Act
+        let removalsWhileTheWatchReads = model.removals.map(\.enabled)
+        let removal = model.remove("a")
+        // A removal that did not wait would reach the source on a later turn; give it every chance to.
+        for _ in 0..<2_000 { await Task.yield() }
+        let removedWhileTheWatchReads = source.calls.contains("remove:a")
+        source.finishConnect(ProviderOutcome(snapshot: connected(["a", "b"]),
+                                             result: .added(count: 1, overLimit: 0, unchecked: 0)))
+        await removal.value
+
+        // Assert
+        XCTAssertEqual(removalsWhileTheWatchReads, [false])
+        XCTAssertFalse(removedWhileTheWatchReads)
+        XCTAssertEqual(model.cards.map(\.id), ["b"])
+    }
+
+    // Value: protects=a sign-in Chrome saves while the press reads is still caught by the watch; fails_when=the
+    //   watch's starting token already holds that save, so only a later write would wake it and the wait times out;
+    //   why_new=CodeRabbit CLI review of #48; seam=signInStamp; no_claim=the real store
+    func testASignInSavedWhileThePressReadsIsStillCaught() async {
+        // Arrange
+        let source = ControlledSource()
+        source.setStamp("before")
+        let opened = OpenedURLs()
+        let model = makeWaitingModel(source, opened: opened)
+
+        // Act: Chrome saves the sign-in after the press read its cookies, and writes nothing more.
+        model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.setStamp("after")
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+
+        // Assert
+        await settle { source.pendingConnects == 1 }
+        XCTAssertEqual(connectReads(source), 2, "The watch read Chrome again without a later write.")
+    }
+
+    // Value: protects=the link to the service's page stays while the section waits for a sign-in; fails_when=the
+    //   waiting line replaces the button row and takes the link with it; why_new=CodeRabbit CLI review of #48;
+    //   seam=SwiftUI's accessibility tree; no_claim=the drawn layout
+    func testTheDashboardLinkStaysWhileTheSectionWaits() async {
+        // Arrange: one account is shown, and a press for another found no sign-in.
+        var linked = text
+        linked.dashboardTitle = "Open Fake Dashboard"
+        linked.dashboardURL = URL(string: "https://example.invalid/dashboard")!
+        let source = ControlledSource(connected(["a"]))
+        source.setStamp("v1")
+        let model = ProviderModel(source: source, text: linked, openInChrome: { _ in .opened },
+                                  openSettings: { _ in true }, version: "9.9.9", recordDiagnostic: { _ in },
+                                  signInPollInterval: 0.01)
+        await model.restore().value
+        model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: connected(["a"]), result: .noSignIn))
+        await settle { model.waitingForSignIn }
+
+        // Act
+        let spoken = spokenOrder(of: ProviderSection(model: model, appearance: PopoverAppearance(defaults: nil))
+            .frame(width: 316))
+        model.cancelWaiting()
+
+        // Assert
+        XCTAssertTrue(spoken.contains("Waiting for your Fake Provider sign-in in Chrome…"), "\(spoken)")
+        XCTAssertTrue(spoken.contains { $0.hasPrefix("Open Fake Dashboard") }, "\(spoken)")
+    }
+
     /// Lays the popover out off screen and returns the height it settles at.
     ///
     /// It is not `async`: SwiftUI measures the sections over a few turns of the run loop, and the run loop can

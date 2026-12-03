@@ -180,19 +180,15 @@ final class ControlledSource: QuotaSource, @unchecked Sendable {
 
     init(_ stored: ProviderSnapshot = ProviderSnapshot()) { self.stored = stored }
 
-    /// Every call so far, in order: `refresh:<trigger>`, `connect`, `remove:<id>`, `snapshot`, `stamp`.
+    /// Every call so far, in order: `refresh:<trigger>`, `connect`, `remove:<id>`, `snapshot`. A token read is left
+    /// out: every press takes one, and it reads no cookie.
     var calls: [String] { lock.withLock { log } }
 
     /// Sets the token ``signInStamp()`` returns, so a test can act as Chrome writing its cookie files while the
     /// model waits for a sign-in.
     func setStamp(_ stamp: String?) { lock.withLock { currentStamp = stamp } }
 
-    func signInStamp() async -> String? {
-        lock.withLock {
-            log.append("stamp")
-            return currentStamp
-        }
-    }
+    func signInStamp() async -> String? { lock.withLock { currentStamp } }
     var pendingRefreshes: Int { lock.withLock { refreshWaiters.count } }
     var pendingConnects: Int { lock.withLock { connectWaiters.count } }
 
