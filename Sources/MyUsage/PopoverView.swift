@@ -200,7 +200,16 @@ struct PopoverView: View {
                 ProviderSection(model: provider, appearance: appearance)
             }
         }
-        .padding(.vertical, appearance.theme == .liquidGlass ? 2 : 0)
+    }
+
+    /// The line between two parts of the CodeRabbit section. In Liquid Glass it stops short of the card's rim, so
+    /// that it does not cut the rounded card into square boxes; Classic keeps its full-width lines.
+    @ViewBuilder private var innerDivider: some View {
+        if appearance.theme == .liquidGlass {
+            Divider().padding(.horizontal, 17)
+        } else {
+            Divider()
+        }
     }
 
     /// The CodeRabbit section: its title, the state's sentence and button, the panels and its own links.
@@ -219,7 +228,7 @@ struct PopoverView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
             }
-            .padding(.horizontal, 17).padding(.top, 10)
+            .padding(.horizontal, 17).padding(.top, appearance.theme == .liquidGlass ? SectionSurface.insideEdge : 10)
             statePanel
 
             if model.state == .firstLaunch {
@@ -227,7 +236,7 @@ struct PopoverView: View {
                 cliReviewsRow
             } else {
                 // A sentence or button above the panels is set apart from them.
-                if hasStatePanel, model.showsReading || (model.busy && !model.readingSignIn) { Divider() }
+                if hasStatePanel, model.showsReading || (model.busy && !model.readingSignIn) { innerDivider }
                 if model.showsReading {
                     if model.dimsReading {
                         // Says in words what the dimming means, for the eye and for VoiceOver alike.
@@ -239,7 +248,7 @@ struct PopoverView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         // A reading that can no longer be refreshed without the owner is drawn dimmed, and stays legible.
                         ratePanel.opacity(model.dimsReading ? 0.6 : 1)
-                        Divider()
+                        innerDivider
                         if let activity = model.activity, !activity.days.isEmpty {
                             DailyActivityView(activity: activity, folded: $appearance.activityFolded, showsPeriod: Binding(
                                 get: { detail == .period }, set: { detail = $0 ? .period : nil }
@@ -259,7 +268,7 @@ struct PopoverView: View {
                     .font(.callout).padding(.horizontal, 17).padding(.vertical, 12)
                 }
                 cliReviewsRow
-                Divider()
+                innerDivider
                 codeRabbitLinks
             }
         }
@@ -269,7 +278,7 @@ struct PopoverView: View {
     /// sign-in, so every state shows the row, and it is never dimmed.
     @ViewBuilder private var cliReviewsRow: some View {
         if cliReviews.folder != nil {
-            Divider()
+            innerDivider
             CLIReviewsRow(model: cliReviews, theme: appearance.theme)
         }
     }
@@ -490,7 +499,8 @@ struct PopoverView: View {
             }
             .font(.caption).foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 17).padding(.vertical, 9)
+        .padding(.horizontal, 17).padding(.top, 9)
+        .padding(.bottom, appearance.theme == .liquidGlass ? SectionSurface.insideEdge : 9)
     }
 
     /// Refresh for every provider. It is always drawn, so an owner who uses only a further provider has it too.
@@ -660,8 +670,8 @@ struct DailyActivityView: View {
                 }
                 .font(.system(size: 11)).monospacedDigit()
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 5).padding(.horizontal, 8)
-                .background(Color.popoverWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .padding(.vertical, 7).padding(.horizontal, 10)
+                .background(Color.popoverWell, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .opacity(Self.opacity(of: .numbers, dimmed: dimmed))
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("MyUsage.selectedDay")
@@ -748,7 +758,7 @@ struct DailyActivityView: View {
         let eventLabel = day.total == 1 ? "1 event" : "\(day.total) events"
         return VStack(spacing: 2) {
             ZStack(alignment: .bottom) {
-                RoundedRectangle(cornerRadius: 3)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(selected ? Color.accentColor.opacity(0.10) : .clear)
                 VStack(spacing: 0) {
                     Rectangle().fill(.green).frame(height: height * CGFloat(day.credits) / CGFloat(scale))

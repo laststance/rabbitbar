@@ -10,7 +10,8 @@ struct ProviderSection: View {
     @ObservedObject var appearance: PopoverAppearance
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        // In Liquid Glass two accounts, and an account and the buttons, stand further apart than a card's own rows.
+        VStack(alignment: .leading, spacing: appearance.theme == .liquidGlass ? 12 : 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 // Liquid Glass marks each section with its colour, as the design does.
                 if appearance.theme == .liquidGlass {
@@ -51,7 +52,7 @@ struct ProviderSection: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, 17).padding(.vertical, appearance.theme == .liquidGlass ? 7 : 10)
+        .padding(.horizontal, 17).padding(.vertical, appearance.theme == .liquidGlass ? SectionSurface.insideEdge : 10)
         .sectionSurface(appearance.theme)
         .accessibilityIdentifier("MyUsage.\(model.id)")
     }
