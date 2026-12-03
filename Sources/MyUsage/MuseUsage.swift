@@ -407,6 +407,10 @@ actor MuseSession: QuotaSource {
     /// Two sign-ins that muse.ai answers alike, moments apart, belong to one account; the first profile's is kept.
     /// ``places(for:since:)`` decides which account each found one renews or whether it is new. An account that no
     /// profile holds any more stays as it is.
+    /// The Chrome cookie-file token, so ``ProviderModel`` can watch for a sign-in after a press found none. It reads
+    /// no cookie, so it carries no `interactive` flag and shows no Keychain prompt.
+    func signInStamp() async -> String? { cookies.stamp() }
+
     func connect(now: Date) async -> ProviderOutcome {
         let sessions: [SiteCookieSession]
         do {

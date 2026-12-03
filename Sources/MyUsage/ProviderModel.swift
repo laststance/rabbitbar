@@ -112,6 +112,11 @@ protocol QuotaSource: Sendable {
                  progress: @escaping @MainActor @Sendable (ProviderSnapshot) -> Void) async -> ProviderOutcome
     /// Forgets one account: its sign-in and its card, or neither when the Keychain keeps the sign-in.
     func remove(_ id: String) async -> RemovalOutcome
+
+    /// A token that changes whenever Chrome writes its cookie files, read without a cookie value and without the
+    /// Keychain, so that ``ProviderModel`` may watch for the owner's sign-in after a press found none. `nil` means
+    /// there is nothing to watch, so the model keeps the old "sign in, then press again" step.
+    func signInStamp() async -> String?
 }
 
 extension QuotaSource {
@@ -120,6 +125,9 @@ extension QuotaSource {
                  progress: @escaping @MainActor @Sendable (ProviderSnapshot) -> Void) async -> ProviderOutcome {
         await refresh(trigger, now: now)
     }
+
+    /// A source that does not read Chrome has no stamp, so by default there is nothing to watch.
+    func signInStamp() async -> String? { nil }
 }
 
 /// The words and the address of one provider's section.
