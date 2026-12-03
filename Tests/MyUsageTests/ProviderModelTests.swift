@@ -1023,6 +1023,32 @@ private final class DiagnosticSink {
         XCTAssertTrue(model.waitingForSignIn)
     }
 
+    // Value: protects=a second press while waiting starts no second, orphaned watch that would read Chrome on its
+    //   own; fails_when=re-entering the wait leaves a watch nobody can cancel; why_new=race fix; seam=signInStamp;
+    //   no_claim=the real store
+    func testASecondPressWhileWaitingStartsNoSecondWatch() async {
+        // Arrange
+        let source = ControlledSource()
+        source.setStamp("v1")
+        let opened = OpenedURLs()
+        let model = makeWaitingModel(source, opened: opened)
+        model.connect()
+        await settle { source.pendingConnects == 1 }
+        source.finishConnect(ProviderOutcome(snapshot: ProviderSnapshot(), result: .noSignIn))
+        await settle { model.waitingForSignIn }
+
+        // Act: a second press while the wait is on.
+        model.connect()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // Assert: the second press read no cookie, and one write wakes exactly one watch, not two.
+        XCTAssertEqual(connectReads(source), 1, "The re-press did not start a second read.")
+        source.setStamp("v2")
+        await settle { source.pendingConnects == 1 }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(source.pendingConnects, 1, "Only one watch reacted to the write.")
+    }
+
     // Value: protects=a Chrome write that is not the sign-in does not end the wait; fails_when=any write ends it;
     //   why_new=new waiting flow; seam=signInStamp; no_claim=the real store
     func testAnUnrelatedChromeWriteKeepsTheWaitGoing() async {

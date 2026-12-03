@@ -381,12 +381,17 @@ enum ProviderOffer: Equatable {
     /// - Returns: Whether a watch started. It does not when the cookie store has no file to watch (a dev run, or no
     ///   Chrome), so the caller falls back to the old "sign in, then press again" step.
     private func beginWaitingForSignIn() async -> Bool {
-        // The baseline is the store's token right after the press read no sign-in. A nil token means nothing to
-        // watch, so there is no point waiting.
-        guard let baseline = await source.signInStamp() else { return false }
+        // Claim the waiting state before the await below, so a second press during that suspension is turned away by
+        // connect()'s guard rather than starting a second read and a second, orphaned watch.
         waitingForSignIn = true
         notice = ""
         offer = nil
+        // The baseline is the store's token right after the press read no sign-in. A nil token means nothing to
+        // watch, so the state is given back and the caller shows the old step.
+        guard let baseline = await source.signInStamp() else {
+            waitingForSignIn = false
+            return false
+        }
         signInWatch = Task { [weak self] in
             await self?.watchForSignIn(baseline: baseline)
         }
