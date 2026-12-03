@@ -95,12 +95,20 @@ protocol SiteCookieStore: Sendable {
     /// - Throws: ``ChromeStoreError``.
     func sessions(host: String, required: String?, only: Set<String>?,
                   interactive: Bool, now: Date) async throws -> [SiteCookieSession]
+
+    /// A token that changes whenever Chrome writes its cookie files, from the files' sizes and modification times.
+    ///
+    /// It reads no cookie value and does not ask the Keychain, so a provider may call it while it waits for the
+    /// owner to sign in, without the press the Safety rule requires for a cookie read. `nil` means Chrome has no
+    /// cookie file to watch.
+    func stamp() -> String?
 }
 
 /// Stands in for Chrome outside the installed bundle: it holds no sign-in and reads nothing.
 struct EmptySiteCookieStore: SiteCookieStore {
     func sessions(host: String, required: String?, only: Set<String>?,
                   interactive: Bool, now: Date) throws -> [SiteCookieSession] { [] }
+    func stamp() -> String? { nil }
 }
 
 /// Reads a site's cookies from every Chrome profile, for the Claude Console and Muse.
@@ -121,6 +129,8 @@ struct ChromeSiteCookieStore: SiteCookieStore {
                               interactive: interactive, now: now)
         }
     }
+
+    func stamp() -> String? { reader.stamp() }
 
     /// The read itself, on the reader's queue.
     private static func sessions(reading reader: ChromeCookieReader, host: String, required: String?,

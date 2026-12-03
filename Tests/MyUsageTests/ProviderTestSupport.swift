@@ -76,6 +76,7 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
     private let lock = NSLock()
     private var answer: Result<[SiteCookieSession], ChromeStoreError>
     private var calls: [Bool] = []
+    private var currentStamp: String?
 
     init(_ sessions: [SiteCookieSession] = []) { answer = .success(sessions) }
 
@@ -88,6 +89,9 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
     func hold(_ sessions: [SiteCookieSession]) { lock.withLock { answer = .success(sessions) } }
     func fail(_ error: ChromeStoreError) { lock.withLock { answer = .failure(error) } }
 
+    /// Sets the token ``stamp()`` returns, so a test can act as Chrome writing its cookie files.
+    func setStamp(_ stamp: String?) { lock.withLock { currentStamp = stamp } }
+
     func sessions(host: String, required: String?, only: Set<String>?,
                   interactive: Bool, now: Date) throws -> [SiteCookieSession] {
         let answer = lock.withLock { () -> Result<[SiteCookieSession], ChromeStoreError> in
@@ -96,6 +100,8 @@ final class ScriptedSiteCookieStore: SiteCookieStore, @unchecked Sendable {
         }
         return try answer.get()
     }
+
+    func stamp() -> String? { lock.withLock { currentStamp } }
 }
 
 /// A secret store in memory that counts its calls and can be made to fail, in place of the Keychain.

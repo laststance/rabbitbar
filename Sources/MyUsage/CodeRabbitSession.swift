@@ -1095,19 +1095,7 @@ struct ChromeCookieStore: ChromeSessionStore {
         return found.sorted { ($0.expires ?? .distantPast) > ($1.expires ?? .distantPast) }
     }
 
-    func stamp() -> String? {
-        var parts: [String] = []
-        for (index, profile) in reader.profiles().enumerated() {
-            // Chrome writes a change to the database or to one of its journals.
-            for suffix in ["", "-wal", "-journal"] {
-                guard let attributes = try? FileManager.default.attributesOfItem(atPath: profile.database.path + suffix),
-                      let modified = attributes[.modificationDate] as? Date else { continue }
-                let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
-                parts.append("\(index)\(suffix):\(modified.timeIntervalSince1970):\(size)")
-            }
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: "|")
-    }
+    func stamp() -> String? { reader.stamp() }
 
     func removeLeftoverCopies() {
         reader.removeLeftoverCopies()
