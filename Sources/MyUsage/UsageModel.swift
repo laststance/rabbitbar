@@ -755,26 +755,6 @@ struct UsageReadDiagnostic {
     /// The notice after a Disconnect CodeRabbit… whose sign-in the Keychain kept.
     static let disconnectKeptText = "The Keychain kept the CodeRabbit sign-in, so nothing was disconnected. Choose Disconnect CodeRabbit… again, and allow the change if macOS asks."
 
-    /// The log code and field of a check that ended in `outcome` and changed nothing, or `nil` when it sent nothing.
-    private static func logFields(of outcome: UsageOutcome) -> (ReadLogCode, String?)? {
-        let state: UsageState
-        switch outcome {
-        case .ready, .noNewSession: return nil
-        case .superseded: return (.superseded, nil)
-        case .noSignIn: state = .noSignIn
-        case .signInExpired: state = .signInExpired
-        case .permissionNeeded: state = .permissionNeeded
-        case .chromeDataBlocked: state = .chromeDataBlocked
-        case .differentAccount(let mismatch, let blocked):
-            state = .differentAccount(mismatch, chromeDataBlocked: blocked)
-        case .formatChanged(let rule): state = .formatChanged(rule: rule)
-        case .unavailable(let status, _): state = .unavailable(status: status)
-        case .offline: state = .offline
-        case .unexpected(let code): state = .unexpected(code: code)
-        }
-        return (state.logCode ?? .unexpected, state.logDetail)
-    }
-
     /// Returns to the first launch after the session forgot its sign-in: the saved reading, the memory of another
     /// account and every comparison go, as at a launch without a bound owner. Called by ``disconnect()``.
     private func forgetSignIn() {
