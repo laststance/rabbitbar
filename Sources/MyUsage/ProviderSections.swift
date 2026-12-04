@@ -166,6 +166,7 @@ extension ProviderAccent {
         switch self {
         case .blue: return .blue
         case .violet: return .purple
+        case .green: return .green
         }
     }
 }

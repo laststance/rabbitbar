@@ -124,7 +124,14 @@ import SwiftUI
             source: MuseSession(defaults: defaults, secrets: secrets, cookies: cookies,
                                 transport: URLSessionTransport(allowing: MuseUsage.rules)),
             text: MuseUsage.text)
-        return ProviderHub(models: [console, muse])
+        // Antigravity needs no Chrome and no Keychain; a development run gets an empty list of servers, so it never
+        // reads the real hub file.
+        let hubFiles: AntigravityHubSource = installed ? AntigravityHubFolder() : EmptyAntigravityHubSource()
+        let antigravity = ProviderModel(
+            source: AntigravityQuota(defaults: defaults, hubs: hubFiles,
+                                     transport: URLSessionTransport(allowing: AntigravityUsage.rules)),
+            text: AntigravityUsage.text)
+        return ProviderHub(models: [console, muse, antigravity])
     }
 
     /// Quits the normal way on SIGTERM, which `pkill -x MyUsage` sends before a new build takes the app's place.

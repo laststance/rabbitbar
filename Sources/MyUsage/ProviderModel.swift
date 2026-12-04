@@ -161,12 +161,15 @@ struct ProviderText: Sendable {
     /// The menu item that forgets every account at once, offered beside the others while there are several; `nil`
     /// for a provider without one.
     var removeAllTitle: String?
+    /// Whether the … menu offers one item that forgets the whole provider whatever the number of its cards, for a
+    /// provider whose cards are not accounts, such as Antigravity's groups of models.
+    var removesWholeProvider = false
 }
 
 /// The colour a further provider's section draws its gauges in: blue for the Claude Console, violet for Muse, as
-/// in the design of 2026-12-01.
+/// in the design of 2026-12-01, and green for Antigravity, whose own page draws green rings.
 enum ProviderAccent: Sendable {
-    case blue, violet
+    case blue, violet, green
 }
 
 /// Limits every provider with several accounts keeps.
@@ -306,7 +309,7 @@ enum ProviderOffer: Equatable {
     /// the provider's id, which names no account. While a press runs the items are off: a removal chosen then would
     /// wait for the press and show nothing until it ended.
     var removals: [ProviderRemoval] {
-        if connected, cards.isEmpty {
+        if connected, cards.isEmpty || text.removesWholeProvider {
             return [ProviderRemoval(id: id, title: text.removeTitle(text.name), enabled: !pressing)]
         }
         // A menu item has one line, so the line that tells two cards apart follows the title there.
@@ -637,6 +640,9 @@ enum ProviderOffer: Equatable {
     ///   - provider: The provider's name, such as `Muse`.
     ///   - button: The title of the provider's button.
     static func caption(for problem: QuotaProblem, provider: String, button: String) -> String {
+        // Antigravity has no Chrome sign-in and no network, so some of the generic words would be wrong for it.
+        if provider == AntigravityUsage.text.name,
+           let sentence = AntigravityUsage.caption(for: problem, button: button, pressed: false) { return sentence }
         switch problem {
         case .signInEnded:
             return "Sign-in ended. Sign in in Chrome, then press \(button)."
@@ -666,6 +672,8 @@ enum ProviderOffer: Equatable {
     ///   - provider: The provider's name, such as `Muse`.
     ///   - button: The title of the provider's button.
     static func pressCaption(for problem: QuotaProblem, provider: String, button: String) -> String {
+        if provider == AntigravityUsage.text.name,
+           let sentence = AntigravityUsage.caption(for: problem, button: button, pressed: true) { return sentence }
         switch problem {
         case .offline:
             return "Couldn’t reach \(provider). Check the connection, then press \(button) again."

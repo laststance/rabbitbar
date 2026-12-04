@@ -56,17 +56,17 @@ final class LogCodeTests: XCTestCase {
         let rows = try readmeRows(inSection: "## Rules and statuses of the Console and Muse")
         let documented = ["console_organizations", "console_organization_id", "console_credits", "console_amount",
                           "console_currency", "console_exponent", "console_tranches", "console_grant_amount",
-                          "muse_action", "muse_response"]
+                          "muse_action", "muse_response", "antigravity_response"]
 
         // Act
         let rules = ProviderRule.allCases.map(\.rawValue)
         let missing = rules.filter { rule in !rows.contains { $0.hasPrefix("| `\(rule)` |") } }
-        let ruleRows = rows.filter { $0.hasPrefix("| `console_") || $0.hasPrefix("| `muse_") }
+        let ruleRows = rows.filter { $0.hasPrefix("| `console_") || $0.hasPrefix("| `muse_") || $0.hasPrefix("| `antigravity_") }
 
         // Assert
         XCTAssertEqual(rules, documented)
         XCTAssertEqual(missing, [], "README.md has no table row for these rules")
-        XCTAssertEqual(ruleRows.count, 10, "README.md documents a rule the app never names")
+        XCTAssertEqual(ruleRows.count, 11, "README.md documents a rule the app never names")
     }
 
     // Value: protects=every status name the Console and Muse write in place of an HTTP status is explained in
@@ -78,7 +78,8 @@ final class LogCodeTests: XCTestCase {
         let written = [QuotaProblem.accessDenied.logDetail, ConnectResult.noReadableOrganization.event.detail,
                        ConnectResult.overLimit(count: 1).event.detail,
                        QuotaProblem.unavailable(status: "challenge").logDetail,
-                       QuotaProblem.unavailable(status: "429").logDetail]
+                       QuotaProblem.unavailable(status: "429").logDetail,
+                       QuotaProblem.unavailable(status: AntigravityUsage.notRunning).logDetail]
 
         // Act
         let missing = written.compactMap { $0 }.filter { detail in
@@ -87,7 +88,7 @@ final class LogCodeTests: XCTestCase {
 
         // Assert
         XCTAssertEqual(written, ["status=billing_denied", "status=no_api_organization", "status=account_limit",
-                                 "status=challenge", "status=429"])
+                                 "status=challenge", "status=429", "status=not_running"])
         XCTAssertEqual(missing, [], "README.md has no table row for these statuses")
     }
 
