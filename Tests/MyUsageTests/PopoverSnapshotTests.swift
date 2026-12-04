@@ -110,6 +110,30 @@ import XCTest
         return (hub, consoleSource, museSource)
     }
 
+    /// Two Antigravity cards as a read draws them: the Gemini models at 41 % left and the Claude and GPT models
+    /// with a five-hour limit that is not used.
+    private var antigravityCards: [QuotaCard] {
+        let groups = [
+            AntigravityUsage.Group(id: "gemini", name: "Gemini Models", buckets: [
+                AntigravityUsage.Bucket(window: .weekly, remaining: 0.41, resets: moment.addingTimeInterval(4 * 86_400 + 5 * 3_600)),
+                AntigravityUsage.Bucket(window: .fiveHour, remaining: 0.99, resets: moment.addingTimeInterval(3 * 3_600 + 12 * 60))]),
+            AntigravityUsage.Group(id: "3p", name: "Claude and GPT models", buckets: [
+                AntigravityUsage.Bucket(window: .weekly, remaining: 0.5, resets: moment.addingTimeInterval(4 * 86_400 + 9 * 3_600)),
+                AntigravityUsage.Bucket(window: .fiveHour, remaining: 1, resets: nil)])]
+        return groups.map { AntigravityUsage.card($0, now: moment) }
+    }
+
+    /// The three further providers, Antigravity last, on a screen of the given height.
+    private func makeHubWithAntigravity(console: [QuotaCard], muse: QuotaCard, antigravity: [QuotaCard],
+                                        antigravityProblem: QuotaProblem? = nil) async -> ProviderHub {
+        let (base, _, _) = await makeHub(console: console, muse: muse)
+        let problems = Dictionary(uniqueKeysWithValues: antigravity.compactMap { card in antigravityProblem.map { (card.id, $0) } })
+        let source = ControlledSource(ProviderSnapshot(cards: antigravity, problems: problems, connected: !antigravity.isEmpty))
+        let hub = ProviderHub(models: base.models + [await makeProvider(AntigravityUsage.text, source)])
+        hub.visibleHeight = 1_116
+        return hub
+    }
+
     /// Presses a provider's button and lets the press end in the given result.
     private func pressButton(of model: ProviderModel, source: ControlledSource, showing snapshot: ProviderSnapshot,
                              result: ConnectResult) async {
@@ -305,8 +329,15 @@ import XCTest
         cardless.visibleHeight = 1_116
         try snapshot(ready, hub: cardless, named: "26-providers-muse-connected-without-a-card", in: folder)
 
+        // Act: Antigravity under the Console and Muse, with numbers, and with Antigravity closed since its last reading.
+        let withAntigravity = await makeHubWithAntigravity(console: consoleCards, muse: museCard, antigravity: antigravityCards)
+        try snapshot(ready, hub: withAntigravity, named: "35-providers-with-antigravity", in: folder)
+        let closed = await makeHubWithAntigravity(console: consoleCards, muse: museCard, antigravity: antigravityCards,
+                                                  antigravityProblem: .unavailable(status: AntigravityUsage.notRunning))
+        try snapshot(ready, hub: closed, named: "36-antigravity-not-open", in: folder)
+
         // Assert
         let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".png") }
-        XCTAssertEqual(written.count, 34)
+        XCTAssertEqual(written.count, 36)
     }
 }

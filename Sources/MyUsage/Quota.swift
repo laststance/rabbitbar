@@ -117,6 +117,8 @@ enum ProviderRule: String, CaseIterable {
     case museAction = "muse_action"
     /// The subscription response has no success row with a percentage.
     case museResponse = "muse_response"
+    /// Antigravity's reply has no group with a weekly or five-hour limit.
+    case antigravityResponse = "antigravity_response"
 }
 
 /// Formats and colour rules shared by every provider card.

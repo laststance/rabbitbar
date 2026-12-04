@@ -5,6 +5,7 @@ MyUsage is a personal Apple Silicon menu bar app. Click the rabbit in the menu b
 - **CodeRabbit**: the refill rate and the Daily activity chart of your own Personal Usage in the **laststance** organization.
 - **Claude Console**: the API credit of your Console organizations, for every Anthropic account you add. Each grant shows what is left and the time until it ends, and the last row is the balance.
 - **Muse**: how much of your weekly allowance is used, and the time until it resets.
+- **Antigravity**: for **Gemini Models** and for **Claude and GPT models**, the share left of the weekly limit and of the five-hour limit, and the time until each resets, as Antigravity's own Settings page shows them.
 
 It works with Google Chrome closed, and it follows macOS Appearance unless you choose Light or Dark in the **…** menu. Up to version 1.3 it had another bundle identifier: install [1.5.0](https://github.com/ryota-murakami/my-usage/releases/tag/v1.5.0) over it first, which moves what it stored.
 
@@ -37,8 +38,9 @@ open /Applications/MyUsage.app --args --show
 | CodeRabbit | **Use Chrome Sign-In** | `app.coderabbit.ai` |
 | Claude Console | **Add Account** | `platform.claude.com` |
 | Muse | **Connect Muse** | `muse.ai` |
+| Antigravity | **Connect Antigravity** | Nothing in Chrome: open the Antigravity app and sign in there |
 
-At the first press of any of the three:
+At the first press of any of the first three:
 
 1. On macOS 27, macOS keeps other apps away from Chrome's data and does not ask, so the press ends with a "Data Access Blocked" notification, and the section says that macOS blocked MyUsage from Google Chrome's data. Press **Open System Settings** there. It opens **Privacy & Security → Files & Folders**. Turn on **Google Chrome** under MyUsage and let macOS reopen MyUsage. If you chose **Later** when macOS offered to reopen MyUsage, quit MyUsage and open it again. Then press the section's button again. Earlier versions of macOS skip this step.
 2. macOS asks for your Mac login password to let MyUsage use "Chrome Safe Storage". Choose **Always Allow**.
@@ -54,7 +56,7 @@ Without such an identity `codesign --sign -` signs ad hoc. Every ad hoc build is
 
 ## What MyUsage reads and sends
 
-For each service MyUsage does the same three things: it takes a sign-in from Chrome's cookie store, keeps it in its own Keychain item, and sends read-only questions to that service alone.
+For each of the first three services MyUsage does the same three things: it takes a sign-in from Chrome's cookie store, keeps it in its own Keychain item, and sends read-only questions to that service alone.
 
 - To take a sign-in it copies Chrome's cookie database to a folder named `myusage-chrome-cookies-…` in your temporary directory that only your account can open, decrypts in memory the cookies Chrome holds for that one service, keeps the ones named below, drops the others at once and deletes the copy. The values in that copy stay encrypted. The key for them comes from Chrome's "Chrome Safe Storage" password, which MyUsage reads from your Keychain at each read and does not keep, so a reset of that password is picked up at the next read. A folder with that name, or one named `sweet-cookie-kit-chrome-cookies-…` as earlier versions of MyUsage and some other apps name it, that an interrupted read left behind is removed at the next launch or read, once it is a minute old.
 - Every Keychain item is a generic password in the login keychain with the service `io.laststance.MyUsage`. Refreshes use these copies, so Chrome can be closed. A new sign-in replaces the stored one in place, without a prompt, when MyUsage can already read the item; an item that a build with another signature wrote is deleted and added anew, as every save did before. The tests check this against a stand-in for the Keychain only, so the checks on a real Keychain in [#7](https://github.com/ryota-murakami/my-usage/issues/7) and [#14](https://github.com/ryota-murakami/my-usage/issues/14) still apply.
@@ -90,6 +92,14 @@ These are the requests the Console's own Billing page sends. Anthropic does not 
 - The id changes whenever muse.ai publishes a new build. When muse.ai refuses the stored id, MyUsage finds the new one: it loads `https://muse.ai/` with the sign-in (at most 2 MB of it), reads the script files that page names without the sign-in (at most 96 of them and at most 32 more of the Settings dialog, eight at a time, none longer than 2 MB), stops after the eight that take it past 8 MB or past one minute, and asks once more. If the id cannot be found, or muse.ai refuses the id its scripts name, the card names the rule `muse_action`, and the reads you did not ask for leave the search alone for six hours. If the network cut the search short, the card names that problem and they leave the search alone for half an hour. Meanwhile they show what that search ended with, also after a press. **Refresh** searches at once.
 - At your first press the id is not known yet. MyUsage then sends the same request once with an id that no build has: muse.ai answers a visitor it does not know with "Authentication required" whatever the id, so the answer shows whether your sign-in is accepted before any script file is read.
 
+### For Antigravity
+
+- Antigravity is read from the Antigravity app on this Mac, not from a website. MyUsage looks in no Chrome and no Keychain for it and stores no sign-in: Antigravity is signed in itself, and **Connect Antigravity** only starts MyUsage's reads.
+- Antigravity's language server writes `~/.gemini/antigravity/daemon/hub_<port>.json` with its process id, its local port and a token. The file's name and port change at every start of Antigravity, so MyUsage lists the `hub_*.json` files at each read and tries the live ones, the newest first. A file whose process is gone counts for nothing. MyUsage keeps the token in memory for one request, sends it in the header `X-Codeium-Csrf-Token` and never logs, prints or stores it.
+- It sends one `POST` with the body `{}` to `http://127.0.0.1:<port>/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, the call that Antigravity's Settings page makes. This connection reaches `127.0.0.1` only and with that method only, uses no proxy, follows no redirect and stops reading a reply after 1 MB. It is the only connection that may use plain `http`; every other provider's connection stays `https` only. The `User-Agent` is not set by MyUsage.
+- Antigravity does not document this call and can change it without notice. When that happens the card keeps its last reading and names the rule `antigravity_response`.
+- Preferences hold the last numbers and the mark that **Connect Antigravity** worked, and no token.
+
 ## The CodeRabbit sign-in lasts 72 hours
 
 CodeRabbit ends a web session 72 hours after you signed in, and MyUsage cannot stay signed in longer than the website does. The **…** menu shows when that is: "CodeRabbit: signed in until Tue 2:16 AM".
@@ -104,7 +114,7 @@ While a sign-in has ended, the rabbit in the menu bar has a small dot in its top
 
 ## Read the popover
 
-MyUsage reads all three services when you open the popover and a reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake. When the sections are taller than the screen they scroll, and the title and **Refresh** stay in place.
+MyUsage reads all four services when you open the popover and a reading is older than a minute, when you press **Refresh**, and in the background every 30 minutes while the Mac is awake. When the sections are taller than the screen they scroll, and the title and **Refresh** stay in place.
 
 ### The CodeRabbit section
 
@@ -129,10 +139,18 @@ MyUsage reads all three services when you open the popover and a reading is olde
 - **Tokens left** appears for plans for which muse.ai names that number.
 - **Additional tokens**, or muse.ai's own name for them, appears when you bought tokens on top of the plan: what is left, for example "1.5B tokens left", and a bar for the share that is used. muse.ai keeps them apart from the weekly allowance, so the row has no countdown. When muse.ai words no amount, the row shows the balance in dollars. MyUsage reads these numbers as CodexBar does; no answer of an account with such tokens has been compared yet, and without them the card has no such row.
 
+### The Antigravity section
+
+- There is one card per group of models, titled as Antigravity titles it: **Gemini Models** and **Claude and GPT models**. The models of one group share a weekly limit and a five-hour limit.
+- **Weekly** and **5-hour** show the share that is left, as Antigravity's Settings page does, and the time until the limit resets, for example "41% left · 4d 5h". The bar shows the share that is used and turns orange from 70 % and red from 90 %. Its gauges are green.
+- Antigravity leaves out a number that is zero. A limit without a share left therefore reads "0% left", and a limit without a reset time has no countdown.
+- While Antigravity is not open, the card keeps its last reading, dimmed, and says to open it. When Antigravity refuses the request (401 or 403), the card says to sign in to Antigravity and then press **Connect Antigravity**, which reads again.
+- **Disconnect Antigravity** in the **…** menu forgets the saved numbers. It is one item, whatever the number of cards.
+
 ### Cards that could not be refreshed, and the menu
 
 - A card that could not be refreshed stays, dimmed, with **Not refreshed** beside its title and, under the title, one sentence that says what to do and the date of its last reading, so that VoiceOver reads them before the amounts. One account's failure does not change another account's card.
-- The **…** menu sets the look first. **Theme** is **Liquid Glass** (each section on a translucent card, the default) or **Classic** (the flat look and background up to 1.4). **Appearance** is the same as macOS, Light or Dark. **Frosted Background** blurs what lies behind the popover, and **Background Opacity** sets how much of it shows, from 100 % to 40 %; both belong to Liquid Glass, which also keeps the Console's line on adding another account in the tooltip of **Add Account**. Each meter has a gauge as wide as its card, blue for the Console and violet for Muse. Muse's weekly gauge turns orange from 70 % used and red from 90 %, and a credit's countdown turns orange in its last 72 hours.
+- The **…** menu sets the look first. **Theme** is **Liquid Glass** (each section on a translucent card, the default) or **Classic** (the flat look and background up to 1.4). **Appearance** is the same as macOS, Light or Dark. **Frosted Background** blurs what lies behind the popover, and **Background Opacity** sets how much of it shows, from 100 % to 40 %; both belong to Liquid Glass, which also keeps the Console's line on adding another account in the tooltip of **Add Account**. Each meter has a gauge as wide as its card, blue for the Console, violet for Muse and green for Antigravity. Muse's weekly gauge turns orange from 70 % used and red from 90 %, and a credit's countdown turns orange in its last 72 hours.
 - CodeRabbit's items come first in the **…** menu: "CodeRabbit: signed in until …" with **Renew Sign-In…** under it while a sign-in is stored (see [The CodeRabbit sign-in lasts 72 hours](#the-coderabbit-sign-in-lasts-72-hours)), and **Disconnect CodeRabbit…** once MyUsage holds a sign-in (see [Another CodeRabbit account](#another-coderabbit-account)).
 - The **…** menu also has **Launch at Login**, **Badge Icon When a Sign-In Ends** (on at first), one **Remove …** item for each Console account, one **Disconnect Muse (…)** item for each Muse account and **Disconnect All Muse Accounts** while there are several, and **Quit MyUsage**. Launch at Login starts disabled on a new installation. Remove and Disconnect delete that account's Keychain item and its saved numbers, and a read that is on its way sends nothing more with that sign-in. While a press of **Add Account** or **Connect Muse** runs, its section's items are off, because the press could store the account again. If macOS does not let MyUsage delete the item, nothing is removed and the section says so: choose the item again, and allow the change if macOS asks.
 
@@ -146,9 +164,9 @@ Every read writes one line per account to the unified log. Read the last ten min
 
 The full path matters in zsh, where `log` alone is a command of the shell itself.
 
-A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.8.0`.
+A line looks like `provider=coderabbit trigger=refresh outcome=ready duration_ms=412 request_id=… version=1.9.0`.
 
-- `provider` is `coderabbit`, `claude_console` or `muse`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
+- `provider` is `coderabbit`, `claude_console`, `muse` or `antigravity`. A Console or Muse line adds `account=<number>`, the card's position in its section counted from 1. A line about a press that settled no account, or about a sign-in that a press could not check, has no such number. No line holds an e-mail address, an organization's name or id, or anything of a sign-in.
 - `trigger` is one of `scheduled`, `popover`, `refresh`, `sign_in`, `remove`, `waiting` and `renew`. `sign_in` is a press of one of the three buttons. `remove` is a **Remove …** or **Disconnect …** that the Keychain refused: it is the only removal that writes a line, with `outcome=unexpected` and `error=keychain:delete:<number>`. `renew` is a look for the new sign-in of **Renew Sign-In…**; a look that finds no session in Chrome ending later than the stored one writes no line, and neither does one that cannot read Chrome, unless that needs your permission.
 - `outcome` is one of the log codes below. The Console and Muse write `ready`, `no_sign_in`, `sign_in_expired`, `permission_needed`, `chrome_data_blocked`, `format_changed`, `unavailable`, `offline` and `unexpected`.
 
@@ -189,6 +207,7 @@ With `format_changed` the card reads "… changed its data. MyUsage needs an upd
 | `console_grant_amount` | Claude Console | A grant's granted and remaining amounts as whole numbers, with what is left of all grants together below 9 × 10¹⁵ minor units. |
 | `muse_action` | Muse | The id of the Settings dialog's request in muse.ai's script files, or one that muse.ai accepts. |
 | `muse_response` | Muse | A subscription with a used share in the answer. |
+| `antigravity_response` | Antigravity | A reply with at least one group of models that has a weekly or a five-hour limit. |
 
 With `unavailable` the log line adds `status=<HTTP status>`, or one of these names:
 
@@ -197,11 +216,12 @@ With `unavailable` the log line adds `status=<HTTP status>`, or one of these nam
 | `billing_denied` | Claude Console | The sign-in can see the organization and may not read its billing. The card reads "This sign-in cannot read billing." | Ask the organization's owner for billing access, or remove the account in the **…** menu. |
 | `no_api_organization` | Claude Console | **Add Account** found a sign-in and no organization with API access whose billing it may read. | Create an organization at `platform.claude.com`, or sign in to the account that has one. |
 | `account_limit` | Claude Console, Muse | Eight accounts are stored, so **Add Account** or **Connect Muse** added no more. | Remove an account, or disconnect a Muse account, in the **…** menu, then press the button again. |
+| `not_running` | Antigravity | MyUsage found no `hub_*.json` file whose process is alive, so Antigravity is not open. The card reads "Antigravity isn’t open." | Open Antigravity, then press **Refresh** or **Connect Antigravity**. |
 | `challenge` | Claude Console, Muse | The service's network answered with a check for robots, not with data. It says nothing about your sign-in. | Press **Refresh** later. Opening the site in Chrome changes nothing MyUsage sends, because a refresh uses the sign-in MyUsage stored. |
 | `429` | Claude Console, Muse | The service asked MyUsage to slow down. The reads you did not ask for wait as long as the service says, at most 60 minutes. For Muse a 429 on its page or on a script file counts too. A read that gets the numbers ends the wait. | Nothing, or press **Refresh** later. |
 | `403` | Claude Console, Muse | The service refused the request itself, and not in the way it refuses a sign-in that has ended. It says nothing about your sign-in. | Press **Refresh** later. If it stays, MyUsage needs an update: compare the popover with the service's own page. |
 
-With `offline` a request did not reach the Console or Muse within 20 seconds. During an **Add Account** press each request has 10 seconds, and once 45 seconds have passed, not counting the time at the macOS prompt, the press checks no further sign-in or organization.
+With `offline` a request did not reach the Console or Muse within 20 seconds, or Antigravity within 10. During an **Add Account** press each request has 10 seconds, and once 45 seconds have passed, not counting the time at the macOS prompt, the press checks no further sign-in or organization.
 
 With `unexpected` the line adds `error=<name>` as in the table above. `keychain:locked` means macOS would have had to ask before it released the stored sign-in: the login keychain is locked, or a build signed ad hoc wrote the item and a later build may not read it. The card reads "The Keychain didn't release this sign-in." Unlock the login keychain and press **Refresh**, or press **Add Account** or **Connect Muse**, which read the sign-in from Chrome again and store it anew.
 
@@ -265,13 +285,14 @@ swift test
 swift run MyUsage
 ```
 
-`swift run MyUsage` is not the installed app, so it never reads Chrome's cookie store or the Keychain. It prints `DEV_STORES` on standard error, keeps its sign-ins in memory and uses separate preferences. Its three buttons therefore find no sign-in. Only the installed `MyUsage.app` reads your real sign-ins.
+`swift run MyUsage` is not the installed app, so it never reads Chrome's cookie store or the Keychain. It prints `DEV_STORES` on standard error, keeps its sign-ins in memory and uses separate preferences. Its Chrome buttons therefore find no sign-in, and **Connect Antigravity** finds no Antigravity. Only the installed `MyUsage.app` reads your real sign-ins.
 
 The tests use synthetic responses and fakes for Chrome, the Keychain and the network, so green tests do not show that a service still answers in the shape MyUsage expects. For a live check compare the popover with each service's own page:
 
 - CodeRabbit: open **Personal Usage** on the official site and compare the rate, band count, date interval and each selected day's three outcomes.
 - Claude Console: open **Settings → Billing** at `platform.claude.com` and compare the balance, and each grant's name, remaining amount and end date.
 - Muse: open **Settings → General → Usage** in Muse and compare the plan, the used share and the reset date.
+- Antigravity: open Antigravity's Settings page with the limits and compare each group's weekly and five-hour share left and reset time.
 
 To see the popover in every state without a sign-in, draw them to PNG files:
 
