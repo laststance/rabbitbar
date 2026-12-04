@@ -96,10 +96,6 @@ struct PopoverView: View {
                         Task { if CodeRabbitQuestions.confirmsRenewal() { model.renewSignIn() } }
                     }
                 }
-                // The way in for a day MyUsage cannot read Chrome's cookie store (issue #4).
-                Button("Paste CodeRabbit Session…") {
-                    Task { if let text = CodeRabbitQuestions.pastedSession() { model.pasteSession(text) } }
-                }
                 if model.offersDisconnect {
                     Button("Disconnect CodeRabbit…") {
                         Task { if CodeRabbitQuestions.confirmsDisconnect() { model.disconnect() } }
@@ -123,12 +119,11 @@ struct PopoverView: View {
                 .disabled(appearance.theme == .classic)
                 Toggle("Show Links to Each Service", isOn: $appearance.showsLinks)
                 Divider()
-                // The CLI's reviews are shown for one repository the owner chooses; the default popover leaves them out.
-                Button("Choose Repository for CLI Reviews…") { cliReviews.chooseRepository() }
+                // Only a repository chosen in an earlier version shows the row; this hides it for good.
                 if cliReviews.folder != nil {
                     Button("Stop Showing CLI Reviews") { cliReviews.stopShowing() }
+                    Divider()
                 }
-                Divider()
                 Toggle("Launch at Login", isOn: Binding(
                     get: { model.loginEnabled },
                     set: { model.toggleLogin($0) }
