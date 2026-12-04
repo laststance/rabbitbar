@@ -165,6 +165,8 @@ struct PopoverView: View {
         if let cap = hub.sectionsCap {
             ScrollView(.vertical) {
                 sections.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { sectionsHeight = $0 }
+                    // Swap the regular-size scroller for a thin overlay one.
+                    .background(ThinScroller())
             }
             .scrollBounceBehavior(.basedOnSize)
             // The scroll area hugs its content up to the cap; before the first measurement it takes the cap.
@@ -820,5 +822,30 @@ struct DailyActivityView: View {
         var calendar = locale.calendar
         calendar.timeZone = .gmt
         return calendar.component(.day, from: date).formatted(.number.locale(locale))
+    }
+}
+
+/// Makes the scroll bar of the enclosing `NSScrollView` thin.
+///
+/// SwiftUI's `ScrollView` draws the regular-size system scroller, which looks thick and heavy next to the
+/// popover's small type. This view sits in the scrolled content, finds the `NSScrollView` around it once it joins
+/// a window, and switches its vertical scroller to the overlay style at the mini control size.
+/// `PopoverView.scrollingSections` puts it behind the sections.
+private struct ThinScroller: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { Probe() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    /// An empty view that only reaches up to its scroll view.
+    private final class Probe: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            // The scroll view is in place only once the view is in a window.
+            guard let scrollView = enclosingScrollView else { return }
+            scrollView.scrollerStyle = .overlay
+            scrollView.verticalScroller?.controlSize = .mini
+        }
+
+        // Clicks and scrolls pass through to the sections.
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }
