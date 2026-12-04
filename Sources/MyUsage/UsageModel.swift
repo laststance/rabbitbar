@@ -39,23 +39,6 @@ enum ChromeOpening: Sendable {
     case failed
 }
 
-/// The clipboard, as far as Paste CodeRabbit Session… touches it: what it holds, and emptying it.
-///
-/// `UsageModel` empties it after a paste that it still holds, so the session does not stay there. The app uses
-/// ``GeneralClipboard``; tests pass their own, so no test touches the real clipboard.
-protocol SessionClipboard {
-    /// The text the clipboard holds, or `nil`.
-    var text: String? { get }
-    /// Removes everything from the clipboard.
-    func clear()
-}
-
-/// The general pasteboard, the clipboard the owner copies to and pastes from.
-struct GeneralClipboard: SessionClipboard {
-    var text: String? { NSPasteboard.general.string(forType: .string) }
-    func clear() { NSPasteboard.general.clearContents() }
-}
-
 /// One local event per read. Its fields cannot contain response text, identities or the session.
 struct UsageReadDiagnostic {
     let trigger: ReadTrigger
@@ -158,8 +141,6 @@ struct UsageReadDiagnostic {
     private let openInChrome: (URL) async -> ChromeOpening
     /// Opens a pane of System Settings and says whether macOS took the request. Tests pass their own.
     private let openSettings: (URL) -> Bool
-    /// The clipboard a pasted session may still be on.
-    private let clipboard: SessionClipboard
     private let pause: (TimeInterval) async -> Void
     private let version: String
 
@@ -298,7 +279,6 @@ struct UsageReadDiagnostic {
     ///   - legacyFiles: Files and folders the 1.1.1 sources left on disk, removed with the upgrade cleanup.
     ///   - openInChrome: Opens a URL in Google Chrome and reports how that went.
     ///   - openSettings: Opens a pane of System Settings and says whether macOS took the request.
-    ///   - clipboard: The clipboard that Paste CodeRabbit Session… empties.
     ///   - pause: Waits between two looks into Chrome, and before the read again after a lone `current_record_date`;
     ///     tests step it by hand.
     ///   - version: The app version for the log line.
@@ -309,7 +289,6 @@ struct UsageReadDiagnostic {
          legacyFiles: [URL] = [],
          openInChrome: @escaping (URL) async -> ChromeOpening = UsageModel.openInChrome,
          openSettings: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
-         clipboard: SessionClipboard = GeneralClipboard(),
          pause: @escaping (TimeInterval) async -> Void = { try? await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) },
          version: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev",
          recordDiagnostic: @escaping (UsageReadDiagnostic) -> Void = { $0.log() }) {
@@ -321,7 +300,6 @@ struct UsageReadDiagnostic {
         self.loginItem = loginItem
         self.openInChrome = openInChrome
         self.openSettings = openSettings
-        self.clipboard = clipboard
         self.pause = pause
         self.version = version
         let launch = session.launchStatus
@@ -776,123 +754,6 @@ struct UsageReadDiagnostic {
 
     /// The notice after a Disconnect CodeRabbit… whose sign-in the Keychain kept.
     static let disconnectKeptText = "The Keychain kept the CodeRabbit sign-in, so nothing was disconnected. Choose Disconnect CodeRabbit… again, and allow the change if macOS asks."
-
-    /// Paste CodeRabbit Session…: hands a `cr-session` value the owner pasted to the session, which checks it and,
-    /// when it passes, stores it and reads with it (issue #4).
-    ///
-    /// It is the way in for a day MyUsage cannot read Chrome's cookie store. The running read is dropped, as Use
-    /// Chrome Sign-In drops it, and reads asked for meanwhile join the paste. The value is not kept here. Afterwards
-    /// the clipboard is emptied if it still holds that value. A paste that stored nothing leaves the state as it was,
-    /// says why in the notice and logs one line, unless nothing was sent; one that stored the session is shown and
-    /// logged as any read. The popover is asked back on screen at the end, because the alert that took the value
-    /// may have closed it.
-    ///
-    /// - Parameter text: What the owner pasted.
-    /// - Returns: The paste. Await it to observe when its result was applied.
-    @discardableResult func pasteSession(_ text: String) -> Task<Void, Never> {
-        let running = task
-        if running != nil { cancelRead() }
-        busy = true
-        runningTrigger = .paste
-        let owner = generation
-        let started = Task { [weak self, session] in
-            await running?.value
-            guard let self else { return }
-            let requestID = UUID()
-            let start = DispatchTime.now().uptimeNanoseconds
-            var code: ReadLogCode? = .cancelled
-            var detail: String?
-            defer {
-                let elapsed = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-                if let code {
-                    self.recordDiagnostic(UsageReadDiagnostic(trigger: .paste, outcome: code, detail: detail,
-                                                              durationMilliseconds: elapsed, requestID: requestID,
-                                                              version: self.version))
-                }
-            }
-            let pasted = await session.paste(text)
-            // The secret leaves the clipboard whatever the check came to.
-            self.emptyClipboard(ifItHolds: text)
-            // A press of Use Chrome Sign-In took this paste's place; what is on screen is that press's.
-            guard owner == self.generation else { return }
-            var notice = ""
-            switch pasted {
-            case .malformed:
-                code = nil
-                notice = Self.pasteMalformedText
-            case .stored(let result):
-                let fields = self.receive(result)
-                (code, detail) = (fields?.0, fields?.1)
-            case .refused(let outcome):
-                let fields = Self.logFields(of: outcome)
-                (code, detail) = (fields?.0, fields?.1)
-                notice = Self.pasteRefusedText(for: outcome)
-            }
-            self.lastReadEnded = self.now()
-            self.busy = false
-            self.task = nil
-            self.runningTrigger = nil
-            self.reopeningAfterSignIn = true
-            self.onShowRequested?()
-            self.reopeningAfterSignIn = false
-            // Set after the popover came back, whose new visit would clear it.
-            self.notice = notice
-        }
-        task = started
-        return started
-    }
-
-    /// The notice after a paste that held no session value.
-    static let pasteMalformedText = "That isn’t a session. Copy the value of cr-session from the browser’s developer tools, then paste it."
-
-    /// The notice after a paste that stored nothing: why, and what to do.
-    ///
-    /// - Parameter outcome: What the session's check ended in.
-    static func pasteRefusedText(for outcome: UsageOutcome) -> String {
-        switch outcome {
-        case .noSignIn, .signInExpired:
-            return "CodeRabbit didn’t accept this session. Copy the value of cr-session again, then paste it."
-        case .differentAccount:
-            return "This session belongs to another CodeRabbit account, or has another organization than laststance selected."
-        case .offline:
-            return "Couldn’t reach CodeRabbit to check this session. Check your connection, then paste it again."
-        case .unavailable(let status, _):
-            return "CodeRabbit didn’t answer the check (\(status)). Paste the session again later."
-        case .formatChanged(let rule):
-            return "CodeRabbit changed its data. MyUsage needs an update before it can check a session. Rule: \(rule)"
-        default:
-            return "MyUsage couldn’t store this session. The log has the details."
-        }
-    }
-
-    /// The log code and field of a check that ended in `outcome` and changed nothing, or `nil` when it sent nothing.
-    private static func logFields(of outcome: UsageOutcome) -> (ReadLogCode, String?)? {
-        let state: UsageState
-        switch outcome {
-        case .ready, .noNewSession: return nil
-        case .superseded: return (.superseded, nil)
-        case .noSignIn: state = .noSignIn
-        case .signInExpired: state = .signInExpired
-        case .permissionNeeded: state = .permissionNeeded
-        case .chromeDataBlocked: state = .chromeDataBlocked
-        case .differentAccount(let mismatch, let blocked):
-            state = .differentAccount(mismatch, chromeDataBlocked: blocked)
-        case .formatChanged(let rule): state = .formatChanged(rule: rule)
-        case .unavailable(let status, _): state = .unavailable(status: status)
-        case .offline: state = .offline
-        case .unexpected(let code): state = .unexpected(code: code)
-        }
-        return (state.logCode ?? .unexpected, state.logDetail)
-    }
-
-    /// Empties the clipboard if it still holds the pasted session: the same text, or the same value with or without
-    /// its cookie name. Called by ``pasteSession(_:)``.
-    private func emptyClipboard(ifItHolds text: String) {
-        let pasted = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !pasted.isEmpty, let held = clipboard.text?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
-        let value = CodeRabbitSession.sessionValue(pasted:)
-        if held == pasted || (value(held) != nil && value(held) == value(pasted)) { clipboard.clear() }
-    }
 
     /// Returns to the first launch after the session forgot its sign-in: the saved reading, the memory of another
     /// account and every comparison go, as at a launch without a bound owner. Called by ``disconnect()``.

@@ -280,7 +280,7 @@ cleanup() {
 # Guards the owner's accounts and app: these items delete or replace a stored sign-in, or quit the owner's app.
 guard_installed_menu() {
   case "$1" in
-    Remove*|Disconnect*|Paste*|Renew*|Quit*)
+    Remove*|Disconnect*|Renew*|Quit*)
       die "\"$1\" changes the owner's sign-ins or quits the owner's app: only the owner may choose it";;
   esac
 }

@@ -10,8 +10,6 @@ import SwiftUI
     private lazy var hub = AppDelegate.makeHub()
     /// The look the owner chose in the … menu, saved with the app's other preferences.
     private lazy var appearance = PopoverAppearance(defaults: AppDelegate.appearancePreferences())
-    /// The CodeRabbit CLI's reviews for the repository the owner chose in the … menu.
-    private lazy var cliReviews = AppDelegate.makeCLIReviews()
     /// Gives the popover the owner's Light or Dark choice while the app runs.
     private var appearanceSink: AnyCancellable?
     /// Keeps the menu bar item's look in step with the sign-ins and the owner's choice, as ``MenuBarIcon`` decides.
@@ -35,8 +33,7 @@ import SwiftUI
         button.setAccessibilityLabel("MyUsage")
         button.action = #selector(togglePopover)
         button.target = self
-        popover.contentViewController = Self.popoverContent(model: model, hub: hub, appearance: appearance,
-                                                            cliReviews: cliReviews)
+        popover.contentViewController = Self.popoverContent(model: model, hub: hub, appearance: appearance)
         popover.behavior = .transient
         popover.delegate = self
         // Light or Dark as the owner chose, or as macOS is set; the popover's frame follows along with its content.
@@ -46,12 +43,10 @@ import SwiftUI
         // when the read that Use Chrome Sign-In started has finished.
         model.onShowRequested = { [weak self] in self?.showPopover() }
         hub.onShowRequested = { [weak self] in self?.showPopover() }
-        cliReviews.onShowRequested = { [weak self] in self?.showPopover() }
         quitOnTerminationSignal()
         model.activate()
         hub.activate()
         showEndedSignInsOnTheItem()
-        cliReviews.activate()
 
         // Only an explicit interactive launch brings the popover forward. Login launches remain quiet.
         if ProcessInfo.processInfo.arguments.contains("--show") { showPopoverOnceTheItemIsPlaced() }
@@ -62,10 +57,9 @@ import SwiftUI
     ///
     /// ``applicationDidFinishLaunching(_:)`` hands it to the real popover, and the size tests measure through it, so
     /// that they read the size the popover is given and not only a drawing off screen (issue #16).
-    static func popoverContent(model: UsageModel, hub: ProviderHub, appearance: PopoverAppearance,
-                               cliReviews: CLIReviews) -> NSHostingController<PopoverView> {
-        let content = NSHostingController(rootView: PopoverView(model: model, hub: hub, appearance: appearance,
-                                                                cliReviews: cliReviews))
+    static func popoverContent(model: UsageModel, hub: ProviderHub,
+                               appearance: PopoverAppearance) -> NSHostingController<PopoverView> {
+        let content = NSHostingController(rootView: PopoverView(model: model, hub: hub, appearance: appearance))
         content.sizingOptions = [.preferredContentSize]
         return content
     }
@@ -133,19 +127,6 @@ import SwiftUI
         return ProviderHub(models: [console, muse])
     }
 
-    /// Builds the CLI reviews row's model on the preferences and the status file this process may use.
-    ///
-    /// The installed app saves the chosen repository with its own preferences and writes the status file agents
-    /// read, `~/Library/Application Support/MyUsage/coderabbit-cli-usage.json`. Any other run uses the separate
-    /// development preferences and writes its file under `MyUsage.dev`, so that it never overwrites the installed
-    /// app's.
-    private static func makeCLIReviews() -> CLIReviews {
-        let installed = CodeRabbitSession.stores(forBundleIdentifier: Bundle.main.bundleIdentifier) == .installed
-        let folder = installed ? "MyUsage" : "MyUsage.dev"
-        return CLIReviews(defaults: appearancePreferences(),
-                          statusFile: URL.applicationSupportDirectory.appending(path: "\(folder)/coderabbit-cli-usage.json"))
-    }
-
     /// Quits the normal way on SIGTERM, which `pkill -x MyUsage` sends before a new build takes the app's place.
     ///
     /// Without a handler the process ends at once and `applicationWillTerminate` never runs, so the rate last seen
@@ -202,7 +183,6 @@ import SwiftUI
         hub.visibleHeight = (button.window?.screen ?? NSScreen.main)?.visibleFrame.height
         model.willOpen()
         hub.willOpen()
-        cliReviews.willOpen()
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
@@ -459,27 +439,6 @@ enum MenuBarIcon {
             confirm: "Disconnect", destructive: true)
     }
 
-    /// Asks for a `cr-session` value in a secure field, for Paste CodeRabbit Session….
-    ///
-    /// - Returns: What the owner pasted, or `nil` when they cancelled. The field is emptied before it returns.
-    static func pastedSession() -> String? {
-        let field = PastingSecureField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        field.placeholderString = "Value of cr-session"
-        let alert = NSAlert()
-        alert.messageText = "Paste a CodeRabbit session"
-        alert.informativeText = "For a day MyUsage cannot read Chrome’s cookies. In the browser, open app.coderabbit.ai, then the developer tools (Option-Command-I in Chrome). Under Application, choose Cookies and https://app.coderabbit.ai, and copy the value of cr-session. Like any sign-in, it ends 72 hours after you signed in."
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Use Session")
-        alert.addButton(withTitle: "Cancel")
-        alert.layout()
-        alert.window.initialFirstResponder = field
-        NSApp.activate(ignoringOtherApps: true)
-        let answer = alert.runModal()
-        let text = field.stringValue
-        field.stringValue = ""
-        return answer == .alertFirstButtonReturn ? text : nil
-    }
-
     /// Shows one alert with a confirming button and Cancel, in front of other apps.
     private static func ask(_ title: String, text: String, confirm: String, destructive: Bool = false) -> Bool {
         let alert = NSAlert()
@@ -489,24 +448,6 @@ enum MenuBarIcon {
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         return alert.runModal() == .alertFirstButtonReturn
-    }
-}
-
-/// The secure field of Paste CodeRabbit Session…, which also takes Command-V and Command-A.
-///
-/// A menu bar app has no Edit menu, and macOS routes those keys to a text field through that menu, so the field
-/// sends paste and select-all itself. Used by ``CodeRabbitQuestions/pastedSession()``.
-private final class PastingSecureField: NSSecureTextField {
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        // Only Command alone: other combinations keep their usual meaning.
-        guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else {
-            return super.performKeyEquivalent(with: event)
-        }
-        switch event.charactersIgnoringModifiers {
-        case "v": return NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self)
-        case "a": return NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: self)
-        default: return super.performKeyEquivalent(with: event)
-        }
     }
 }
 

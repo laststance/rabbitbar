@@ -55,8 +55,7 @@ import XCTest
     ///
     /// It is not `async`: the run loop can only be turned from synchronous code.
     private func sizeTheAppAsksFor(_ model: UsageModel, hub: ProviderHub) -> CGSize {
-        let content = AppDelegate.popoverContent(model: model, hub: hub, appearance: PopoverAppearance(defaults: nil),
-                                                 cliReviews: CLIReviews(defaults: nil, statusFile: nil))
+        let content = AppDelegate.popoverContent(model: model, hub: hub, appearance: PopoverAppearance(defaults: nil))
         content.view.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         content.view.layoutSubtreeIfNeeded()

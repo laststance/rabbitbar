@@ -30,5 +30,5 @@ Preconditions:
 
 - The repository is public, and these PNGs show the owner's e-mail addresses, organizations and usage. Never attach them to a pull request or an issue. Use development-run shots and `$V snapshots` there.
 - An outcome other than `ready` is a finding to report with its log code, not a reason to press **Use Chrome Sign-In**, **Add Account** or **Connect Muse** on the owner's behalf. Those read Chrome and can raise a Keychain prompt. The README's table of log codes says what each code needs from the owner.
-- The script refuses **Remove …**, **Disconnect …**, **Paste CodeRabbit Session…**, **Renew Sign-In…** and **Quit MyUsage** here. They would change or drop the owner's sign-ins.
+- The script refuses **Remove …**, **Disconnect …**, **Renew Sign-In…** and **Quit MyUsage** here. They would change or drop the owner's sign-ins.
 - An ad hoc signature makes a new app to macOS, and every section then asks for permission again. `installed doctor` must show the Developer ID line.

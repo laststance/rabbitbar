@@ -46,7 +46,5 @@ Each feature file starts with an H1 title and one paragraph on what the owner se
 
 Add a file here when a change touches one of these:
 
-- **Paste CodeRabbit Session…**, an alert with a text field.
-- **CLI reviews**: **Choose Repository for CLI Reviews…** opens a folder panel. The row runs the real `coderabbit` CLI.
 - **Daily activity**: the chart and its fold. It needs a reading, so for now only `$V snapshots` shows it.
 - **Launch at Login** and **Show Links to Each Service**.

@@ -2246,52 +2246,7 @@ final class CodeRabbitSessionTests: XCTestCase {
         ])
     }
 
-    // MARK: Renew Sign-In… and Paste meet the wait (review of #38)
-
-    // Value: protects=a paste ends a 429 wait together with the account its first read saw, so a later wait reports
-    //   its own 429; fails_when=a held-back read in the later wait repeats "another account", hides the owner's
-    //   reading and keeps it hidden across a relaunch; why_new=found by the review of #38 (Paste meets the wait of
-    //   #8); seam=none; no_claim=the live server's behaviour (scripted replies)
-    func testAPasteEndsTheWaitSoALaterWaitDoesNotRepeatTheAccountTheFirstOneSaw() async throws {
-        // Arrange: a read sees another account and then a 429, the owner pastes their own session, and a later read
-        // with it meets a 429 of its own.
-        let defaults = isolatedDefaults()
-        defaults.set("github:1000001", forKey: CodeRabbitSession.ownerKey)
-        defaults.set(true, forKey: CodeRabbitSession.enrollmentKey)
-        let clock = TestClock(start)
-        let expiry = instant("2026-11-30T10:00:00Z")
-        let anotherAccount = HTTPReply(status: 200, body: userBody(
-            providerUserID: "2000002", userName: "other-user", organizationID: "org_test_1",
-            organizationName: "laststance"))
-        let slowDown = HTTPReply(status: 429, headers: ["Retry-After": "600"])
-        let transport = ScriptedTransport(clock: clock, [
-            getSession: [.reply(try fixtureReply("session")), .reply(slowDown),
-                         .reply(try fixtureReply("session")), .reply(slowDown)],
-            getUser: [.reply(anotherAccount), .reply(try fixtureReply("user"))],
-            getHistory: [.reply(try fixtureReply("history_bounded"))]
-        ])
-        let chrome = ScriptedChromeStore([SessionCredential(value: "sess_fake_other_account", expires: expiry),
-                                          SessionCredential(value: "sess_fake_slowed_down", expires: expiry)])
-        let session = makeSession(defaults: defaults, vault: MemorySessionVault(), chrome: chrome,
-                                  transport: transport, clock: clock)
-        let sawAnotherAccount = await session.read(.scheduled)
-        let pasted = await session.paste("sess_fake_pasted")
-        clock.advance(by: 60)
-        let slowedDown = await session.read(.scheduled)
-
-        // Act
-        clock.advance(by: 60)
-        let duringTheLaterWait = await session.read(.popover)
-
-        // Assert
-        XCTAssertEqual(sawAnotherAccount.outcome, .differentAccount(.anotherAccount))
-        guard case .stored(let read) = pasted, case .ready = read.outcome else {
-            return XCTFail("Expected the pasted session to be stored and read, got \(pasted)")
-        }
-        XCTAssertEqual(slowedDown.outcome, .unavailable(status: "429", retryAfter: start.addingTimeInterval(660)))
-        XCTAssertEqual(duringTheLaterWait.outcome,
-                       .unavailable(status: "429", retryAfter: start.addingTimeInterval(660)))
-    }
+    // MARK: Renew Sign-In… meets the wait (review of #38)
 
     // Value: protects=Renew Sign-In… takes only a session that ends later than the stored one, so an older session
     //   of the owner in another Chrome profile does not end the renewal with an earlier end; fails_when="Signed in
