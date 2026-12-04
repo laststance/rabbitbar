@@ -77,8 +77,7 @@ import XCTest
     private func heightTheAppAsksFor(_ model: UsageModel, folded: Bool) -> CGFloat {
         let appearance = PopoverAppearance(defaults: nil)
         appearance.activityFolded = folded
-        let content = AppDelegate.popoverContent(model: model, hub: ProviderHub(), appearance: appearance,
-                                                 cliReviews: CLIReviews(defaults: nil, statusFile: nil))
+        let content = AppDelegate.popoverContent(model: model, hub: ProviderHub(), appearance: appearance)
         content.view.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         return content.preferredContentSize.height
